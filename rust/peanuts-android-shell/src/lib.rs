@@ -776,7 +776,9 @@ fn prepare_native_gpu_submission(
     // coordinator replaces stale queued batches when the active session changes;
     // cancel the corresponding prepared Vulkan-memory submission before pinning
     // the replacement batch, otherwise the new buffers would not be fenced.
-    if active.pending_gpu_memory_submission_session_is_stale(session_handle) {
+    if active.pending_gpu_memory_submission_serial.is_some()
+        && active.pending_gpu_memory_session_handle != Some(session_handle)
+    {
         cancel_prepared_native_gpu_submission(active, manager)?;
     }
 
@@ -1108,12 +1110,16 @@ fn settle_native_gpu_submission(
     let pending_session_handle = active.pending_gpu_memory_session_handle;
     let Some(serial) = active.pending_gpu_memory_submission_serial.take() else {
         active.pending_gpu_memory_session_handle = None;
+        active.pending_gpu_memory_resource_ids.clear();
+        active.pending_gpu_memory_write_resource_ids.clear();
         return;
     };
     let Some(manager) = active._gpu.tegra_gpu_memory_manager() else {
         eprintln!("Native GPU manager disappeared with a prepared submission {serial}");
         if submitted {
             active.pending_gpu_memory_session_handle = None;
+            active.pending_gpu_memory_resource_ids.clear();
+            active.pending_gpu_memory_write_resource_ids.clear();
             active.in_flight_gpu_memory_submission_serial = Some(serial);
         } else {
             // This serial was prepared but never submitted. Keep it in the
@@ -1126,6 +1132,8 @@ fn settle_native_gpu_submission(
     };
     if submitted {
         active.pending_gpu_memory_session_handle = None;
+        active.pending_gpu_memory_resource_ids.clear();
+        active.pending_gpu_memory_write_resource_ids.clear();
         match manager.commit_submission(serial) {
             Ok(()) => {
                 active.in_flight_gpu_memory_submission_serial = Some(serial);
@@ -1140,6 +1148,9 @@ fn settle_native_gpu_submission(
         match manager.cancel_submission(serial) {
             Ok(_) => {
                 active.pending_gpu_memory_session_handle = None;
+                active.pending_gpu_memory_resource_ids.clear();
+                active.pending_gpu_memory_write_resource_ids.clear();
+                active.next_gpu_memory_submission_serial = serial.checked_add(1).unwrap_or(0);
             }
             Err(error) => {
                 eprintln!("Unsubmitted native GPU submission {serial} cancellation failed: {error:?}");
@@ -1155,23 +1166,15 @@ fn reconcile_guest_gpu_cache_session(
     active: &mut ActiveVulkanWindow,
     current_session: Option<u64>,
 ) {
-    if let Some(serial) = active.pending_gpu_memory_submission_serial {
-        if active.pending_gpu_memory_session_handle != current_session {
-            if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-                match manager.cancel_submission(serial) {
-                    Ok(_) => {
-                        active.pending_gpu_memory_submission_serial = None;
-                        active.pending_gpu_memory_session_handle = None;
-                    }
-                    Err(error) => {
-                        // Preserve the prepared pin if the manager cannot prove
-                        // cancellation; never let a replacement title reuse it.
-                        eprintln!("Stale queued native GPU submission {serial} remains pinned: {error:?}");
-                    }
-                }
-            } else {
-                eprintln!("Native GPU manager disappeared with stale prepared submission {serial}");
+    if active.pending_gpu_memory_submission_serial.is_some()
+        && active.pending_gpu_memory_session_handle != current_session
+    {
+        if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
+            if let Err(error) = cancel_prepared_native_gpu_submission(active, manager) {
+                eprintln!("Stale queued native GPU submission remains pinned: {error}");
             }
+        } else {
+            eprintln!("Native GPU manager disappeared with a stale prepared submission");
         }
     }
     if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
@@ -1312,6 +1315,10 @@ fn finish_active_frame(
                 Ok(_) => {
                     active.pending_gpu_memory_submission_serial = None;
                     active.pending_gpu_memory_session_handle = None;
+                    active.pending_gpu_memory_resource_ids.clear();
+                    active.pending_gpu_memory_write_resource_ids.clear();
+                    active.next_gpu_memory_submission_serial =
+                        serial.checked_add(1).unwrap_or(0);
                 }
                 Err(error) => {
                     // Keep the prepared serial visible to the session
