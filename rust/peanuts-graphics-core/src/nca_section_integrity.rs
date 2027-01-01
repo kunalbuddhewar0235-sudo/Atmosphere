@@ -359,8 +359,11 @@ where
             return failure(ERROR_SOURCE_READ_FAILURE, blocks_verified, NO_MISMATCH);
         }
 
+        let window_first_block = blocks_verified;
         for window_index in 0..current_block_count {
-            let block_index = match blocks_verified.checked_add(window_index) {
+            // Keep the batch base stable while blocks_verified advances after
+            // each successful comparison in this window.
+            let block_index = match window_first_block.checked_add(window_index) {
                 Some(value) => value,
                 None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
             };
