@@ -15,6 +15,7 @@ use crate::{
     },
     nca_filesystem::{
         inspect_nca_content_type, with_authenticated_metadata_nca_filesystem_from_package_entry,
+        with_authenticated_metadata_nca_filesystem_from_package_entry_with_memory_pools,
         NcaFilesystemOpenError, NCA_CONTENT_TYPE_META,
     },
     package::{
