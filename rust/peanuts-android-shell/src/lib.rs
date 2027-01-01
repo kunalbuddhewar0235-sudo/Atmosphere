@@ -20,7 +20,7 @@ use peanuts_graphics_core::android_title_session::{
     title_guest_gpu_memory_identity_and_revision,
     reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
     update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
-    peanuts_title_session_create_from_package_owned_fd_with_memory_sample,
+    peanuts_title_session_create_from_package_set_files_with_memory_sample,
     peanuts_title_session_run_slice, peanuts_title_session_stop_and_release,
     PeanutsGuestMemoryBudgetReport, PeanutsTitleSessionCreateReport,
     PeanutsTitleSessionStepReport, TITLE_SESSION_OK,
@@ -1628,6 +1628,25 @@ impl LauncherState {
             return;
         };
         let keys_dir = self.keys_dir.clone();
+        let registered_content = storage::read_content_packages(&self.registry_dir, &entry.path);
+        let update_count = registered_content.iter()
+            .filter(|(kind, _)| *kind == storage::ContentKind::Update).count();
+        let dlc_count = registered_content.iter()
+            .filter(|(kind, _)| *kind == storage::ContentKind::Dlc).count();
+        let mut update_paths = Vec::new();
+        let mut dlc_paths = Vec::new();
+        if update_paths.try_reserve_exact(update_count).is_err()
+            || dlc_paths.try_reserve_exact(dlc_count).is_err()
+        {
+            self.status = String::from("CONTENT REGISTRY MEMORY RESERVATION FAILED");
+            return;
+        }
+        for (kind, path) in registered_content {
+            match kind {
+                storage::ContentKind::Update => update_paths.push(path),
+                storage::ContentKind::Dlc => dlc_paths.push(path),
+            }
+        }
         let (sender, receiver) = mpsc::channel();
         self.load_result = Some(receiver);
         self.loading = true;
@@ -1635,7 +1654,9 @@ impl LauncherState {
         match thread::Builder::new()
             .name(String::from("peanuts-title-loader"))
             .spawn(move || {
-                let result = load_title_from_package_file(&entry.path, &keys_dir);
+                let result = load_title_from_package_file(
+                    &entry.path, &update_paths, &dlc_paths, &keys_dir,
+                );
                 let _ = sender.send(result);
             })
         {
@@ -2419,49 +2440,64 @@ fn launcher_glyph(character: char) -> [u8; 7] {
 #[cfg(target_os = "android")]
 fn load_title_from_package_file(
     package_path: &Path,
+    update_paths: &[PathBuf],
+    dlc_paths: &[PathBuf],
     keys_dir: &Path,
 ) -> Result<PeanutsTitleSessionCreateReport, String> {
-    use std::os::fd::IntoRawFd;
-
     let sample = current_guest_memory_sample()
         .ok_or_else(|| String::from("ANDROID MEMORY SAMPLE UNAVAILABLE"))?;
-    let prod_keys = std::fs::read(keys_dir.join("prod.keys"))
+    let mut prod_keys = std::fs::read(keys_dir.join("prod.keys"))
         .map_err(|error| format!("PROD.KEYS READ FAILED: {error}"))?;
     if prod_keys.is_empty() {
         return Err(String::from("PROD.KEYS IS EMPTY"));
     }
-    let title_keys = match std::fs::read(keys_dir.join("title.keys")) {
+    let mut title_keys = match std::fs::read(keys_dir.join("title.keys")) {
         Ok(bytes) if bytes.is_empty() => None,
         Ok(bytes) => Some(bytes),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(format!("TITLE.KEYS READ FAILED: {error}")),
     };
-    let package = std::fs::File::open(package_path)
-        .map_err(|error| format!("PACKAGE OPEN FAILED: {error}"))?;
-    let owned_fd = package.into_raw_fd();
+
+    // Open every selected file before transferring ownership to the title
+    // session API. If any open fails, all earlier File values are dropped.
+    let base_file = std::fs::File::open(package_path)
+        .map_err(|error| format!("BASE PACKAGE OPEN FAILED: {error}"))?;
+    let mut update_files = Vec::new();
+    update_files.try_reserve_exact(update_paths.len())
+        .map_err(|_| String::from("UPDATE FILE LIST ALLOCATION FAILED"))?;
+    for (index, path) in update_paths.iter().enumerate() {
+        let file = std::fs::File::open(path)
+            .map_err(|error| format!("UPDATE PACKAGE {} OPEN FAILED: {error}", index + 1))?;
+        update_files.push(file);
+    }
+    let mut dlc_files = Vec::new();
+    dlc_files.try_reserve_exact(dlc_paths.len())
+        .map_err(|_| String::from("DLC FILE LIST ALLOCATION FAILED"))?;
+    for (index, path) in dlc_paths.iter().enumerate() {
+        let file = std::fs::File::open(path)
+            .map_err(|error| format!("DLC PACKAGE {} OPEN FAILED: {error}", index + 1))?;
+        dlc_files.push(file);
+    }
 
     let mut report = PeanutsTitleSessionCreateReport::default();
     let mut plan = PeanutsGuestMemoryBudgetReport::default();
-    let (title_keys_pointer, title_keys_length) = title_keys.as_ref().map_or(
-        (std::ptr::null(), 0usize),
-        |bytes| (bytes.as_ptr(), bytes.len()),
+    let status = peanuts_title_session_create_from_package_set_files_with_memory_sample(
+        base_file,
+        update_files,
+        dlc_files,
+        &prod_keys,
+        title_keys.as_deref(),
+        sample,
+        &mut report,
+        Some(&mut plan),
     );
-    let status = unsafe {
-        peanuts_title_session_create_from_package_owned_fd_with_memory_sample(
-            owned_fd,
-            prod_keys.as_ptr(),
-            prod_keys.len(),
-            title_keys_pointer,
-            title_keys_length,
-            sample.total_memory_bytes,
-            sample.available_memory_bytes,
-            sample.memory_threshold_bytes,
-            u32::from(sample.low_memory),
-            u32::from(sample.low_ram_device),
-            &mut report,
-            &mut plan,
-        )
-    };
+
+    // Key text is no longer required after the synchronous authenticated load.
+    prod_keys.fill(0);
+    if let Some(bytes) = title_keys.as_mut() {
+        bytes.fill(0);
+    }
+
     if status != TITLE_SESSION_OK {
         return Err(format!(
             "TITLE LOAD FAILED: status {}, guest-memory status {}",

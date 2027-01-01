@@ -1276,8 +1276,8 @@ pub fn peanuts_title_session_create_from_package_set_files_with_memory_sample(
             sample.total_memory_bytes,
             sample.available_memory_bytes,
             sample.memory_threshold_bytes,
-            u32::from(sample.low_memory),
-            u32::from(sample.low_ram_device),
+            if sample.low_memory { 1 } else { 0 },
+            if sample.low_ram_device { 1 } else { 0 },
             &mut plan,
         )
     };
