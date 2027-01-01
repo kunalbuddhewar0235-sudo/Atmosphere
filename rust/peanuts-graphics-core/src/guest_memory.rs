@@ -3346,4 +3346,44 @@ mod fallible_ordered_map_tests {
         );
         assert_eq!(index.get(&0x1000), Some(&"original"));
     }
+
+    #[test]
+    fn region_index_reserve_failure_releases_staged_application_page_lease() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let reservation = pools.reserve_application_page(PAGE_SIZE as u64).unwrap();
+        let page = GuestBackingPage::new(Box::new([0; PAGE_SIZE]), Some(reservation));
+        let slot = FallibleShared::try_new(RwLock::new(Some(page))).unwrap();
+        let region = Region {
+            end: 0x2000,
+            mapping_generation: 1,
+            size: PAGE_SIZE,
+            permissions: Permissions::READ_WRITE,
+            thread_local_page: false,
+            permission_overrides: Vec::new(),
+            permission_locks: Vec::new(),
+            memory_attributes: vec![0],
+            pages: vec![slot],
+            shared_alias: false,
+            ipc_staging: false,
+            write_version: 1,
+        };
+
+        let mut index = FallibleOrderedMap::new();
+        let result = index.try_insert_with(0x1000, region, |_entries, _additional| Err(()));
+
+        assert_eq!(result, Err(MemoryError::AllocationFailure));
+        assert!(index.is_empty());
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+
 }
