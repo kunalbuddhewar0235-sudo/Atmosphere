@@ -100,6 +100,7 @@ pub enum PendingDrawStageError {
     GuestVertexProgramComposition(Gm20bVertexCompositionError),
     GuestShaderStageConfiguration,
     UnsupportedGuestShaderResources,
+    MemoryPool(GuestMemoryPoolError),
     AllocationFailure,
 }
 
@@ -109,6 +110,23 @@ pub enum PendingDrawStageError {
 pub struct PendingGpuDrawBatch {
     pub batch: StagedGraphicsDrawBatch,
     pub submission_ids: Vec<u64>,
+    /// Persistent shader-cache leases remain alive until the real GPU batch owner
+    /// releases this value, including after a cache eviction.
+    _shader_memory_reservations: Vec<std::sync::Arc<PoolReservation>>,
+}
+
+fn reserve_compiled_shader_memory(
+    pools: Option<&GuestMemoryPools>,
+    compiled: &CompiledGuestGraphicsShaderPair,
+) -> Result<Option<std::sync::Arc<PoolReservation>>, PendingDrawStageError> {
+    let Some(pools) = pools else {
+        return Ok(None);
+    };
+    let bytes = compiled.resident_memory_bytes()
+        .ok_or(PendingDrawStageError::AllocationFailure)?;
+    let reservation = pools.reserve_system_core(bytes.max(1))
+        .map_err(PendingDrawStageError::MemoryPool)?;
+    Ok(Some(std::sync::Arc::new(reservation)))
 }
 
 impl From<MemoryError> for AuthenticatedTitleRuntimeError {
@@ -211,7 +229,10 @@ pub struct AuthenticatedTitleRuntime {
     /// and region revision. A mapping reuse or content write cannot hit stale SPIR-V.
     guest_graphics_shader_cache: std::collections::HashMap<
         GuestGraphicsShaderCacheKey,
-        std::sync::Arc<CompiledGuestGraphicsShaderPair>,
+        (
+            std::sync::Arc<CompiledGuestGraphicsShaderPair>,
+            Option<std::sync::Arc<PoolReservation>>,
+        ),
     >,
     /// Shared pool ledger for fixed 4 GiB-mode application/applet/system limits.
     /// Test runtimes built around pre-existing synthetic GuestMemory may omit it.
@@ -236,20 +257,27 @@ impl AuthenticatedTitleRuntime {
         config: AuthenticatedTitleRuntimeConfig,
     ) -> Result<Self, AuthenticatedTitleRuntimeError> {
         config.validate()?;
-        let cnmt = discover_verified_cnmt_from_pfs0_package(
+        let pool_plan = GuestMemoryPoolPlan::calculate(
+            config.guest_memory_budget_bytes,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        )?;
+        let memory_pools = GuestMemoryPools::try_new(pool_plan)?;
+        let cnmt = discover_verified_cnmt_from_pfs0_package_with_memory_pools(
             source,
             prod_keys_contents,
             title_keys_contents,
             config.filesystem_index,
+            &memory_pools,
         )
         .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
         let package = Pfs0Archive::parse(source).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
-        Self::load_from_verified_package(
+        Self::load_from_verified_package_with_memory_pools(
             &package,
             &cnmt,
             prod_keys_contents,
             title_keys_contents,
             config,
+            memory_pools,
         )
     }
 
@@ -269,19 +297,38 @@ impl AuthenticatedTitleRuntime {
         config: AuthenticatedTitleRuntimeConfig,
     ) -> Result<Self, AuthenticatedTitleRuntimeError> {
         config.validate()?;
+        let pool_plan = GuestMemoryPoolPlan::calculate(
+            config.guest_memory_budget_bytes,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        )?;
+        let memory_pools = GuestMemoryPools::try_new(pool_plan)?;
+        Self::load_from_verified_package_with_memory_pools(
+            package,
+            cnmt,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+            memory_pools,
+        )
+    }
+
+    fn load_from_verified_package_with_memory_pools(
+        package: &Pfs0Archive<'_>,
+        cnmt: &VerifiedCnmt,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+        memory_pools: GuestMemoryPools,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        config.validate()?;
 
         // Reconcile every CNMT row against the immutable outer PFS0 metadata
         // before opening the selected program NCA.
         let catalog: VerifiedPackageCatalog =
             reconcile_verified_cnmt_with_pfs0(package, cnmt)?;
 
-        let pool_plan = GuestMemoryPoolPlan::calculate(
-            config.guest_memory_budget_bytes,
-            APPLET_GAMEPLAY_DEFAULT_BYTES,
-        )?;
-        let memory_pools = GuestMemoryPools::try_new(pool_plan)?;
         let memory = GuestMemory::new_with_pools(
-            pool_plan.application_gameplay_bytes,
+            memory_pools.plan().application_gameplay_bytes,
             memory_pools.clone(),
         )?;
         let mut coordinator = GuestProcessSessionCoordinator::new();
@@ -521,6 +568,15 @@ impl AuthenticatedTitleRuntime {
     ) -> Result<(u64, u64, u64), AuthenticatedTitleRuntimeError> {
         if self.released {
             return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        // The guest's lazy Application pages and all Applet/System buffers share
+        // this same dynamic CPU-side ceiling. A reduction below current use is
+        // accepted without invalidating live leases; it only blocks new reserves.
+        if let Some(pools) = &self.memory_pools {
+            match pools.set_backing_budget_limit(requested_bytes) {
+                Ok(()) | Err(GuestMemoryPoolError::PoolExhausted) => {}
+                Err(error) => return Err(AuthenticatedTitleRuntimeError::MemoryPools(error)),
+            }
         }
         Ok(self.coordinator.set_guest_memory_backing_budget(
             &self.token, requested_bytes,
@@ -1053,7 +1109,11 @@ impl AuthenticatedTitleRuntime {
         &self,
         event: &MaxwellDrawEvent,
     ) -> Result<
-        Option<(GuestGraphicsShaderCacheKey, std::sync::Arc<CompiledGuestGraphicsShaderPair>)>,
+        Option<(
+            GuestGraphicsShaderCacheKey,
+            std::sync::Arc<CompiledGuestGraphicsShaderPair>,
+            Option<std::sync::Arc<PoolReservation>>,
+        )>,
         PendingDrawStageError,
     > {
         let mut vertex_a_slot = None;
@@ -1109,8 +1169,12 @@ impl AuthenticatedTitleRuntime {
             vertex_b: vertex_b.as_ref().map(stage_key),
             fragment: stage_key(&fragment),
         };
-        if let Some(cached) = self.guest_graphics_shader_cache.get(&key) {
-            return Ok(Some((key, std::sync::Arc::clone(cached))));
+        if let Some((cached, reservation)) = self.guest_graphics_shader_cache.get(&key) {
+            return Ok(Some((
+                key,
+                std::sync::Arc::clone(cached),
+                reservation.as_ref().map(std::sync::Arc::clone),
+            )));
         }
 
         let compiled = match (vertex_a.as_ref(), vertex_b.as_ref()) {
@@ -1132,7 +1196,12 @@ impl AuthenticatedTitleRuntime {
             ),
             (None, None) => return Err(PendingDrawStageError::GuestShaderStageConfiguration),
         }.map_err(PendingDrawStageError::GuestShaderTranslation)?;
-        Ok(Some((key, std::sync::Arc::new(compiled))))
+        let compiled = std::sync::Arc::new(compiled);
+        let reservation = reserve_compiled_shader_memory(
+            self.memory_pools.as_ref(),
+            &compiled,
+        )?;
+        Ok(Some((key, compiled, reservation)))
     }
 
     /// Atomically validate, plan, and stage every pending Maxwell draw event
@@ -1180,6 +1249,10 @@ impl AuthenticatedTitleRuntime {
         shader_cache_updates
             .try_reserve_exact(events.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut shader_memory_reservations = Vec::new();
+        shader_memory_reservations
+            .try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         let mut total_bytes = 0u64;
 
         for event in events {
@@ -1189,16 +1262,21 @@ impl AuthenticatedTitleRuntime {
                 .map_err(PendingDrawStageError::Plan)?;
 
             let guest_shaders = self.guest_graphics_shader_pair_for_draw(event)?;
-            if let Some((key, pair)) = guest_shaders.as_ref() {
+            if let Some((key, pair, reservation)) = guest_shaders {
                 self.append_guest_constant_buffer_uploads(
                     &mut plan,
                     &description.shader_state,
-                    pair,
+                    &pair,
                     limits,
                 )?;
-                shader_cache_updates.push((*key, std::sync::Arc::clone(pair)));
+                shader_cache_updates.push((key, std::sync::Arc::clone(&pair), reservation.as_ref().map(std::sync::Arc::clone)));
+                if let Some(reservation) = reservation {
+                    shader_memory_reservations.push(reservation);
+                }
+                shader_pairs.push(Some(pair));
+            } else {
+                shader_pairs.push(None);
             }
-            shader_pairs.push(guest_shaders.map(|(_, pair)| pair));
 
             let aligned_offset = align_up_u64(total_bytes, DRAW_STAGING_ALIGNMENT_BYTES)
                 .ok_or(PendingDrawStageError::Plan(
@@ -1271,7 +1349,7 @@ impl AuthenticatedTitleRuntime {
 
         // No fallible operation remains after queue transfer. Cache publication
         // is now allocation-free because capacity was reserved above.
-        for (key, pair) in shader_cache_updates {
+        for (key, pair, reservation) in shader_cache_updates {
             if self.guest_graphics_shader_cache.len() >= MAX_GUEST_GRAPHICS_SHADER_CACHE_ENTRIES
                 && !self.guest_graphics_shader_cache.contains_key(&key)
             {
@@ -1279,7 +1357,7 @@ impl AuthenticatedTitleRuntime {
                     self.guest_graphics_shader_cache.remove(&oldest);
                 }
             }
-            self.guest_graphics_shader_cache.insert(key, pair);
+            self.guest_graphics_shader_cache.insert(key, (pair, reservation));
         }
 
         Ok(Some(PendingGpuDrawBatch {
@@ -1288,6 +1366,7 @@ impl AuthenticatedTitleRuntime {
                 staging_bytes,
             },
             submission_ids,
+            _shader_memory_reservations: shader_memory_reservations,
         }))
     }
 
@@ -1550,6 +1629,47 @@ pub(crate) mod tests {
             &config,
             None,
         ).unwrap()
+    }
+
+    #[test]
+    fn compiled_shader_system_reservation_lives_until_last_gpu_batch_owner_drops() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+        use crate::maxwell_shader_spirv::SpirvShaderModule;
+
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let compiled = CompiledGuestGraphicsShaderPair {
+            vertex_spirv: SpirvShaderModule {
+                words: vec![0x0723_0203, 0x0001_0300, 0x5045_4101, 1, 0],
+                batch_lane_count: None,
+            },
+            fragment_spirv: SpirvShaderModule {
+                words: vec![0x0723_0203, 0x0001_0300, 0x5045_4101, 1, 0],
+                batch_lane_count: None,
+            },
+            vertex_digest: [0; 32],
+            fragment_digest: [0; 32],
+            vertex_inputs: std::collections::HashMap::new(),
+            constant_buffers: std::collections::HashMap::new(),
+        };
+        let expected_bytes = compiled.resident_memory_bytes().unwrap();
+        let lease = reserve_compiled_shader_memory(Some(&pools), &compiled)
+            .unwrap()
+            .unwrap();
+        assert_eq!(pools.snapshot().system_core_used_bytes, expected_bytes);
+
+        let gpu_batch_lease = std::sync::Arc::clone(&lease);
+        drop(lease);
+        assert_eq!(pools.snapshot().system_core_used_bytes, expected_bytes);
+
+        drop(gpu_batch_lease);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
     }
 
     #[test]

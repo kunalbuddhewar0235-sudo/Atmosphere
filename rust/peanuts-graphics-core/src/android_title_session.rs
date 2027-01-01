@@ -1950,6 +1950,37 @@ mod tests {
     }
 
     #[test]
+    fn title_launch_assigns_disjoint_cpu_gpu_shares_before_pool_planning() {
+        let plan = calculate_guest_memory_budget(GuestMemoryBudgetSample {
+            total_memory_bytes: 8 * 1024 * 1024 * 1024,
+            available_memory_bytes: 7 * 1024 * 1024 * 1024,
+            memory_threshold_bytes: 512 * 1024 * 1024,
+            low_memory: false,
+            low_ram_device: false,
+        });
+        assert_eq!(plan.status, TITLE_SESSION_OK);
+        assert_eq!(plan.guest_memory_budget_bytes, 4 * 1024 * 1024 * 1024);
+
+        let (cpu_budget, gpu_budget) = split_guest_memory_backing_budget(
+            plan.guest_memory_budget_bytes,
+        );
+        assert_eq!(cpu_budget, 3 * 1024 * 1024 * 1024);
+        assert_eq!(gpu_budget, 1024 * 1024 * 1024);
+
+        let pools = crate::guest_memory_pools::GuestMemoryPoolPlan::calculate(
+            cpu_budget,
+            crate::guest_memory_pools::APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let cpu_pool_ceiling = pools.application_gameplay_bytes
+            + pools.application_emergency_borrow_bytes
+            + pools.applet_gameplay_bytes
+            + pools.system_core_bytes
+            + pools.system_mod_asset_heap_bytes;
+        assert_eq!(cpu_pool_ceiling, cpu_budget);
+        assert_eq!(cpu_pool_ceiling + gpu_budget, plan.guest_memory_budget_bytes);
+    }
+
+    #[test]
     fn adaptive_title_create_rejects_android_low_memory_before_package_parsing() {
         let (path, fd) = create_temporary_file(b"not a package");
         let keys = [b'k'];

@@ -799,6 +799,17 @@ mod android {
             self.gpu_memory_manager.as_ref()
         }
 
+        /// Refresh the GPU backing admission ceiling from Android memory pressure.
+        /// Setting zero suspends new guest GPU allocations without invalidating
+        /// resources that are still referenced by submitted work.
+        pub fn set_tegra_gpu_memory_budget_limit(
+            &self,
+            budget_bytes: u64,
+        ) -> Option<crate::tegra_gpu_memory::GpuMemoryStats> {
+            self.gpu_memory_manager.as_ref()
+                .map(|manager| manager.set_budget_limit(budget_bytes))
+        }
+
         /// Creates or replaces the window swapchain and its image views.
         ///
         /// FIFO is selected explicitly so the presentation queue applies the
