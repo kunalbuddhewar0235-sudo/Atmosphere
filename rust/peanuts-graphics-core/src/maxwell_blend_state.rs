@@ -1,8 +1,9 @@
 //! B197 shared and per-render-target blend-state decoding for the bounded Vulkan path.
 //!
 //! This module translates B197 shared/per-target blend equations, supported
-//! factors, write masks and standard dynamic blend-color registers.
-//! Dual-source factors remain rejected until their shader outputs are implemented.
+//! factors, write masks, standard dynamic blend-color registers and dual-source
+//! factors. Dual-source factors are only valid with a remapped secondary output
+//! and a device that enables VK_FEATURE_DUAL_SRC_BLEND.
 
 use crate::maxwell_render_state::{
     MaxwellRenderStateSnapshot, RawBlendTargetState, RawGlobalBlendState, RawMethodValue,
@@ -68,6 +69,25 @@ impl GuestColorBlendAttachment {
     /// Convert the guest bit patterns for vkCmdSetBlendConstants.
     pub fn blend_constants(self) -> [f32; 4] {
         self.blend_constant_bits.map(f32::from_bits)
+    }
+
+    /// True when a color or alpha equation consumes Maxwell's secondary
+    /// fragment output (SPH target 1, remapped to SPIR-V Location 0, Index 1).
+    pub fn uses_dual_source(self) -> bool {
+        [
+            self.source_color,
+            self.destination_color,
+            self.source_alpha,
+            self.destination_alpha,
+        ]
+        .into_iter()
+        .any(|factor| matches!(
+            factor,
+            vk::BlendFactor::SRC1_COLOR
+                | vk::BlendFactor::ONE_MINUS_SRC1_COLOR
+                | vk::BlendFactor::SRC1_ALPHA
+                | vk::BlendFactor::ONE_MINUS_SRC1_ALPHA
+        ))
     }
 
     /// Stable equation/enable/write-mask words included in the pipeline key.
@@ -142,11 +162,13 @@ fn decode_factor(
         0x0000_c002 | 0x0000_000f => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
         0x0000_c003 => vk::BlendFactor::CONSTANT_ALPHA,
         0x0000_c004 => vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
-        // Dual-source factors need a second fragment output, which this
-        // single-output pipeline deliberately rejects.
-        0x0000_c900..=0x0000_c903 | 0x0000_0010..=0x0000_0013 => {
-            return Err(MaxwellBlendStateError::UnsupportedBlendFactor { field, raw });
-        }
+        // B197 SRC1 factors consume the secondary fragment color output.
+        // The draw path remaps SPH target 1 to SPIR-V Location 0, Index 1 and
+        // validates VK_FEATURE_DUAL_SRC_BLEND and maxFragmentDualSrcAttachments.
+        0x0000_c900 | 0x0000_0010 => vk::BlendFactor::SRC1_COLOR,
+        0x0000_c901 | 0x0000_0011 => vk::BlendFactor::ONE_MINUS_SRC1_COLOR,
+        0x0000_c902 | 0x0000_0012 => vk::BlendFactor::SRC1_ALPHA,
+        0x0000_c903 | 0x0000_0013 => vk::BlendFactor::ONE_MINUS_SRC1_ALPHA,
         other => {
             return Err(MaxwellBlendStateError::UnsupportedBlendFactor {
                 field,
@@ -452,16 +474,39 @@ mod tests {
     }
 
     #[test]
-    fn rejects_dual_source_factors_until_secondary_fragment_outputs_exist() {
+    fn translates_gl_and_d3d_dual_source_blend_factors() {
         let mut snapshot = rgba8_blending_snapshot();
         snapshot.blend_targets[0].color_source_factor = value(0xc900);
-        assert_eq!(
-            decode_guest_blend_attachment(&snapshot),
-            Err(MaxwellBlendStateError::UnsupportedBlendFactor {
-                field: "color_source_factor",
-                raw: 0xc900,
-            }),
-        );
+        snapshot.blend_targets[0].color_destination_factor = value(0xc901);
+        snapshot.blend_targets[0].alpha_source_factor = value(0xc902);
+        snapshot.blend_targets[0].alpha_destination_factor = value(0xc903);
+
+        let gl = decode_guest_blend_attachment(&snapshot)
+            .expect("GL SRC1 blend factors");
+        assert_eq!(gl.source_color, vk::BlendFactor::SRC1_COLOR);
+        assert_eq!(gl.destination_color, vk::BlendFactor::ONE_MINUS_SRC1_COLOR);
+        assert_eq!(gl.source_alpha, vk::BlendFactor::SRC1_ALPHA);
+        assert_eq!(gl.destination_alpha, vk::BlendFactor::ONE_MINUS_SRC1_ALPHA);
+        assert!(gl.uses_dual_source());
+
+        snapshot.blend_targets[0].color_source_factor = value(0x10);
+        snapshot.blend_targets[0].color_destination_factor = value(0x11);
+        snapshot.blend_targets[0].alpha_source_factor = value(0x12);
+        snapshot.blend_targets[0].alpha_destination_factor = value(0x13);
+        let d3d = decode_guest_blend_attachment(&snapshot)
+            .expect("D3D SRC1 blend factors");
+        assert_eq!(d3d.source_color, vk::BlendFactor::SRC1_COLOR);
+        assert_eq!(d3d.destination_color, vk::BlendFactor::ONE_MINUS_SRC1_COLOR);
+        assert_eq!(d3d.source_alpha, vk::BlendFactor::SRC1_ALPHA);
+        assert_eq!(d3d.destination_alpha, vk::BlendFactor::ONE_MINUS_SRC1_ALPHA);
+        assert!(d3d.uses_dual_source());
+    }
+
+    #[test]
+    fn non_dual_source_factors_do_not_enable_the_secondary_shader_output() {
+        let state = decode_guest_blend_attachment(&rgba8_blending_snapshot())
+            .expect("ordinary blend factors");
+        assert!(!state.uses_dual_source());
     }
 
     #[test]
