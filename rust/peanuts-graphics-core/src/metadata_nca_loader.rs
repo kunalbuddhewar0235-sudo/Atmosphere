@@ -193,7 +193,7 @@ impl MetadataNcaDiscoveryError {
                 "NCA_FS_INTEGRITY_FAIL:code={error_code}:{error_name}:verified={blocks_verified}:block={}:offset={}:section={section_start_sector}-{section_end_sector}@{section_offset_bytes}:data={data_offset_bytes}+{data_size_bytes}:block_size={hash_block_size}:hash={hash_region_offset}+{hash_region_size}:data_region={data_region_offset}+{data_region_size}:enc={encryption_type:?}:fs={filesystem_index}:src={key_source}:kg={key_generation}/{key_generation2}/{proper_key_generation}:ki={key_index}:rid={}:iv={aes_ctr_upper_iv:016x}",
                 mismatch_block_index.map_or_else(|| "none".to_owned(), |value| value.to_string()),
                 failing_block_offset_bytes.map_or_else(|| "none".to_owned(), |value| value.to_string()),
-                u8::from(has_rights_id),
+                if *has_rights_id { 1 } else { 0 },
             ),
             Self::NcaFilesystem(NcaFilesystemOpenError::FileSystemHeader(
                 NcaFsHeaderError::IntegrityVerificationFailed {
