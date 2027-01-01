@@ -916,7 +916,7 @@ mod tests {
         let mut ui = DiagnosticUiModel::default();
         // 2400x1080 is 20:9. A centered 16:9 viewport is 1920x1080,
         // leaving 240px bars on each side. Tap the Memory tab inside viewport.
-        ui.handle_touch(240.0 + 2.0 * 155.0 + 40.0, 64.0, 2400, 1080);
+        ui.handle_touch(240.0 + (18.0 + 2.0 * 155.0 + 40.0) * 2.0, 64.0 * 2.0, 2400, 1080);
         assert_eq!(ui.selected_tab(), DiagnosticTab::Memory);
         // This tap falls in the left letterbox and must not select a tab.
         ui.select_tab(DiagnosticTab::Dashboard);
