@@ -19,7 +19,8 @@ use crate::{
     },
     nca_ctr_reader::{NcaCtrReaderError, NcaCtrSectionSource},
     nca_fs_header::{
-        parse_nca_fs_header, verify_nca_section_and_open_pfs0, NcaEncryptionType,
+        parse_nca_fs_header, verify_nca_section_and_open_pfs0,
+        verify_nca_section_and_open_romfs, NcaEncryptionType,
         NcaFsHeaderError, NcaFsHeaderMetadata, NcaFsType, NcaVerifiedDataSource,
         ENCRYPTION_AES_CTR, ENCRYPTION_NONE,
     },
@@ -67,6 +68,8 @@ pub enum NcaFilesystemOpenError {
     CtrReader(NcaCtrReaderError),
     SectionRangeInvalid,
     UnexpectedContentType { expected: u8, actual: u8 },
+    UnexpectedFileSystemType { expected: NcaFsType, actual: NcaFsType },
+    Ivfc(crate::nca_ivfc::NcaIvfcError),
 }
 
 struct PlainNcaSectionSource<'a> {
@@ -221,6 +224,7 @@ pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry<R>(
         None,
         true,
         Some(NCA_CONTENT_TYPE_META),
+        NcaFsType::PartitionFs,
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -250,14 +254,17 @@ fn verify_and_consume<R>(
         &[u8],
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
-    let verified = verify_nca_section_and_open_pfs0(
-        fs_header,
-        fs_info,
-        entry.len(),
-        section_source,
-        uses_aes_ctr,
-    )
-    .map_err(NcaFilesystemOpenError::FileSystemHeader)?;
+    let verified = match fs_metadata.fs_type {
+        NcaFsType::PartitionFs => verify_nca_section_and_open_pfs0(
+            fs_header, fs_info, entry.len(), section_source, uses_aes_ctr,
+        ).map_err(NcaFilesystemOpenError::FileSystemHeader)?,
+        NcaFsType::RomFs => verify_nca_section_and_open_romfs(
+            fs_header, fs_info, entry.len(), section_source,
+        ).map_err(|error| match error {
+            NcaFsHeaderError::Ivfc(ivfc) => NcaFilesystemOpenError::Ivfc(ivfc),
+            other => NcaFilesystemOpenError::FileSystemHeader(other),
+        })?,
+    };
 
     if !entry.is_stable() || !section_source.is_stable() {
         return Err(NcaFilesystemOpenError::SourceChanged);
@@ -302,6 +309,7 @@ fn with_verified_nca_filesystem_inner<R>(
     ticket_key_file_contents: Option<&[u8]>,
     require_production_sign1: bool,
     expected_content_type: Option<u8>,
+    expected_fs_type: NcaFsType,
     filesystem_index: usize,
     consume: impl FnOnce(
         &NcaVerifiedDataSource<'_>,
@@ -358,14 +366,16 @@ fn with_verified_nca_filesystem_inner<R>(
 
     let fs_metadata =
         parse_nca_fs_header(fs_header).map_err(NcaFilesystemOpenError::FileSystemHeader)?;
-    fs_metadata
-        .validate_contiguous_hashed_pfs0()
-        .map_err(NcaFilesystemOpenError::FileSystemHeader)?;
-    if fs_metadata.fs_type != NcaFsType::PartitionFs {
-        return Err(NcaFilesystemOpenError::FileSystemHeader(
-            NcaFsHeaderError::UnsupportedPfs0Layout,
-        ));
+    if fs_metadata.fs_type != expected_fs_type {
+        return Err(NcaFilesystemOpenError::UnexpectedFileSystemType {
+            expected: expected_fs_type,
+            actual: fs_metadata.fs_type,
+        });
     }
+    match expected_fs_type {
+        NcaFsType::PartitionFs => fs_metadata.validate_contiguous_hashed_pfs0(),
+        NcaFsType::RomFs => fs_metadata.validate_contiguous_hashed_romfs(),
+    }.map_err(NcaFilesystemOpenError::FileSystemHeader)?;
 
     let file_system_info = NcaFileSystemInfoFfi {
         start_sector: fs_info.start_sector,
@@ -621,6 +631,63 @@ pub fn with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header<R>
         None,
         filesystem_index,
         consume,
+    )
+}
+
+/// Opens an unpatched, authenticated NCA RomFS after production Sign1
+/// verification and all six IVFC SHA-256 levels have been checked.
+pub fn with_authenticated_nca_romfs<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        None,
+        None,
+        None,
+        true,
+        None,
+        NcaFsType::RomFs,
+        filesystem_index,
+        move |verified, metadata, fs_metadata, _decrypted_main_header| {
+            consume(verified, metadata, fs_metadata)
+        },
+    )
+}
+
+/// Rights-ID variant of authenticated RomFS opening. The title key must be
+/// explicitly supplied by the user and match the NCA's exact Rights ID.
+pub fn with_authenticated_nca_romfs_with_title_keys<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        Some(title_keys_contents),
+        None,
+        None,
+        true,
+        None,
+        NcaFsType::RomFs,
+        filesystem_index,
+        move |verified, metadata, fs_metadata, _decrypted_main_header| {
+            consume(verified, metadata, fs_metadata)
+        },
     )
 }
 
