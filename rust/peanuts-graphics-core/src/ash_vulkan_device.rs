@@ -2395,6 +2395,10 @@ mod android {
                 vk::Format,
                 vk::RenderPass,
                 vk::Extent2D,
+                vk::Image,
+                vk::Framebuffer,
+                vk::RenderPass,
+                bool,
             ) -> Result<(), vk::Result>,
         {
             let unsubmitted = |error: vk::Result| super::SwapchainPresentError {
@@ -2438,6 +2442,15 @@ mod android {
             let image_index_usize = image_index as usize;
             let framebuffer = match swapchain.framebuffers.get(image_index_usize).copied() {
                 Some(framebuffer) => framebuffer,
+                None => {
+                    let recovery = frame_sync.recover_after_acquire_failure();
+                    return Err(unsubmitted(
+                        recovery.err().unwrap_or(vk::Result::ERROR_VALIDATION_FAILED_EXT),
+                    ));
+                }
+            };
+            let swapchain_image = match swapchain.images.get(image_index_usize).copied() {
+                Some(image) => image,
                 None => {
                     let recovery = frame_sync.recover_after_acquire_failure();
                     return Err(unsubmitted(
@@ -2498,6 +2511,10 @@ mod android {
                     swapchain.info.format,
                     swapchain.render_pass,
                     swapchain.info.extent,
+                    swapchain_image,
+                    framebuffer,
+                    swapchain.load_render_pass,
+                    swapchain.transfer_dst_supported,
                 );
                 self.device.cmd_end_render_pass(frame_sync.command_buffer);
                 if let Err(record_error) = record_result {
@@ -2595,7 +2612,12 @@ mod android {
                 vk::Extent2D,
             ) -> Result<(), vk::Result>,
         {
-            self.present_frame_with_recorder_tracked(clear_color, record_draws)
+            self.present_frame_with_recorder_tracked(
+                clear_color,
+                |command_buffer, format, render_pass, extent, _image, _framebuffer, _load_pass, _transfer_dst| {
+                    record_draws(command_buffer, format, render_pass, extent)
+                },
+            )
                 .map(|outcome| outcome.status)
                 .map_err(|err| err.error)
         }
@@ -2615,7 +2637,7 @@ mod android {
             &mut self,
             clear_color: [f32; 4],
         ) -> Result<super::SwapchainPresentOutcome, super::SwapchainPresentError> {
-            self.present_frame_with_recorder_tracked(clear_color, |_, _, _, _| Ok(()))
+            self.present_frame_with_recorder_tracked(clear_color, |_, _, _, _, _, _, _, _| Ok(()))
         }
 
         /// Present a native Rust UI made from solid-color rectangles.
@@ -2643,7 +2665,7 @@ mod android {
             let device = Arc::clone(&self.device);
             self.present_frame_with_recorder_tracked(
                 clear_color,
-                move |command_buffer, _format, _render_pass, extent| {
+                move |command_buffer, _format, _render_pass, extent, _image, _framebuffer, _load_pass, _transfer_dst| {
                     let mut start = 0usize;
                     while start < overlays.len() {
                         let color = overlays[start].color;
@@ -2703,7 +2725,7 @@ mod android {
             let mut executor_error: Option<VulkanGraphicsExecutorError> = None;
             let status = self.present_frame_with_recorder_tracked(
                 clear_color,
-                |cmd, format, render_pass, extent| {
+                |cmd, format, render_pass, extent, _image, _framebuffer, _load_pass, _transfer_dst| {
                     match executor.record_draws(cmd, format, render_pass, extent, batch) {
                         Ok(()) => Ok(()),
                         Err(error) => {
@@ -2743,7 +2765,7 @@ mod android {
             let mut executor_error: Option<VulkanGraphicsExecutorError> = None;
             let status = self.present_frame_with_recorder_tracked(
                 clear_color,
-                |cmd, format, render_pass, extent| {
+                |cmd, format, render_pass, extent, _image, _framebuffer, _load_pass, _transfer_dst| {
                     match executor.record_draws_with_native_buffers(
                         cmd, format, render_pass, extent, batch, native_buffers,
                     ) {
@@ -2789,7 +2811,7 @@ mod android {
             let mut texture_leases: Option<RecordedGuestTextureLeases<'a>> = None;
             let status = self.present_frame_with_recorder_tracked(
                 clear_color,
-                |cmd, format, render_pass, extent| {
+                |cmd, format, render_pass, extent, _image, _framebuffer, _load_pass, _transfer_dst| {
                     match executor.record_draws_with_native_resources(
                         cmd,
                         format,
@@ -2846,7 +2868,7 @@ mod android {
             let mut texture_leases: Option<RecordedGuestTextureLeases<'a>> = None;
             let status = self.present_frame_with_recorder_tracked(
                 clear_color,
-                |cmd, format, render_pass, extent| {
+                |cmd, format, render_pass, extent, _image, _framebuffer, _load_pass, _transfer_dst| {
                     match executor.record_draws_with_native_texture_groups(
                         cmd,
                         format,
