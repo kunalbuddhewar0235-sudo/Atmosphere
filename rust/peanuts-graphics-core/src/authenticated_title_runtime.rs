@@ -1610,8 +1610,14 @@ pub(crate) mod tests {
         };
         const NOP: u32 = 0xD503_201F;
         const SVC_EXIT_PROCESS: u32 = 0xD400_00E1;
-        let pool_plan = GuestMemoryPoolPlan::calculate(
+        // Match Android's production title-session path: Application/
+        // Applet/System pools are planned from the CPU-side host share, not
+        // from the entire aggregate guest backing ceiling.
+        let cpu_backing_budget = crate::guest_memory_budget::split_guest_memory_backing_budget(
             MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        ).0;
+        let pool_plan = GuestMemoryPoolPlan::calculate(
+            cpu_backing_budget,
             APPLET_GAMEPLAY_DEFAULT_BYTES,
         ).unwrap();
         let pools = GuestMemoryPools::try_new(pool_plan).unwrap();
