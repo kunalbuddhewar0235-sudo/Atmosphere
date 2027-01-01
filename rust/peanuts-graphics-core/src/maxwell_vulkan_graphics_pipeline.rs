@@ -3943,17 +3943,19 @@ mod tests {
         ));
 
         let limits = no_feature.with_logic_op_feature(true);
+        let decoded = validate_guest_logic_op_state(
+            &snapshot,
+            blend,
+            &limits,
+            vk::Format::R8G8B8A8_UNORM,
+        )
+        .expect("enabled XOR logic-op request is supported");
         assert_eq!(
-            validate_guest_logic_op_state(
-                &snapshot,
-                blend,
-                &limits,
-                vk::Format::R8G8B8A8_UNORM,
-            ),
-            Ok(GuestLogicOpState {
+            decoded,
+            GuestLogicOpState {
                 enabled: true,
                 operation: vk::LogicOp::XOR,
-            }),
+            },
         );
         assert!(matches!(
             validate_guest_logic_op_state(
