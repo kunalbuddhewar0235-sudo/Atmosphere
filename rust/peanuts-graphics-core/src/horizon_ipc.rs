@@ -40,7 +40,7 @@ use crate::nvdrv::{
 use crate::process_nvdrv_memory::ProcessNvDrvMemoryApi;
 use crate::fsp_srv::{
     decode_fsp_path_buffer, encode_directory_entry, FspDirectoryEntry,
-    FspReadOnlyBackend, MAX_FSP_OPEN_FILE_BYTES, MAX_FSP_READ_BYTES,
+    FspReadOnlyBackend, MAX_FSP_READ_BYTES,
     HORIZON_DIRECTORY_ENTRY_SIZE,
 };
 use std::collections::{HashMap, VecDeque};
@@ -167,7 +167,11 @@ enum IpcServiceKind {
 #[derive(Clone)]
 enum FspObjectState {
     FileSystem(Arc<dyn FspReadOnlyBackend>),
-    File(Arc<[u8]>),
+    File {
+        backend: Arc<dyn FspReadOnlyBackend>,
+        path: String,
+        file_size: u64,
+    },
     Directory(Arc<Mutex<FspDirectoryState>>),
 }
 
@@ -6132,10 +6136,15 @@ impl GuestIpcRuntime {
                             return Ok(());
                         }
                         let path = Self::read_fsp_path(process, request)?;
-                        match backend.read_file(&path, MAX_FSP_OPEN_FILE_BYTES) {
-                            Ok(bytes) => self.publish_fsp_object(
+                        match backend.file_size(&path) {
+                            Ok(file_size) => self.publish_fsp_object(
                                 process, session_index, session, domain,
-                                IpcServiceKind::FspFile, FspObjectState::File(bytes),
+                                IpcServiceKind::FspFile,
+                                FspObjectState::File {
+                                    backend: Arc::clone(&backend),
+                                    path,
+                                    file_size,
+                                },
                                 output_domain_ids, output_domain_count, output_handle,
                             )?,
                             Err(_) => *result = RESULT_NOT_SUPPORTED,
@@ -6177,7 +6186,7 @@ impl GuestIpcRuntime {
                     object.session_object_id == session.object_id
                         && object.domain_object_id == object_key
                 }).map(|object| object.state.clone());
-                let Some(FspObjectState::File(bytes)) = state else {
+                let Some(FspObjectState::File { backend, path, file_size }) = state else {
                     return Err(HorizonIpcError::InvalidHandle);
                 };
                 match command_id {
@@ -6193,28 +6202,33 @@ impl GuestIpcRuntime {
                         let requested = read_u64(payload, 8).ok_or(HorizonIpcError::InvalidMessage)?;
                         let option = read_u32(payload, 16).ok_or(HorizonIpcError::InvalidMessage)?;
                         let output = request.receive_buffers[0];
-                        let requested = usize::try_from(requested)
+                        let requested_usize = usize::try_from(requested)
                             .map_err(|_| HorizonIpcError::InvalidMessage)?;
-                        if option != 0 || requested > MAX_FSP_READ_BYTES
-                            || requested as u64 > output.size
+                        if option != 0 || requested_usize > MAX_FSP_READ_BYTES
+                            || requested > output.size
                         {
                             *result = RESULT_NOT_SUPPORTED;
                             return Ok(());
                         }
-                        let offset = usize::try_from(offset)
-                            .map_err(|_| HorizonIpcError::InvalidMessage)?;
-                        if offset > bytes.len() {
+                        if offset > file_size {
                             *result = RESULT_NOT_SUPPORTED;
                             return Ok(());
                         }
-                        let count = requested.min(bytes.len() - offset);
-                        let end = offset.checked_add(count).ok_or(HorizonIpcError::InvalidMessage)?;
+                        let count = usize::try_from(requested.min(file_size - offset))
+                            .map_err(|_| HorizonIpcError::InvalidMessage)?;
+                        let bytes = match backend.read_file_range(&path, offset, count as u64) {
+                            Ok(bytes) if bytes.len() == count => bytes,
+                            _ => {
+                                *result = RESULT_NOT_SUPPORTED;
+                                return Ok(());
+                            }
+                        };
                         if count != 0 {
                             if output.address == 0 {
                                 return Err(HorizonIpcError::InvalidPointer);
                             }
                             process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?
-                                .write(output.address, &bytes[offset..end])
+                                .write(output.address, &bytes)
                                 .map_err(|_| HorizonIpcError::InvalidPointer)?;
                         }
                         write_u64(body, 0, count as u64);
@@ -6226,7 +6240,7 @@ impl GuestIpcRuntime {
                     // IFile::GetSize(out s64).
                     4 if payload.is_empty() && request.pointer_count == 0
                         && request.send_count == 0 && request.receive_count == 0 => {
-                        write_u64(body, 0, bytes.len() as u64);
+                        write_u64(body, 0, file_size);
                         *body_len = 8;
                     }
                     _ => *result = RESULT_NOT_SUPPORTED,
@@ -14627,6 +14641,144 @@ mod fsp_ipc_tests {
         bytes
     }
 
+    struct FspRangeOnlyBackend {
+        file_size: u64,
+    }
+
+    impl FspReadOnlyBackend for FspRangeOnlyBackend {
+        fn entry_type(
+            &self,
+            path: &str,
+        ) -> Result<crate::fsp_srv::FspEntryType, crate::fsp_srv::FspError> {
+            if path == "large.bin" {
+                Ok(crate::fsp_srv::FspEntryType::File)
+            } else {
+                Err(crate::fsp_srv::FspError::NotFound)
+            }
+        }
+
+        fn read_file(
+            &self,
+            _path: &str,
+            _maximum_bytes: u64,
+        ) -> Result<Arc<[u8]>, crate::fsp_srv::FspError> {
+            Err(crate::fsp_srv::FspError::FileTooLarge)
+        }
+
+        fn file_size(&self, path: &str) -> Result<u64, crate::fsp_srv::FspError> {
+            if path == "large.bin" {
+                Ok(self.file_size)
+            } else {
+                Err(crate::fsp_srv::FspError::NotFound)
+            }
+        }
+
+        fn read_file_range(
+            &self,
+            path: &str,
+            offset: u64,
+            maximum_bytes: u64,
+        ) -> Result<Vec<u8>, crate::fsp_srv::FspError> {
+            if path != "large.bin" {
+                return Err(crate::fsp_srv::FspError::NotFound);
+            }
+            if offset > self.file_size {
+                return Err(crate::fsp_srv::FspError::InvalidOffset);
+            }
+            let count = usize::try_from(maximum_bytes.min(self.file_size - offset))
+                .map_err(|_| crate::fsp_srv::FspError::FileTooLarge)?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(count)
+                .map_err(|_| crate::fsp_srv::FspError::AllocationFailure)?;
+            bytes.resize(count, 0x5a);
+            Ok(bytes)
+        }
+
+        fn read_directory(
+            &self,
+            _path: &str,
+        ) -> Result<Vec<FspDirectoryEntry>, crate::fsp_srv::FspError> {
+            Err(crate::fsp_srv::FspError::NotDirectory)
+        }
+    }
+
+    #[test]
+    fn fsp_file_reads_bounded_ranges_without_materializing_large_files() {
+        let file_size = 128 * 1024 * 1024u64;
+        let backend: Arc<dyn FspReadOnlyBackend> =
+            Arc::new(FspRangeOnlyBackend { file_size });
+        let mut ipc = GuestIpcRuntime::new();
+        ipc.mount_read_only_fsp_filesystem(backend).unwrap();
+        let mut process = process_with_memory();
+        let (_, proxy_handle) =
+            ipc.insert_session(&mut process, IpcServiceKind::FspProxy).unwrap();
+        let proxy_index = ipc.session_index_for_handle(&process, proxy_handle).unwrap();
+        let proxy_session = ipc.sessions[proxy_index].unwrap();
+
+        let mut body = [0u8; 24];
+        let mut body_len = 0usize;
+        let mut domain_ids = [0u32; 1];
+        let mut domain_count = 0usize;
+        let mut output_handle = None;
+        let mut result = RESULT_SUCCESS;
+        ipc.dispatch_fsp_cmif(
+            &mut process, proxy_index, proxy_session, IpcServiceKind::FspProxy,
+            false, 0, &empty_request(), 2, &[],
+            &mut body, &mut body_len, &mut domain_ids, &mut domain_count,
+            &mut output_handle, &mut result,
+        ).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        let filesystem_handle = output_handle.unwrap().0;
+        let filesystem_index = ipc.session_index_for_handle(&process, filesystem_handle).unwrap();
+        let filesystem_session = ipc.sessions[filesystem_index].unwrap();
+
+        write_memory(&mut process, 0x10_000, b"large.bin\0");
+        let mut path_request = empty_request();
+        path_request.pointer_count = 1;
+        path_request.pointer_buffers[0] = GuestIpcPointerBuffer {
+            address: 0x10_000, index: 0, size: 10,
+        };
+        result = RESULT_SUCCESS;
+        ipc.dispatch_fsp_cmif(
+            &mut process, filesystem_index, filesystem_session, IpcServiceKind::FspFileSystem,
+            false, 0, &path_request, 8, &1u32.to_le_bytes(),
+            &mut body, &mut body_len, &mut domain_ids, &mut domain_count,
+            &mut output_handle, &mut result,
+        ).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        let file_handle = output_handle.unwrap().0;
+        let file_index = ipc.session_index_for_handle(&process, file_handle).unwrap();
+        let file_session = ipc.sessions[file_index].unwrap();
+
+        result = RESULT_SUCCESS;
+        ipc.dispatch_fsp_cmif(
+            &mut process, file_index, file_session, IpcServiceKind::FspFile,
+            false, 0, &empty_request(), 4, &[],
+            &mut body, &mut body_len, &mut domain_ids, &mut domain_count,
+            &mut output_handle, &mut result,
+        ).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        assert_eq!(read_u64(&body, 0), Some(file_size));
+
+        let mut read_request = empty_request();
+        read_request.receive_count = 1;
+        read_request.receive_buffers[0] = GuestIpcMappedBuffer { address: 0x10_100, size: 8 };
+        let mut read_payload = [0u8; 20];
+        write_u64(&mut read_payload, 0, file_size - 3);
+        write_u64(&mut read_payload, 8, 8);
+        write_u32(&mut read_payload, 16, 0);
+        result = RESULT_SUCCESS;
+        ipc.dispatch_fsp_cmif(
+            &mut process, file_index, file_session, IpcServiceKind::FspFile,
+            false, 0, &read_request, 0, &read_payload,
+            &mut body, &mut body_len, &mut domain_ids, &mut domain_count,
+            &mut output_handle, &mut result,
+        ).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        assert_eq!(read_u64(&body, 0), Some(3));
+        assert_eq!(read_memory(&process, 0x10_100, 3), vec![0x5a; 3]);
+    }
+
     #[test]
     fn sm_name_resolves_fsp_srv_only_with_exact_eight_byte_name() {
         assert_eq!(builtin_service_for_name(b"fsp-srv\0"), Some(IpcServiceKind::FspProxy));
@@ -14961,7 +15113,11 @@ mod fsp_ipc_tests {
         ipc.fsp_objects.push(FspObjectEntry {
             session_object_id: 1,
             domain_object_id: 2,
-            state: FspObjectState::File(Arc::from(&b"x"[..])),
+            state: FspObjectState::File {
+                backend: Arc::new(FspMemoryBackend::new()),
+                path: "asset.bin".to_owned(),
+                file_size: 1,
+            },
         });
         ipc.unmount_read_only_fsp_filesystem();
         assert!(ipc.fsp_backend.is_none());

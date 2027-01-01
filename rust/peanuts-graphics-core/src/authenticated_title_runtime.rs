@@ -414,6 +414,74 @@ fn read_romfs_file_from_pfs0_package(
     .map_err(AuthenticatedTitleRuntimeError::NcaFilesystem)
 }
 
+/// Reads one authenticated RomFS file range from a PFS0 package.
+fn read_romfs_file_range_from_pfs0_package(
+    source: &dyn ReadAt,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+    offset: u64,
+    maximum_bytes: u64,
+) -> Result<(u64, Vec<u8>), AuthenticatedTitleRuntimeError> {
+    let cnmt = discover_verified_cnmt_from_pfs0_package(
+        source, prod_keys_contents, title_keys_contents, filesystem_index,
+    ).map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+    let package = Pfs0Archive::parse(source).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+    let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt)
+        .map_err(AuthenticatedTitleRuntimeError::Catalog)?;
+    let matched = catalog.verify_nca_content_hash_default(&package, content_id)
+        .map_err(AuthenticatedTitleRuntimeError::NcaContentHash)?;
+    crate::nca_filesystem::read_authenticated_nca_romfs_file_range(
+        &matched, prod_keys_contents, title_keys_contents, filesystem_index,
+        path, offset, maximum_bytes,
+    ).map_err(AuthenticatedTitleRuntimeError::NcaFilesystem)
+}
+
+/// Reads a bounded range from an authenticated NSP/PFS0 package or XCI secure
+/// partition. The NCA and IVFC checks remain ahead of every returned range.
+fn read_romfs_file_range_from_package_source(
+    source: &dyn ReadAt,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+    offset: u64,
+    maximum_bytes: u64,
+) -> Result<(u64, Vec<u8>), AuthenticatedTitleRuntimeError> {
+    if !source.is_stable() || source.len() < 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let source_len = source.len();
+    let mut magic = [0u8; 4];
+    source.read_exact_at(0, &mut magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &magic == b"PFS0" {
+        return read_romfs_file_range_from_pfs0_package(
+            source, content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, path, offset, maximum_bytes,
+        );
+    }
+    const XCI_CARD_MAGIC_OFFSET: u64 = 0x1100;
+    if source_len < XCI_CARD_MAGIC_OFFSET + 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let mut card_magic = [0u8; 4];
+    source.read_exact_at(XCI_CARD_MAGIC_OFFSET, &mut card_magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &card_magic != b"HEAD" {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let secure_source = XciSecurePackageSource::new(source)
+        .map_err(AuthenticatedTitleRuntimeError::XciPackageSource)?;
+    read_romfs_file_range_from_pfs0_package(
+        &secure_source, content_id, prod_keys_contents, title_keys_contents,
+        filesystem_index, path, offset, maximum_bytes,
+    )
+}
+
 /// Reads an authenticated RomFS file from an NSP/PFS0 package or XCI secure
 /// partition. This is a read-only content primitive; it does not register a
 /// guest filesystem object or apply BKTR patch relocation.
@@ -817,6 +885,50 @@ impl AuthenticatedTitleRomFsBackend {
         )
     }
 
+    fn read_file_range_inner(
+        &self,
+        path: &str,
+        offset: u64,
+        maximum_bytes: u64,
+    ) -> Result<(u64, Vec<u8>), AuthenticatedTitleRuntimeError> {
+        if let (Some(update_source), Some(update_content_id)) =
+            (self.update_source.as_ref(), self.update_content_id.as_ref())
+        {
+            let prefixes = romfs_path_prefixes(path)?;
+            for (index, prefix) in prefixes.iter().enumerate() {
+                match read_romfs_entry_type_from_package_source(
+                    update_source, update_content_id, self.prod_keys_contents(),
+                    self.title_keys_contents(), self.filesystem_index, prefix,
+                ) {
+                    Ok(RomFsEntryType::File) if index + 1 < prefixes.len() => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
+                        ));
+                    }
+                    Ok(RomFsEntryType::File) => {
+                        return read_romfs_file_range_from_package_source(
+                            update_source, update_content_id, self.prod_keys_contents(),
+                            self.title_keys_contents(), self.filesystem_index, path,
+                            offset, maximum_bytes,
+                        );
+                    }
+                    Ok(RomFsEntryType::Directory) if index + 1 == prefixes.len() => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::ExpectedFile),
+                        ));
+                    }
+                    Ok(RomFsEntryType::Directory) => {}
+                    Err(error) if is_missing_romfs_entry(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        read_romfs_file_range_from_package_source(
+            &self.base_source, &self.base_content_id, self.prod_keys_contents(),
+            self.title_keys_contents(), self.filesystem_index, path, offset, maximum_bytes,
+        )
+    }
+
     fn read_directory_inner(
         &self,
         path: &str,
@@ -907,6 +1019,27 @@ impl crate::fsp_srv::FspReadOnlyBackend for AuthenticatedTitleRomFsBackend {
         let bytes = self.read_file_inner(&path, maximum_bytes)
             .map_err(|error| map_authenticated_romfs_error_to_fsp(&error))?;
         Ok(std::sync::Arc::from(bytes))
+    }
+
+    fn file_size(&self, path: &str) -> Result<u64, crate::fsp_srv::FspError> {
+        let path = crate::fsp_srv::normalize_fsp_path(path)
+            .map_err(|_| crate::fsp_srv::FspError::InvalidPath)?;
+        self.read_file_range_inner(&path, 0, 0)
+            .map(|(file_size, _)| file_size)
+            .map_err(|error| map_authenticated_romfs_error_to_fsp(&error))
+    }
+
+    fn read_file_range(
+        &self,
+        path: &str,
+        offset: u64,
+        maximum_bytes: u64,
+    ) -> Result<Vec<u8>, crate::fsp_srv::FspError> {
+        let path = crate::fsp_srv::normalize_fsp_path(path)
+            .map_err(|_| crate::fsp_srv::FspError::InvalidPath)?;
+        self.read_file_range_inner(&path, offset, maximum_bytes)
+            .map(|(_, bytes)| bytes)
+            .map_err(|error| map_authenticated_romfs_error_to_fsp(&error))
     }
 
     fn read_directory(

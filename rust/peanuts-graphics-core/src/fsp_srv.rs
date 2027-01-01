@@ -52,19 +52,41 @@ pub enum FspError {
     NotDirectory,
     ReadOnly,
     FileTooLarge,
+    InvalidOffset,
     SourceChanged,
     AllocationFailure,
     BackendFailure,
 }
 
-/// Immutable filesystem view exposed through FSP-SRV. Implementations must
-/// reject traversal and return only content whose package/NCA/IVFC gates have
-/// already succeeded. File payloads are shared immutable storage so open
-/// handles do not copy bytes on every Read command.
+/// Immutable filesystem view exposed through FSP-SRV. Open files retain path
+/// metadata and read only the requested ranges from authenticated storage.
 pub trait FspReadOnlyBackend: Send + Sync {
     fn entry_type(&self, path: &str) -> Result<FspEntryType, FspError>;
     fn read_file(&self, path: &str, maximum_bytes: u64) -> Result<Arc<[u8]>, FspError>;
     fn read_directory(&self, path: &str) -> Result<Vec<FspDirectoryEntry>, FspError>;
+
+    fn file_size(&self, path: &str) -> Result<u64, FspError> {
+        self.read_file(path, u64::MAX).map(|bytes| bytes.len() as u64)
+    }
+
+    fn read_file_range(
+        &self,
+        path: &str,
+        offset: u64,
+        maximum_bytes: u64,
+    ) -> Result<Vec<u8>, FspError> {
+        let file = self.read_file(path, u64::MAX)?;
+        let size = file.len() as u64;
+        if offset > size { return Err(FspError::InvalidOffset); }
+        let count = usize::try_from(maximum_bytes.min(size - offset))
+            .map_err(|_| FspError::FileTooLarge)?;
+        let start = usize::try_from(offset).map_err(|_| FspError::InvalidOffset)?;
+        let end = start.checked_add(count).ok_or(FspError::InvalidOffset)?;
+        let mut output = Vec::new();
+        output.try_reserve_exact(count).map_err(|_| FspError::AllocationFailure)?;
+        output.extend_from_slice(&file[start..end]);
+        Ok(output)
+    }
 }
 
 /// Validate and canonicalize a guest RomFS path. Leading/trailing separators
@@ -179,6 +201,31 @@ impl FspReadOnlyBackend for FspMemoryBackend {
         Ok(bytes)
     }
 
+    fn file_size(&self, path: &str) -> Result<u64, FspError> {
+        let path = normalize_fsp_path(path)?;
+        self.files.get(&path).map(|bytes| bytes.len() as u64).ok_or(FspError::NotFound)
+    }
+
+    fn read_file_range(
+        &self,
+        path: &str,
+        offset: u64,
+        maximum_bytes: u64,
+    ) -> Result<Vec<u8>, FspError> {
+        let path = normalize_fsp_path(path)?;
+        let file = self.files.get(&path).ok_or(FspError::NotFound)?;
+        let size = file.len() as u64;
+        if offset > size { return Err(FspError::InvalidOffset); }
+        let count = usize::try_from(maximum_bytes.min(size - offset))
+            .map_err(|_| FspError::FileTooLarge)?;
+        let start = usize::try_from(offset).map_err(|_| FspError::InvalidOffset)?;
+        let end = start.checked_add(count).ok_or(FspError::InvalidOffset)?;
+        let mut output = Vec::new();
+        output.try_reserve_exact(count).map_err(|_| FspError::AllocationFailure)?;
+        output.extend_from_slice(&file[start..end]);
+        Ok(output)
+    }
+
     fn read_directory(&self, path: &str) -> Result<Vec<FspDirectoryEntry>, FspError> {
         let path = normalize_fsp_path(path)?;
         if !path.is_empty() && self.entry_type(&path)? != FspEntryType::Directory {
@@ -254,6 +301,16 @@ mod tests {
         assert_eq!(entries[1].entry_type, FspEntryType::Directory);
         assert_eq!(&*backend.read_file("romfs/data/a.bin", 3).unwrap(), b"abc");
         assert_eq!(backend.read_file("romfs/data/a.bin", 2), Err(FspError::FileTooLarge));
+    }
+
+    #[test]
+    fn memory_backend_reads_bounded_file_ranges() {
+        let mut backend = FspMemoryBackend::new();
+        backend.insert_file("assets/data.bin", Arc::<[u8]>::from(&b"0123456789"[..])).unwrap();
+        assert_eq!(backend.file_size("assets/data.bin"), Ok(10));
+        assert_eq!(backend.read_file_range("assets/data.bin", 3, 4), Ok(b"3456".to_vec()));
+        assert_eq!(backend.read_file_range("assets/data.bin", 10, 4), Ok(Vec::new()));
+        assert_eq!(backend.read_file_range("assets/data.bin", 11, 4), Err(FspError::InvalidOffset));
     }
 
     #[test]

@@ -723,6 +723,73 @@ pub fn read_authenticated_nca_romfs_file(
     }
 }
 
+/// Read a file's size and one bounded byte range from a verified RomFS.
+/// The archive and file source stay scoped to the authenticated-NCA callback;
+/// this does not materialize or retain the entire file.
+fn read_romfs_file_range_from_verified_data(
+    verified: &NcaVerifiedDataSource<'_>,
+    path: &str,
+    offset: u64,
+    maximum_bytes: u64,
+) -> Result<(u64, Vec<u8>), NcaFilesystemOpenError> {
+    let archive = crate::romfs::RomFsArchive::parse(verified)
+        .map_err(NcaFilesystemOpenError::RomFs)?;
+    let file = archive.open_file(path).map_err(NcaFilesystemOpenError::RomFs)?;
+    let file_size = file.file_size();
+    if offset > file_size {
+        return Err(NcaFilesystemOpenError::RomFs(RomFsError::RegionOutOfBounds));
+    }
+    let count = usize::try_from(maximum_bytes.min(file_size - offset))
+        .map_err(|_| NcaFilesystemOpenError::RomFs(RomFsError::FileTooLarge))?;
+    let mut output = Vec::new();
+    output.try_reserve_exact(count)
+        .map_err(|_| NcaFilesystemOpenError::RomFs(RomFsError::AllocationFailure))?;
+    output.resize(count, 0);
+    if !output.is_empty() {
+        file.read_at(offset, &mut output)
+            .map_err(|error| NcaFilesystemOpenError::RomFs(RomFsError::SourceRead(error)))?;
+    }
+    Ok((file_size, output))
+}
+
+/// Reads file metadata and only the requested byte range from an authenticated
+/// NCA RomFS. Package, NCA signature and complete IVFC checks remain enforced.
+pub fn read_authenticated_nca_romfs_file_range(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+    offset: u64,
+    maximum_bytes: u64,
+) -> Result<(u64, Vec<u8>), NcaFilesystemOpenError> {
+    match title_keys_contents {
+        Some(title_keys) => {
+            let result = with_authenticated_nca_romfs_with_title_keys(
+                entry,
+                prod_keys_contents,
+                title_keys,
+                filesystem_index,
+                |verified, _, _| read_romfs_file_range_from_verified_data(
+                    verified, path, offset, maximum_bytes,
+                ),
+            )?;
+            result
+        }
+        None => {
+            let result = with_authenticated_nca_romfs(
+                entry,
+                prod_keys_contents,
+                filesystem_index,
+                |verified, _, _| read_romfs_file_range_from_verified_data(
+                    verified, path, offset, maximum_bytes,
+                ),
+            )?;
+            result
+        }
+    }
+}
+
 /// Resolve a path's entry type only after production Sign1 and the complete
 /// six-level IVFC tree are verified. This is used by the package overlay resolver
 /// to detect update files that shadow lower-priority base directories.
