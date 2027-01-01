@@ -96,7 +96,11 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
     filesystem_index: usize,
     memory_pools: Option<&GuestMemoryPools>,
 ) -> Result<VerifiedCnmt, MetadataNcaDiscoveryError> {
-    let package = Pfs0Archive::parse(source).map_err(MetadataNcaDiscoveryError::Pfs0)?;
+    let package = match memory_pools {
+        Some(pools) => Pfs0Archive::parse_with_memory_pools(source, pools),
+        None => Pfs0Archive::parse(source),
+    }
+    .map_err(MetadataNcaDiscoveryError::Pfs0)?;
     let mut candidates_scanned = 0usize;
     let mut first_header_error = None;
     let mut selected: Option<VerifiedCnmt> = None;
