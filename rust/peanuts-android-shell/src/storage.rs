@@ -1,6 +1,7 @@
 //! Rust-native filesystem browser and private key/content registry.
 
 use std::{
+    collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -10,6 +11,9 @@ pub const MAX_BROWSER_ENTRIES: usize = 8192;
 pub const MAX_KEY_FILE_BYTES: u64 = 1024 * 1024;
 pub const MAX_CONTENT_PACKAGES_PER_KIND: usize = 32;
 pub const MAX_CONTENT_REGISTRY_BYTES: u64 = 256 * 1024;
+pub const MAX_GAME_SCAN_DEPTH: usize = 12;
+pub const MAX_GAME_SCAN_DIRECTORIES: usize = 8192;
+pub const MAX_GAME_SCAN_PACKAGES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BrowserMode { GameFolder, ProdKeys, TitleKeys, UpdatePackage, DlcPackage }
@@ -28,8 +32,14 @@ impl BrowserMode {
     fn accepts_file(self, path: &Path) -> bool {
         match self {
             Self::GameFolder => false,
-            Self::ProdKeys | Self::TitleKeys => path.extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("keys")),
+            Self::ProdKeys | Self::TitleKeys => {
+                let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
+                let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+                extension.eq_ignore_ascii_case("keys")
+                    || extension.eq_ignore_ascii_case("txt")
+                    || file_name.eq_ignore_ascii_case("prod")
+                    || file_name.eq_ignore_ascii_case("title")
+            },
             Self::UpdatePackage | Self::DlcPackage => is_supported_package_path(path),
         }
     }
@@ -38,6 +48,128 @@ impl BrowserMode {
 pub fn is_supported_package_path(path: &Path) -> bool {
     path.extension().is_some_and(|ext| {
         ext.eq_ignore_ascii_case("nsp") || ext.eq_ignore_ascii_case("xci")
+    })
+}
+
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DiscoveredGamePackage {
+    /// Path relative to the selected game folder; keeps nested names distinct.
+    pub name: String,
+    pub path: PathBuf,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GamePackageScan {
+    pub packages: Vec<DiscoveredGamePackage>,
+    pub unreadable_directories: usize,
+    pub truncated: bool,
+}
+
+/// Recursively discover NSP/XCI packages below the user-selected game folder.
+///
+/// The scan is bounded by depth, directory count and package count. Symlinks
+/// are never followed. Per-child permission errors are counted so the launcher
+/// can distinguish an empty folder from a folder tree it could not read.
+pub fn discover_game_packages(root: &Path) -> io::Result<GamePackageScan> {
+    let root_metadata = fs::metadata(root)?;
+    if !root_metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "selected game folder is not a directory",
+        ));
+    }
+
+    let mut pending = VecDeque::new();
+    pending.try_reserve(1).map_err(|_| {
+        io::Error::new(io::ErrorKind::OutOfMemory, "game scan queue allocation failed")
+    })?;
+    pending.push_back((root.to_path_buf(), 0usize));
+
+    let mut packages = Vec::new();
+    let mut visited_directories = 0usize;
+    let mut unreadable_directories = 0usize;
+    let mut truncated = false;
+
+    while let Some((directory, depth)) = pending.pop_front() {
+        if visited_directories >= MAX_GAME_SCAN_DIRECTORIES {
+            truncated = true;
+            break;
+        }
+        visited_directories += 1;
+
+        let read_dir = match fs::read_dir(&directory) {
+            Ok(read_dir) => read_dir,
+            Err(error) if directory == root => return Err(error),
+            Err(_) => {
+                unreadable_directories = unreadable_directories.saturating_add(1);
+                continue;
+            }
+        };
+
+        for item in read_dir {
+            let item = match item {
+                Ok(item) => item,
+                Err(_) => {
+                    unreadable_directories = unreadable_directories.saturating_add(1);
+                    continue;
+                }
+            };
+            let file_type = match item.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) => {
+                    unreadable_directories = unreadable_directories.saturating_add(1);
+                    continue;
+                }
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+
+            let path = item.path();
+            if file_type.is_dir() {
+                if depth >= MAX_GAME_SCAN_DEPTH {
+                    truncated = true;
+                    continue;
+                }
+                if pending.len() >= MAX_GAME_SCAN_DIRECTORIES {
+                    truncated = true;
+                    continue;
+                }
+                pending.try_reserve(1).map_err(|_| {
+                    io::Error::new(io::ErrorKind::OutOfMemory, "game scan queue allocation failed")
+                })?;
+                pending.push_back((path, depth + 1));
+                continue;
+            }
+            if !file_type.is_file() || !is_supported_package_path(&path) {
+                continue;
+            }
+            if packages.len() >= MAX_GAME_SCAN_PACKAGES {
+                truncated = true;
+                break;
+            }
+            packages.try_reserve(1).map_err(|_| {
+                io::Error::new(io::ErrorKind::OutOfMemory, "game package list allocation failed")
+            })?;
+            let name = path.strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            packages.push(DiscoveredGamePackage { name, path });
+        }
+        if truncated && packages.len() >= MAX_GAME_SCAN_PACKAGES {
+            break;
+        }
+    }
+
+    packages.sort_by(|left, right| {
+        left.name.to_ascii_lowercase().cmp(&right.name.to_ascii_lowercase())
+    });
+    Ok(GamePackageScan {
+        packages,
+        unreadable_directories,
+        truncated,
     })
 }
 
@@ -452,6 +584,42 @@ mod tests {
             assert!(register_content_package(&root, &base, &link, ContentKind::Dlc).is_err());
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn game_discovery_finds_nested_nsp_and_xci_packages_and_keeps_relative_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "peanuts-game-scan-{}-{}",
+            std::process::id(),
+            0x7a31u32,
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let nested = root.join("Games").join("Adventure");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(root.join("top-level.nsp"), b"nsp").unwrap();
+        fs::write(nested.join("update.XCI"), b"xci").unwrap();
+        fs::write(nested.join("ignore.nca"), b"nca").unwrap();
+        fs::write(root.join("not-a-package.nsp.bak"), b"bak").unwrap();
+
+        let scan = discover_game_packages(&root).unwrap();
+        assert_eq!(scan.packages.len(), 2);
+        assert!(scan.packages.iter().any(|entry| entry.name == "top-level.nsp"));
+        assert!(scan.packages.iter().any(|entry| {
+            entry.name == "Games/Adventure/update.XCI"
+        }));
+        assert_eq!(scan.unreadable_directories, 0);
+        assert!(!scan.truncated);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn key_browser_accepts_common_export_names_but_validates_contents_on_import() {
+        assert!(BrowserMode::ProdKeys.accepts_file(Path::new("prod.keys")));
+        assert!(BrowserMode::ProdKeys.accepts_file(Path::new("prod.keys.txt")));
+        assert!(BrowserMode::TitleKeys.accepts_file(Path::new("title.keys.txt")));
+        assert!(BrowserMode::TitleKeys.accepts_file(Path::new("title")));
+        assert!(!BrowserMode::ProdKeys.accepts_file(Path::new("game.nsp")));
+        assert!(!BrowserMode::TitleKeys.accepts_file(Path::new("screenshot.png")));
     }
 
     #[test]

@@ -1468,7 +1468,7 @@ const LAUNCHER_VISIBLE_ENTRIES: usize = 5;
 #[cfg(target_os = "android")]
 const LAUNCHER_DOCK_ACTIONS: usize = 7;
 #[cfg(target_os = "android")]
-const LAUNCHER_MAX_ENTRIES: usize = 256;
+const LAUNCHER_MAX_ENTRIES: usize = 4096;
 
 #[cfg(target_os = "android")]
 #[derive(Clone, Debug)]
@@ -1593,44 +1593,51 @@ impl LauncherState {
 
     fn refresh(&mut self) {
         let previous = self.entries.get(self.selected_index).map(|entry| entry.path.clone());
-        let mut entries = Vec::new();
-        match std::fs::read_dir(&self.games_dir) {
-            Ok(read_dir) => {
-                for item in read_dir.flatten() {
-                    if entries.len() >= LAUNCHER_MAX_ENTRIES {
-                        break;
+        let mut scan_status = None;
+        let entries = match storage::discover_game_packages(&self.games_dir) {
+            Ok(scan) => {
+                let mut entries = Vec::new();
+                let visible_count = scan.packages.len().min(LAUNCHER_MAX_ENTRIES);
+                if entries.try_reserve_exact(visible_count).is_err() {
+                    scan_status = Some(String::from("GAME LIBRARY MEMORY RESERVATION FAILED"));
+                } else {
+                    for package in scan.packages.into_iter().take(LAUNCHER_MAX_ENTRIES) {
+                        entries.push(LauncherGameEntry {
+                            name: package.name,
+                            path: package.path,
+                        });
                     }
-                    let Ok(file_type) = item.file_type() else {
-                        continue;
-                    };
-                    if !file_type.is_file() || !is_supported_package_path(&item.path()) {
-                        continue;
+                    if scan.truncated {
+                        scan_status = Some(String::from("GAME SCAN LIMIT REACHED; NARROW THE SELECTED FOLDER"));
+                    } else if scan.unreadable_directories > 0 {
+                        scan_status = Some(format!(
+                            "{} SUBFOLDER(S) COULD NOT BE READ; CHECK STORAGE ACCESS",
+                            scan.unreadable_directories,
+                        ));
                     }
-                    let path = item.path();
-                    let name = path
-                        .file_name()
-                        .map(|value| value.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| String::from("UNTITLED PACKAGE"));
-                    entries.push(LauncherGameEntry { name, path });
                 }
-                entries.sort_by(|left, right| {
-                    left.name.to_ascii_lowercase().cmp(&right.name.to_ascii_lowercase())
-                });
+                entries
             }
             Err(error) => {
-                self.status = format!("CANNOT READ GAME FOLDER: {error}");
+                scan_status = Some(format!("CANNOT READ GAME FOLDER: {error}"));
+                Vec::new()
             }
-        }
+        };
+
         self.entries = entries;
         self.selected_index = previous
             .as_ref()
             .and_then(|path| self.entries.iter().position(|entry| &entry.path == path))
             .unwrap_or(self.selected_index)
             .min(self.entries.len().saturating_sub(1));
-        if self.entries.is_empty() && !self.loading {
-            self.status = String::from("COPY NSP OR XCI FILES INTO THE GAMES FOLDER");
-        } else if !self.loading {
-            self.status = format!("{} PACKAGE(S) FOUND", self.entries.len());
+        if !self.loading {
+            if let Some(status) = scan_status {
+                self.status = status;
+            } else if self.entries.is_empty() {
+                self.status = String::from("NO NSP/XCI FOUND; CHECK FOLDER, NESTED FOLDERS AND STORAGE ACCESS");
+            } else {
+                self.status = format!("{} NSP/XCI PACKAGE(S) FOUND", self.entries.len());
+            }
         }
     }
 
