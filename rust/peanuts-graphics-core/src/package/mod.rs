@@ -60,6 +60,32 @@ pub trait ReadAt {
     }
 }
 
+/// Shared immutable package sources preserve the underlying adapter's stability
+/// and exact-read checks while allowing title runtimes and guest FSP handles to
+/// pin one open descriptor without copying the package.
+impl<T: ReadAt + ?Sized> ReadAt for std::sync::Arc<T> {
+    fn len(&self) -> u64 {
+        self.as_ref().len()
+    }
+
+    fn is_stable(&self) -> bool {
+        self.as_ref().is_stable()
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        self.as_ref().read_at(offset, output)
+    }
+
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        self.as_ref().read_exact_at(offset, output, expected_source_len)
+    }
+}
+
 /// In-memory adapter primarily useful for tests and small metadata buffers.
 pub struct SliceSource<'a> {
     bytes: &'a [u8],
