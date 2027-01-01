@@ -218,6 +218,12 @@ fn refresh_gpu_memory_budget_diagnostic(
                 next.detail,
             );
         }
+    } else if previous.detail.contains("GPU MEMORY MANAGER INITIALIZATION FAILED") {
+        next.detail = format!(
+            "{}; manager remains unavailable after its previous initialization failure: {}",
+            next.detail,
+            previous.detail,
+        );
     }
     next
 }
@@ -1816,6 +1822,32 @@ pub fn android_main(app: AndroidApp) {
             // original startup request, which produced contradictory reports.
             let requested_gpu_budget = guest_gpu_budget_from_sample(memory_sample).unwrap_or(0);
             if let Some(active) = active_vulkan_window.as_mut() {
+                let previous_gpu_budget = active._gpu.tegra_gpu_memory_manager()
+                    .map(|manager| manager.total_budget_bytes());
+                if previous_gpu_budget.is_none() && requested_gpu_budget > 0 {
+                    let page_count = requested_gpu_budget / DEVICE_GUEST_PAGE_BYTES;
+                    match active._gpu.create_owned_tegra_gpu_memory_manager(
+                        0x4000_0000,
+                        DEVICE_GUEST_PAGE_BYTES as u32,
+                        page_count,
+                        requested_gpu_budget,
+                    ) {
+                        Ok(()) => {
+                            diagnostic_ui.push_log(
+                                DiagnosticLogLevel::Info,
+                                "NATIVE GPU MEMORY MANAGER RECOVERED AFTER HOST HEADROOM BECAME AVAILABLE",
+                            );
+                        }
+                        Err(error) => {
+                            let message = format!(
+                                "NATIVE GPU MEMORY MANAGER RETRY FAILED: {error:?}; requested={} MiB",
+                                requested_gpu_budget / (1024 * 1024),
+                            );
+                            diagnostic_ui.push_log(DiagnosticLogLevel::Error, &message);
+                            active.gpu_memory_diagnostic.detail = message;
+                        }
+                    }
+                }
                 let previous_gpu_budget = active._gpu.tegra_gpu_memory_manager()
                     .map(|manager| manager.total_budget_bytes());
                 if let Some(previous) = previous_gpu_budget {
