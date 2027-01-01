@@ -33,6 +33,8 @@ pub mod maxwell_sph;
 pub mod maxwell_gm20b_graphics;
 pub mod maxwell_shader_spirv;
 pub mod maxwell_graphics_spirv;
+pub mod maxwell_texture_desc;
+pub mod maxwell_texture_upload;
 pub mod maxwell_vulkan_graphics_pipeline;
 pub mod maxwell_vulkan_shader;
 pub mod maxwell_vulkan_shader_cache;
