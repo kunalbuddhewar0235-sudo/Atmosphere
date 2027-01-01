@@ -1881,9 +1881,15 @@ impl LauncherState {
                     canvas.rect(30.0, y, 660.0, 38.0, if index == self.browser_selected_index { selected } else { row });
                     canvas.text(&truncate_ascii(&format!("{} {}", if entry.is_directory { "DIR" } else { "FILE" }, entry.name), 70), 42.0, y + 8.0, 1.1, white, 70);
                 }
-                canvas.text("TAP FOLDER TO OPEN", 728.0, 160.0, 0.9, muted, 30);
-                canvas.text("USE CURRENT FOLDER", 728.0, 190.0, 0.9, muted, 30);
-                canvas.text(if self.storage_access { "SHARED STORAGE OK" } else { "STORAGE ACCESS NEEDED" }, 728.0, 245.0, 0.9, warning, 30);
+                canvas.text("TAP FOLDER TO OPEN", 728.0, 145.0, 0.9, muted, 30);
+                canvas.text("USE CURRENT FOLDER", 728.0, 175.0, 0.9, muted, 30);
+                canvas.text(if self.storage_access { "SHARED STORAGE OK" } else { "STORAGE ACCESS NEEDED" }, 728.0, 215.0, 0.9, warning, 30);
+                if !self.storage_access {
+                    canvas.text("SETTINGS > APPS > PEANUTS", 728.0, 265.0, 0.8, muted, 30);
+                    canvas.text("SPECIAL APP ACCESS", 728.0, 290.0, 0.8, muted, 30);
+                    canvas.text("ALL FILES ACCESS > ALLOW", 728.0, 315.0, 0.8, muted, 30);
+                    canvas.text("RETURN HERE AFTER ALLOWING", 728.0, 340.0, 0.75, warning, 32);
+                }
                 canvas.text("KEYS COPIED TO", 728.0, 300.0, 0.9, muted, 30);
                 canvas.text("PRIVATE APP STORAGE", 728.0, 326.0, 0.9, muted, 30);
                 canvas.rect(28.0, 455.0, 120.0, 36.0, button);
@@ -1892,7 +1898,7 @@ impl LauncherState {
                 canvas.rect(800.0, 455.0, 120.0, 36.0, button);
                 canvas.text("UP", 70.0, 466.0, 1.1, white, 8);
                 canvas.text(if mode == storage::BrowserMode::GameFolder { "USE THIS FOLDER" } else { "OPEN SELECTED" }, 190.0, 466.0, 1.0, white, 22);
-                canvas.text(if self.storage_access { "REFRESH" } else { "GRANT ACCESS" }, 490.0, 466.0, 0.95, white, 24);
+                canvas.text(if self.storage_access { "REFRESH" } else { "HOW TO GRANT" }, 486.0, 466.0, 0.85, white, 26);
                 canvas.text("CANCEL", 825.0, 466.0, 1.0, white, 12);
             }
             LauncherScreen::KeyManager => {
@@ -1947,7 +1953,7 @@ impl LauncherState {
                 if y >= 445.0 && x >= 790.0 { self.close_subscreen(); return true; }
                 if y >= 445.0 && (475.0..645.0).contains(&x) {
                     if !self.storage_access {
-                        self.status = String::from("OPENING ANDROID STORAGE ACCESS SETTINGS");
+                        self.status = String::from("SETTINGS > APPS > PEANUTS > SPECIAL APP ACCESS > ALL FILES");
                     } else { self.refresh_browser(); }
                     return true;
                 }
@@ -2408,38 +2414,6 @@ fn launcher_glyph(character: char) -> [u8; 7] {
         '?' => [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b00000, 0b00100],
         _ => [0; 7],
     }
-}
-
-#[cfg(target_os = "android")]
-fn request_android_all_files_access(app: &AndroidApp) -> Result<(), String> {
-    let app = app.clone();
-    // SAFETY: AndroidApp exposes this valid process-wide VM pointer.
-    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) };
-    app.run_on_java_main_thread(Box::new(move || {
-        let result = vm.attach_current_thread(|env| -> jni::errors::Result<()> {
-            use jni::objects::{Global, JObject, JValue};
-            use jni::{jni_sig, jni_str};
-
-            let raw_activity = app.activity_as_ptr() as jni::sys::jobject;
-            // SAFETY: this is the unowned global Activity reference documented
-            // by android-activity and the cloned AndroidApp remains alive here.
-            let activity = unsafe { env.as_cast_raw::<Global<JObject>>(&raw_activity)? };
-            let intent = env.new_object(jni_str!("android/content/Intent"), jni_sig!("()V"), &[])?;
-            let action = env.new_string("android.settings.MANAGE_APP_ALL_FILES_ACCESS_PERMISSION")?;
-            let action_object: JObject = action.into();
-            env.call_method(&intent, jni_str!("setAction"), jni_sig!("(Ljava/lang/String;)Landroid/content/Intent;"), &[JValue::Object(&action_object)])?;
-            let package_text = env.new_string("package:com.peanuts.atmosphere")?;
-            let package_object: JObject = package_text.into();
-            let uri = env.call_static_method(jni_str!("android/net/Uri"), jni_str!("parse"), jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"), &[JValue::Object(&package_object)])?.l()?;
-            env.call_method(&intent, jni_str!("setData"), jni_sig!("(Landroid/net/Uri;)Landroid/content/Intent;"), &[JValue::Object(&uri)])?;
-            env.call_method(activity.as_ref(), jni_str!("startActivity"), jni_sig!("(Landroid/content/Intent;)V"), &[JValue::Object(&intent)])?;
-            Ok(())
-        });
-        if let Err(error) = result {
-            eprintln!("Peanuts could not open Android storage access settings: {error}");
-        }
-    }));
-    Ok(())
 }
 
 #[cfg(target_os = "android")]
@@ -3030,12 +3004,6 @@ pub fn android_main(app: AndroidApp) {
 
         if destroy_requested { break; }
 
-        if launcher.status == "OPENING ANDROID STORAGE ACCESS SETTINGS" {
-            match request_android_all_files_access(&app) {
-                Ok(()) => launcher.status = String::from("ENABLE ALL FILES ACCESS, THEN RETURN HERE"),
-                Err(error) => launcher.status = error,
-            }
-        }
         if last_storage_access_check.elapsed() >= Duration::from_secs(1) {
             let accessible = storage::shared_storage_is_accessible();
             if accessible != launcher.storage_access {

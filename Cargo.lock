@@ -407,7 +407,6 @@ name = "peanuts-android-shell"
 version = "0.1.0"
 dependencies = [
  "android-activity",
- "jni",
  "peanuts-graphics-core",
 ]
 
