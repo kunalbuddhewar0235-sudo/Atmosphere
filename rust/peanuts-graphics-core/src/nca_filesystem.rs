@@ -724,6 +724,63 @@ pub fn with_authenticated_nca_filesystem_with_ticket<R>(
     )
 }
 
+/// Production-Sign1 NCA opener which lends the decrypted main header and
+/// charges hierarchical-integrity scratch to the selected title's System pool.
+pub fn with_authenticated_nca_filesystem_with_decrypted_header_and_memory_pools<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    filesystem_index: usize,
+    memory_pools: &GuestMemoryPools,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+        &[u8],
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        None,
+        None,
+        None,
+        true,
+        None,
+        filesystem_index,
+        Some(memory_pools),
+        consume,
+    )
+}
+
+/// Rights-ID variant of the pool-aware production-Sign1 opener which lends
+/// the exact decrypted header for ACID-bound NCA Sign2 verification.
+pub fn with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header_and_memory_pools<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: &[u8],
+    filesystem_index: usize,
+    memory_pools: &GuestMemoryPools,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+        &[u8],
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        Some(title_keys_contents),
+        None,
+        None,
+        true,
+        None,
+        filesystem_index,
+        Some(memory_pools),
+        consume,
+    )
+}
+
 pub fn abi_self_check() -> bool {
     NCA_HEADER_REGION_SIZE == 0xC00
         && SECTION_HEADER_OFFSET == 0x400
