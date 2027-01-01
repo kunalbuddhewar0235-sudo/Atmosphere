@@ -125,6 +125,22 @@ pub struct DiagnosticLogEntry {
     pub message: String,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiagnosticPoolUsage {
+    pub application_used_bytes: u64,
+    pub application_limit_bytes: u64,
+    pub applet_used_bytes: u64,
+    pub applet_limit_bytes: u64,
+    pub system_core_used_bytes: u64,
+    pub system_core_limit_bytes: u64,
+    pub system_mod_asset_used_bytes: u64,
+    pub system_mod_asset_limit_bytes: u64,
+    pub emergency_borrowed_bytes: u64,
+    pub emergency_borrow_limit_bytes: u64,
+    pub aggregate_used_bytes: u64,
+    pub aggregate_limit_bytes: u64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DiagnosticEnvironment {
     pub vulkan_ready: bool,
@@ -137,6 +153,7 @@ pub struct DiagnosticEnvironment {
     pub gpu_budget_bytes: u64,
     pub gpu_used_bytes: u64,
     pub guest_title_active: bool,
+    pub guest_memory_pools: Option<DiagnosticPoolUsage>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -569,6 +586,16 @@ impl DiagnosticUiModel {
             self.environment.swapchain_images);
         let _ = writeln!(output, "GPU BUDGET: {} BYTES", self.environment.gpu_budget_bytes);
         let _ = writeln!(output, "GPU USED: {} BYTES", self.environment.gpu_used_bytes);
+        if let Some(pools) = self.environment.guest_memory_pools {
+            let _ = writeln!(output, "APPLICATION POOL: {} / {} BYTES", pools.application_used_bytes, pools.application_limit_bytes);
+            let _ = writeln!(output, "APPLET POOL: {} / {} BYTES", pools.applet_used_bytes, pools.applet_limit_bytes);
+            let _ = writeln!(output, "SYSTEM CORE POOL: {} / {} BYTES", pools.system_core_used_bytes, pools.system_core_limit_bytes);
+            let _ = writeln!(output, "SYSTEM MOD/ASSET POOL: {} / {} BYTES", pools.system_mod_asset_used_bytes, pools.system_mod_asset_limit_bytes);
+            let _ = writeln!(output, "EMERGENCY BORROW: {} / {} BYTES", pools.emergency_borrowed_bytes, pools.emergency_borrow_limit_bytes);
+            let _ = writeln!(output, "AGGREGATE CPU BACKING: {} / {} BYTES", pools.aggregate_used_bytes, pools.aggregate_limit_bytes);
+        } else {
+            let _ = writeln!(output, "LIVE GUEST POOL USAGE: UNAVAILABLE (NO ACTIVE TITLE SESSION)");
+        }
         let _ = writeln!(output, "RESULTS: {} PASS / {} FAIL / {} SKIP",
             self.passed_count(), self.failed_count(), self.skipped_count());
         for test in &self.tests {
@@ -756,28 +783,72 @@ impl DiagnosticUiModel {
         let plan = GuestMemoryPoolPlan::calculate(
             MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES, APPLET_GAMEPLAY_DEFAULT_BYTES,
         ).ok();
-        g.text(36.0, 122.0, "4 GIB GUEST MEMORY POLICY", 1.8, white, 500.0)?;
-        if let Some(plan) = plan {
-            let rows = [
-                ("APPLICATION", plan.application_pool_bytes, plan.application_gameplay_bytes, [0.28, 0.62, 0.92, 1.0]),
-                ("APPLET", plan.applet_gameplay_bytes, plan.applet_gameplay_bytes, [0.36, 0.72, 0.52, 1.0]),
-                ("SYSTEM CORE", plan.system_core_bytes, plan.system_core_bytes, [0.86, 0.66, 0.25, 1.0]),
-                ("SYSTEM MOD/ASSET", plan.system_mod_asset_heap_bytes, plan.system_mod_asset_heap_bytes, accent),
-            ];
-            for (index, (label, ceiling, allocated, color)) in rows.into_iter().enumerate() {
-                let y = 164.0 + index as f32 * 66.0;
-                g.rect(36.0, y, 878.0, 52.0, panel_alt)?;
-                g.text(52.0, y + 8.0, label, 1.25, white, 300.0)?;
-                g.text(640.0, y + 8.0, &format!("{} MIB LIMIT", ceiling / (1024 * 1024)), 1.1, muted, 230.0)?;
-                let bar_width = 560.0 * allocated as f32 / MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES as f32;
-                g.rect(52.0, y + 31.0, 560.0, 6.0, [0.14, 0.18, 0.24, 1.0])?;
-                g.rect(52.0, y + 31.0, bar_width, 6.0, color)?;
-            }
-            g.text(52.0, 445.0, "POOL CAPACITY ONLY; LIVE USAGE IS NOT AVAILABLE WITHOUT A TITLE SESSION.", 1.1, muted, 830.0)?;
+        g.text(36.0, 122.0, "4 GIB GUEST MEMORY POOLS", 1.8, white, 500.0)?;
+        let Some(plan) = plan else {
+            g.text(52.0, 170.0, "MEMORY PLAN COULD NOT BE CALCULATED", 1.4,
+                [0.98, 0.32, 0.32, 1.0], 700.0)?;
+            return Ok(());
+        };
+
+        let live = self.environment.guest_memory_pools;
+        let rows = if let Some(snapshot) = live {
+            [
+                ("APPLICATION", snapshot.application_gameplay_used_bytes,
+                    plan.application_gameplay_bytes, [0.28, 0.62, 0.92, 1.0]),
+                ("APPLET", snapshot.applet_used_bytes,
+                    snapshot.applet_limit_bytes, [0.36, 0.72, 0.52, 1.0]),
+                ("SYSTEM CORE", snapshot.system_core_used_bytes.saturating_add(
+                    snapshot.fatal_crash_buffer_bytes),
+                    snapshot.system_core_limit_bytes, [0.86, 0.66, 0.25, 1.0]),
+                ("SYSTEM MOD/ASSET", snapshot.system_mod_asset_used_bytes,
+                    snapshot.system_mod_asset_limit_bytes, accent),
+            ]
+        } else {
+            [
+                ("APPLICATION LIMIT", plan.application_gameplay_bytes,
+                    plan.application_gameplay_bytes, [0.28, 0.62, 0.92, 1.0]),
+                ("APPLET LIMIT", plan.applet_gameplay_bytes,
+                    plan.applet_gameplay_bytes, [0.36, 0.72, 0.52, 1.0]),
+                ("SYSTEM CORE LIMIT", plan.system_core_bytes,
+                    plan.system_core_bytes, [0.86, 0.66, 0.25, 1.0]),
+                ("SYSTEM MOD/ASSET LIMIT", plan.system_mod_asset_heap_bytes,
+                    plan.system_mod_asset_heap_bytes, accent),
+            ]
+        };
+        for (index, (label, used, limit, color)) in rows.into_iter().enumerate() {
+            let y = 164.0 + index as f32 * 66.0;
+            g.rect(36.0, y, 878.0, 52.0, panel_alt)?;
+            g.text(52.0, y + 8.0, label, 1.25, white, 360.0)?;
+            let value = if live.is_some() {
+                format!("{} / {} MIB", used / (1024 * 1024), limit / (1024 * 1024))
+            } else {
+                format!("{} MIB LIMIT", limit / (1024 * 1024))
+            };
+            g.text(640.0, y + 8.0, &value, 1.1, muted, 230.0)?;
+            g.rect(52.0, y + 31.0, 560.0, 6.0, [0.14, 0.18, 0.24, 1.0])?;
+            let fraction = if live.is_some() {
+                used as f32 / limit.max(1) as f32
+            } else {
+                limit as f32 / MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES as f32
+            }.clamp(0.0, 1.0);
+            g.rect(52.0, y + 31.0, 560.0 * fraction, 6.0, color)?;
+        }
+        if let Some(snapshot) = live {
+            g.text(52.0, 435.0, &format!(
+                "TOTAL LIVE: {} / {} MIB",
+                snapshot.total_used_bytes / (1024 * 1024),
+                snapshot.backing_budget_limit_bytes / (1024 * 1024),
+            ), 1.1, accent, 420.0)?;
+            g.text(52.0, 463.0, &format!(
+                "EMERGENCY BORROW: {} / {} MIB",
+                snapshot.application_emergency_borrowed_bytes / (1024 * 1024),
+                snapshot.application_emergency_borrow_limit_bytes / (1024 * 1024),
+            ), 1.1, muted, 600.0)?;
+        } else {
+            g.text(52.0, 445.0, "CAPACITY POLICY ONLY; LIVE USAGE REQUIRES AN ACTIVE TITLE SESSION.",
+                1.1, muted, 830.0)?;
             g.text(52.0, 470.0, &format!("APPLICATION EMERGENCY CEILING: {} MIB",
                 plan.application_emergency_borrow_bytes / (1024 * 1024)), 1.1, accent, 550.0)?;
-        } else {
-            g.text(52.0, 170.0, "MEMORY PLAN COULD NOT BE CALCULATED", 1.4, [0.98, 0.32, 0.32, 1.0], 700.0)?;
         }
         Ok(())
     }
