@@ -2,7 +2,8 @@
 //! Logical mappings reserve guest address space; 4 KiB host backing pages are
 //! committed lazily on writes, keeping large guest heaps sparse.
 use std::alloc::{alloc, Layout};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
+use std::ops::{Bound, RangeBounds};
 use std::ptr::NonNull;
 use std::sync::RwLock;
 use crate::fallible_shared::FallibleShared;
@@ -241,6 +242,107 @@ struct Region {
     write_version: u64,
 }
 
+
+/// Sorted, fallibly grown guest-region index.
+///
+/// The standard ordered tree map has no stable fallible insertion API. Guest
+/// mappings are controlled by Horizon services, so metadata OOM must return an
+/// error and drop staged pages/leases instead of aborting or publishing partial
+/// state. The sorted Vec keeps ordered lookup semantics and reserves capacity
+/// before any insert mutation.
+#[derive(Debug, Default)]
+struct RegionMap {
+    entries: Vec<(u64, Region)>,
+}
+
+impl RegionMap {
+    fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Region> {
+        self.entries.iter().map(|(_, region)| region)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&u64, &Region)> {
+        self.entries.iter().map(|(base, region)| (base, region))
+    }
+
+    fn get(&self, base: &u64) -> Option<&Region> {
+        self.entries.binary_search_by_key(base, |(key, _)| *key)
+            .ok()
+            .map(|index| &self.entries[index].1)
+    }
+
+    fn get_mut(&mut self, base: &u64) -> Option<&mut Region> {
+        self.entries.binary_search_by_key(base, |(key, _)| *key)
+            .ok()
+            .map(|index| &mut self.entries[index].1)
+    }
+
+    fn remove(&mut self, base: &u64) -> Option<Region> {
+        let index = self.entries.binary_search_by_key(base, |(key, _)| *key).ok()?;
+        Some(self.entries.remove(index).1)
+    }
+
+    fn range<R>(&self, bounds: R) -> impl DoubleEndedIterator<Item = (&u64, &Region)>
+    where
+        R: RangeBounds<u64>,
+    {
+        let start = self.entries.partition_point(|(key, _)| match bounds.start_bound() {
+            Bound::Included(bound) => key < bound,
+            Bound::Excluded(bound) => key <= bound,
+            Bound::Unbounded => false,
+        });
+        let end = self.entries.partition_point(|(key, _)| match bounds.end_bound() {
+            Bound::Included(bound) => key <= bound,
+            Bound::Excluded(bound) => key < bound,
+            Bound::Unbounded => true,
+        });
+        self.entries[start..end].iter().map(|(base, region)| (base, region))
+    }
+
+    fn try_insert(
+        &mut self,
+        base: u64,
+        region: Region,
+    ) -> Result<Option<Region>, MemoryError> {
+        self.try_insert_with(base, region, |entries| {
+            entries.try_reserve(1).map_err(|_| MemoryError::AllocationFailure)
+        })
+    }
+
+    fn try_insert_with(
+        &mut self,
+        base: u64,
+        region: Region,
+        reserve: impl FnOnce(&mut Vec<(u64, Region)>) -> Result<(), MemoryError>,
+    ) -> Result<Option<Region>, MemoryError> {
+        match self.entries.binary_search_by_key(&base, |(key, _)| *key) {
+            Ok(index) => {
+                let previous = core::mem::replace(&mut self.entries[index].1, region);
+                Ok(Some(previous))
+            }
+            Err(index) => {
+                // Reserve before mutation. If this fails, region is dropped
+                // here, releasing every staged page slot and associated lease.
+                reserve(&mut self.entries)?;
+                self.entries.insert(index, (base, region));
+                Ok(None)
+            }
+        }
+    }
+}
+
+
 /// Stable ABI/layout guard for the native Switch thread-local-region allocator.
 pub fn thread_local_abi_self_check() -> bool {
     PAGE_SIZE == 0x1000
@@ -259,7 +361,7 @@ pub struct GuestMemory {
     backing_budget_bytes: u64,
     mapped_bytes: u64,
     committed_bytes: u64,
-    regions: BTreeMap<u64, Region>,
+    regions: RegionMap,
     next_mapping_generation: u64,
     thread_local_pages: Vec<ThreadLocalPage>,
     /// Recycled, zeroed 4 KiB pages. Bounded to 4 MiB to cap retained RSS.
@@ -315,19 +417,16 @@ fn try_copy_page_bytes(source: &[u8; PAGE_SIZE]) -> Result<GuestBackingPage, Mem
 
 
 impl GuestMemory {
-    /// Create an independent snapshot. All fallible Vec/HashMap/page-copy
-    /// allocations return AllocationFailure before a snapshot is published.
-    /// FallibleShared page owners and Vec/HashMap capacity are checked before
-    /// publication. The ordered BTreeMap node allocator has no stable fallible
-    /// insertion API; its explicit policy is process-fatal OOM (no Result is
-    /// returned and no partially usable snapshot is published).
+    /// Create an independent snapshot. Fallible Vec/HashMap/page-copy allocations
+    /// and region-index growth return AllocationFailure before publication.
+    /// Staged page owners are dropped on failure, releasing their pool reservations.
     pub fn try_clone(&self) -> Result<Self, MemoryError> {
         let total_page_slots = self.regions.values().try_fold(0usize, |total, region| {
             total.checked_add(region.pages.len()).ok_or(MemoryError::AllocationFailure)
         })?;
         let mut cloned_slots = HashMap::<usize, GuestBackingSlot>::new();
         cloned_slots.try_reserve(total_page_slots).map_err(|_| MemoryError::AllocationFailure)?;
-        let mut regions = BTreeMap::new();
+        let mut regions = RegionMap::new();
 
         for (base, region) in &self.regions {
             let mut pages = Vec::new();
@@ -349,7 +448,7 @@ impl GuestMemory {
                 pages.push(cloned_slot);
             }
 
-            regions.insert(*base, Region {
+            regions.try_insert(*base, Region {
                 end: region.end,
                 mapping_generation: region.mapping_generation,
                 size: region.size,
@@ -362,7 +461,7 @@ impl GuestMemory {
                 shared_alias: region.shared_alias,
                 ipc_staging: region.ipc_staging,
                 write_version: region.write_version,
-            });
+            })?;
         }
 
         let mut thread_local_pages = Vec::new();
@@ -420,7 +519,7 @@ impl GuestMemory {
             backing_budget_bytes: budget_bytes.max(PAGE_SIZE as u64),
             mapped_bytes: 0,
             committed_bytes: 0,
-            regions: BTreeMap::new(),
+            regions: RegionMap::new(),
             next_mapping_generation: 1,
             thread_local_pages: Vec::new(),
             cached_backing_pages: Vec::new(),
@@ -645,15 +744,14 @@ impl GuestMemory {
                 *pages[page_index].write().unwrap_or_else(|error| error.into_inner()) = Some(page);
             }
         }
-        // BTreeMap insertion uses the global allocator's fail-stop OOM policy.
-        // All pages and metadata are staged before this final publication; counters
-        // and mapping generation advance only after it succeeds.
-        self.regions.insert(base, Region {
+        // The sorted region index reserves fallibly before publication; counters
+        // and mapping generation advance only after the insert succeeds.
+        self.regions.try_insert(base, Region {
             end, mapping_generation, size, permissions, thread_local_page: false,
             permission_overrides: Vec::new(),
             permission_locks: Vec::new(), memory_attributes, pages,
             shared_alias: false, ipc_staging: false, write_version: 1,
-        });
+        })?;
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         self.committed_bytes = new_committed;
@@ -752,7 +850,7 @@ impl GuestMemory {
         if mapping_generation == 0 {
             return Err(MemoryError::MappingGenerationExhausted);
         }
-        self.regions.insert(destination, Region {
+        self.regions.try_insert(destination, Region {
             end,
             mapping_generation,
             size,
@@ -765,7 +863,7 @@ impl GuestMemory {
             shared_alias: true,
             ipc_staging: false,
             write_version: 1,
-        });
+        })?;
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         Ok(GuestMemoryRegionIdentity { base: destination, generation: mapping_generation })
@@ -845,9 +943,9 @@ impl GuestMemory {
             return Err(MemoryError::MappingGenerationExhausted);
         }
 
-        // As in map_with_data, BTreeMap node OOM is process-fatal; the alias
-        // vectors are staged and no source mapping state is modified here.
-        self.regions.insert(destination, Region {
+        // The sorted region index reserves fallibly; no source mapping state is
+        // modified if its metadata allocation fails.
+        self.regions.try_insert(destination, Region {
             end,
             mapping_generation,
             size,
@@ -860,7 +958,7 @@ impl GuestMemory {
             shared_alias: true,
             ipc_staging: false,
             write_version: initial_revision.max(1),
-        });
+        })?;
         self.next_mapping_generation = mapping_generation.checked_add(1).unwrap_or(0);
         self.mapped_bytes = new_total;
         Ok(GuestMemoryRegionIdentity { base: destination, generation: mapping_generation })
@@ -3194,5 +3292,79 @@ mod tests {
             Err(MemoryError::StaleMappingIdentity),
         ));
     }
+
+
+    #[test]
+    fn region_index_growth_failure_drops_staged_page_and_pool_lease() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let reservation = pools.reserve_application_page(PAGE_SIZE as u64).unwrap();
+        let page = GuestBackingPage::new(Box::new([0; PAGE_SIZE]), Some(reservation));
+        let slot = FallibleShared::try_new(RwLock::new(Some(page))).unwrap();
+        let region = Region {
+            end: 0x2000,
+            mapping_generation: 1,
+            size: PAGE_SIZE,
+            permissions: Permissions::READ_WRITE,
+            thread_local_page: false,
+            permission_overrides: Vec::new(),
+            permission_locks: Vec::new(),
+            memory_attributes: vec![0],
+            pages: vec![slot],
+            shared_alias: false,
+            ipc_staging: false,
+            write_version: 1,
+        };
+
+        let mut regions = RegionMap::new();
+        let result = regions.try_insert_with(
+            0x1000,
+            region,
+            |_entries| Err(MemoryError::AllocationFailure),
+        );
+
+        assert_eq!(result.err(), Some(MemoryError::AllocationFailure));
+        assert!(regions.is_empty());
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+    #[test]
+    fn region_index_keeps_ordered_lookup_and_range_semantics() {
+        let mut regions = RegionMap::new();
+        for base in [0x3000, 0x1000, 0x2000] {
+            let region = Region {
+                end: base + PAGE_SIZE as u64,
+                mapping_generation: 1,
+                size: PAGE_SIZE,
+                permissions: Permissions::READ_WRITE,
+                thread_local_page: false,
+                permission_overrides: Vec::new(),
+                permission_locks: Vec::new(),
+                memory_attributes: vec![0],
+                pages: Vec::new(),
+                shared_alias: false,
+                ipc_staging: false,
+                write_version: 1,
+            };
+            regions.try_insert(base, region).unwrap();
+        }
+
+        let prior = regions.range(..=0x2000).next_back().map(|(base, _)| *base);
+        let next = regions.range(0x2001..).next().map(|(base, _)| *base);
+        assert_eq!(prior, Some(0x2000));
+        assert_eq!(next, Some(0x3000));
+        assert!(regions.get(&0x1000).is_some());
+        assert!(regions.remove(&0x2000).is_some());
+        assert!(regions.get(&0x2000).is_none());
+    }
+
 
 }
