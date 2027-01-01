@@ -534,7 +534,10 @@ impl DiagnosticUiModel {
         }
         let passed = self.passed_count();
         let failed = self.failed_count();
-        self.status_message = format!("TEST RUN COMPLETE: {passed} PASS / {failed} FAIL");
+        let skipped = self.skipped_count();
+        self.status_message = format!(
+            "TEST RUN COMPLETE: {passed} PASS / {failed} FAIL / {skipped} SKIP",
+        );
         self.push_log(DiagnosticLogLevel::Info, &self.status_message.clone());
         self.touch_revision();
     }
