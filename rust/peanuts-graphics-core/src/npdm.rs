@@ -11,6 +11,7 @@
 //! NCA or ticket, implement every NPDM permission family, or create a Horizon
 //! process.
 
+use crate::guest_memory_pools::{GuestMemoryPools, PoolReservation};
 use crate::sha256;
 use std::collections::HashSet;
 
@@ -52,6 +53,7 @@ pub enum NpdmError {
     InvalidDefaultCpu,
     InvalidMainThreadPriority,
     AllocationFailure,
+    SystemMemoryBudgetExceeded,
     InvalidTrustAnchor,
     UnsupportedKeyGeneration,
     SignatureKeyGenerationMismatch,
@@ -288,6 +290,9 @@ pub struct AuthenticatedNpdmMetadata {
     services: Vec<NpdmServiceAccess>,
     fs_access_control: Option<FsAccessControlPolicy>,
     service_access_control: Vec<ServiceAccessEntry>,
+    /// Persistent System-pool accounting for the authenticated policy retained
+    /// with the title process.
+    _memory_reservation: Option<PoolReservation>,
 }
 
 impl AuthenticatedNpdmMetadata {
@@ -1554,6 +1559,29 @@ fn project_service_access_entries(
     Ok(projected)
 }
 
+fn authenticate_with_modulus_and_memory_pools(
+    image: &[u8],
+    trust_modulus: &[u8],
+    expected_key_generation: u32,
+    memory_pools: &GuestMemoryPools,
+) -> Result<AuthenticatedNpdmMetadata, NpdmError> {
+    if image.len() < NPDM_HEADER_SIZE || image.len() > MAXIMUM_NPDM_SIZE {
+        return Err(NpdmError::InvalidImageSize);
+    }
+    let image_bytes = u64::try_from(image.len()).map_err(|_| NpdmError::AllocationFailure)?;
+    let workspace_bytes = image_bytes.checked_mul(32)
+        .ok_or(NpdmError::AllocationFailure)?;
+    let retained_bytes = image_bytes.checked_mul(16)
+        .ok_or(NpdmError::AllocationFailure)?;
+    let retained = memory_pools.reserve_system_core(retained_bytes)
+        .map_err(|_| NpdmError::SystemMemoryBudgetExceeded)?;
+    let _workspace = memory_pools.reserve_system_temporary(workspace_bytes)
+        .map_err(|_| NpdmError::SystemMemoryBudgetExceeded)?;
+    let mut metadata = authenticate_with_modulus(image, trust_modulus, expected_key_generation)?;
+    metadata._memory_reservation = Some(retained);
+    Ok(metadata)
+}
+
 fn authenticate_with_modulus(
     image: &[u8],
     trust_modulus: &[u8],
@@ -1731,6 +1759,7 @@ fn authenticate_with_modulus(
         services,
         fs_access_control,
         service_access_control,
+        _memory_reservation: None,
     })
 }
 
@@ -1748,6 +1777,40 @@ pub fn authenticate_retail_npdm(image: &[u8]) -> Result<AuthenticatedNpdmMetadat
         _ => return Err(NpdmError::UnsupportedKeyGeneration),
     };
     authenticate_with_modulus(image, &root, key_generation)
+}
+
+/// Authenticates NPDM while charging bounded parser scratch and the retained
+/// policy object to the System pool. The workspace lease is released on every
+/// return path; the retained lease follows AuthenticatedNpdmMetadata lifetime.
+pub fn authenticate_retail_npdm_with_memory_pools(
+    image: &[u8],
+    memory_pools: &GuestMemoryPools,
+) -> Result<AuthenticatedNpdmMetadata, NpdmError> {
+    if image.len() < NPDM_HEADER_SIZE || image.len() > MAXIMUM_NPDM_SIZE {
+        return Err(NpdmError::InvalidImageSize);
+    }
+    let image_bytes = u64::try_from(image.len()).map_err(|_| NpdmError::AllocationFailure)?;
+    // Parser scratch includes the stable NPDM snapshot, KAC/FAC/SAC decode
+    // vectors and hash-set working storage. The retained multiplier covers
+    // owned capability, filesystem-owner and service-policy collections.
+    let workspace_bytes = image_bytes.checked_mul(32)
+        .ok_or(NpdmError::AllocationFailure)?;
+    let retained_bytes = image_bytes.checked_mul(16)
+        .ok_or(NpdmError::AllocationFailure)?;
+    let retained = memory_pools.reserve_system_core(retained_bytes)
+        .map_err(|_| NpdmError::SystemMemoryBudgetExceeded)?;
+    let _workspace = memory_pools.reserve_system_temporary(workspace_bytes)
+        .map_err(|_| NpdmError::SystemMemoryBudgetExceeded)?;
+
+    let key_generation = read_u32(image, 0x04).ok_or(NpdmError::InvalidImageSize)?;
+    let root = match key_generation {
+        0 => parse_hex_256(RETAIL_ROOT_GENERATION_0_HEX)?,
+        1 => parse_hex_256(RETAIL_ROOT_GENERATION_1_HEX)?,
+        _ => return Err(NpdmError::UnsupportedKeyGeneration),
+    };
+    let mut metadata = authenticate_with_modulus(image, &root, key_generation)?;
+    metadata._memory_reservation = Some(retained);
+    Ok(metadata)
 }
 
 /// Fixed contract check for NPDM format bounds, RSA sizes and supported retail
@@ -2866,6 +2929,51 @@ mod tests {
             &zero_modulus,
             &image[0x180..0x180 + 0x144],
         ));
+    }
+
+    #[test]
+    fn pool_aware_authentication_retains_and_releases_npdm_policy_charge() {
+        let plan = crate::guest_memory_pools::GuestMemoryPoolPlan::calculate(
+            crate::guest_memory_pools::MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            crate::guest_memory_pools::APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let image = signed_npdm_fixture();
+        let metadata = authenticate_with_modulus_and_memory_pools(
+            &image,
+            &test_modulus(),
+            0,
+            &pools,
+        ).unwrap();
+        let charged = pools.snapshot().system_core_used_bytes;
+        assert!(charged > 0);
+        drop(metadata);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
+    #[test]
+    fn pool_aware_authentication_rolls_back_reservation_when_workspace_is_exhausted() {
+        let plan = crate::guest_memory_pools::GuestMemoryPoolPlan::calculate(
+            crate::guest_memory_pools::MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            crate::guest_memory_pools::APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let image = signed_npdm_fixture();
+        let limit = pools.snapshot().system_core_limit_bytes;
+        let blocker = pools.reserve_system_temporary(limit - 20_000).unwrap();
+        let before = pools.snapshot().system_core_used_bytes;
+        assert_eq!(
+            authenticate_with_modulus_and_memory_pools(
+                &image,
+                &test_modulus(),
+                0,
+                &pools,
+            ).err(),
+            Some(NpdmError::SystemMemoryBudgetExceeded),
+        );
+        assert_eq!(pools.snapshot().system_core_used_bytes, before);
+        drop(blocker);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
     }
 
     #[test]
