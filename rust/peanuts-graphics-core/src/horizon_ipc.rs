@@ -166,7 +166,13 @@ enum IpcServiceKind {
 #[derive(Clone, Debug)]
 enum FspObjectState {
     File(Arc<[u8]>),
-    Directory { entries: Vec<FspDirectoryEntry>, cursor: usize },
+    Directory(Arc<Mutex<FspDirectoryState>>),
+}
+
+#[derive(Debug)]
+struct FspDirectoryState {
+    entries: Vec<FspDirectoryEntry>,
+    cursor: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -5849,6 +5855,12 @@ impl GuestIpcRuntime {
     ) -> Result<(), HorizonIpcError> {
         *body_len = 0;
         *output_handle = None;
+        if request.receive_static_mode != 0 || request.receive_static_count != 0
+            || request.copy_count != 0 || request.move_count != 0
+            || request.exchange_count != 0
+        {
+            return Err(HorizonIpcError::UnsupportedMessage);
+        }
         let object_key = if domain { domain_object_id } else { 0 };
         match service {
             IpcServiceKind::FspProxy => {
@@ -5938,7 +5950,9 @@ impl GuestIpcRuntime {
                             Ok(entries) => self.publish_fsp_object(
                                 process, session_index, session, domain,
                                 IpcServiceKind::FspDirectory,
-                                FspObjectState::Directory { entries, cursor: 0 },
+                                FspObjectState::Directory(Arc::new(Mutex::new(
+                                    FspDirectoryState { entries, cursor: 0 },
+                                ))),
                                 output_domain_ids, output_domain_count, output_handle,
                             )?,
                             Err(_) => *result = RESULT_NOT_SUPPORTED,
@@ -6012,7 +6026,6 @@ impl GuestIpcRuntime {
                 0 => {
                     if !payload.is_empty() || request.pointer_count != 0
                         || request.send_count != 0 || request.receive_count != 1
-                        || request.exchange_count != 0 || request.receive_static_count != 0
                     {
                         return Err(HorizonIpcError::InvalidMessage);
                     }
@@ -6025,30 +6038,30 @@ impl GuestIpcRuntime {
                         return Err(HorizonIpcError::InvalidPointer);
                     }
                     let capacity = output_size / HORIZON_DIRECTORY_ENTRY_SIZE;
-                    let (encoded, count, next_cursor) = {
-                        let object = self.fsp_objects.iter().find(|object| {
-                            object.session_object_id == session.object_id
-                                && object.domain_object_id == object_key
-                        }).ok_or(HorizonIpcError::InvalidHandle)?;
-                        let FspObjectState::Directory { entries, cursor } = &object.state else {
-                            return Err(HorizonIpcError::InvalidHandle);
-                        };
-                        let count = capacity.min(entries.len().saturating_sub(*cursor));
-                        let byte_count = count.checked_mul(HORIZON_DIRECTORY_ENTRY_SIZE)
-                            .ok_or(HorizonIpcError::OutOfResource)?;
-                        let mut encoded = Vec::new();
-                        encoded.try_reserve_exact(byte_count)
-                            .map_err(|_| HorizonIpcError::OutOfResource)?;
-                        encoded.resize(byte_count, 0);
-                        for (index, entry) in entries[*cursor..*cursor + count].iter().enumerate() {
-                            let start = index * HORIZON_DIRECTORY_ENTRY_SIZE;
-                            encode_directory_entry(
-                                entry,
-                                &mut encoded[start..start + HORIZON_DIRECTORY_ENTRY_SIZE],
-                            ).map_err(|_| HorizonIpcError::InvalidState)?;
-                        }
-                        (encoded, count, cursor + count)
-                    };
+                    let directory = self.fsp_objects.iter().find(|object| {
+                        object.session_object_id == session.object_id
+                            && object.domain_object_id == object_key
+                    }).and_then(|object| match &object.state {
+                        FspObjectState::Directory(state) => Some(Arc::clone(state)),
+                        _ => None,
+                    }).ok_or(HorizonIpcError::InvalidHandle)?;
+                    let mut state = directory.lock().map_err(|_| HorizonIpcError::InvalidState)?;
+                    let count = capacity.min(state.entries.len().saturating_sub(state.cursor));
+                    let byte_count = count.checked_mul(HORIZON_DIRECTORY_ENTRY_SIZE)
+                        .ok_or(HorizonIpcError::OutOfResource)?;
+                    let mut encoded = Vec::new();
+                    encoded.try_reserve_exact(byte_count)
+                        .map_err(|_| HorizonIpcError::OutOfResource)?;
+                    encoded.resize(byte_count, 0);
+                    for (index, entry) in state.entries[state.cursor..state.cursor + count]
+                        .iter().enumerate()
+                    {
+                        let start = index * HORIZON_DIRECTORY_ENTRY_SIZE;
+                        encode_directory_entry(
+                            entry,
+                            &mut encoded[start..start + HORIZON_DIRECTORY_ENTRY_SIZE],
+                        ).map_err(|_| HorizonIpcError::InvalidState)?;
+                    }
                     if !encoded.is_empty() {
                         if output.address == 0 {
                             return Err(HorizonIpcError::InvalidPointer);
@@ -6057,27 +6070,22 @@ impl GuestIpcRuntime {
                             .write(output.address, &encoded)
                             .map_err(|_| HorizonIpcError::InvalidPointer)?;
                     }
-                    if let Some(object) = self.fsp_objects.iter_mut().find(|object| {
-                        object.session_object_id == session.object_id
-                            && object.domain_object_id == object_key
-                    }) {
-                        if let FspObjectState::Directory { cursor, .. } = &mut object.state {
-                            *cursor = next_cursor;
-                        }
-                    }
+                    state.cursor = state.cursor.checked_add(count)
+                        .ok_or(HorizonIpcError::OutOfResource)?;
                     write_u64(body, 0, count as u64);
                     *body_len = 8;
                 }
                 // I_Directory::GetEntryCount(out s64).
                 1 if payload.is_empty() => {
-                    let object = self.fsp_objects.iter().find(|object| {
+                    let directory = self.fsp_objects.iter().find(|object| {
                         object.session_object_id == session.object_id
                             && object.domain_object_id == object_key
+                    }).and_then(|object| match &object.state {
+                        FspObjectState::Directory(state) => Some(Arc::clone(state)),
+                        _ => None,
                     }).ok_or(HorizonIpcError::InvalidHandle)?;
-                    let FspObjectState::Directory { entries, .. } = &object.state else {
-                        return Err(HorizonIpcError::InvalidHandle);
-                    };
-                    write_u64(body, 0, entries.len() as u64);
+                    let state = directory.lock().map_err(|_| HorizonIpcError::InvalidState)?;
+                    write_u64(body, 0, state.entries.len() as u64);
                     *body_len = 8;
                 }
                 _ => *result = RESULT_NOT_SUPPORTED,
