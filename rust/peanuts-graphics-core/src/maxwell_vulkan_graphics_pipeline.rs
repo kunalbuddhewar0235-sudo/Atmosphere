@@ -22,10 +22,15 @@
 //! this path. One single-layer PITCH B197 RT0 target is supported through an
 //! offscreen Vulkan color attachment and native guest-buffer upload/writeback.
 //! General control flow, filtered sampler instructions, block-linear/array
-//! render targets, MRT, depth/stencil, blend state and full Maxwell viewport/
-//! scissor translation remain unsupported and must fail closed.
+//! render targets, MRT, depth/stencil, constant-color and dual-source blending,
+//! color-write masks, and full Maxwell viewport/scissor translation remain
+//! unsupported and must fail closed.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
+use crate::maxwell_blend_state::{
+    decode_guest_blend_attachment as decode_b197_blend_attachment, GuestColorBlendAttachment,
+    MaxwellBlendStateError,
+};
 #[cfg(any(test, feature = "bringup-diagnostics"))]
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 use crate::maxwell_gm20b_graphics::{
@@ -783,21 +788,25 @@ pub fn validate_guest_render_target_binding(
 /// per-target B197 enable value is a one-bit boolean; any other payload is
 /// malformed, while an enabled target requires blend factors/ops to be
 /// translated into VkPipelineColorBlendAttachmentState before recording.
+fn decode_guest_blend_state(
+    snapshot: &MaxwellRenderStateSnapshot,
+) -> Result<GuestColorBlendAttachment, VulkanGraphicsExecutorError> {
+    decode_b197_blend_attachment(snapshot).map_err(|error| match error {
+        MaxwellBlendStateError::UnsupportedBlendTarget(index) => {
+            VulkanGraphicsExecutorError::GuestBlendStateNotSupported(index)
+        }
+        MaxwellBlendStateError::InvalidBlendEnable { .. }
+        | MaxwellBlendStateError::InvalidSeparateAlpha(_) => {
+            VulkanGraphicsExecutorError::InvalidGuestBlendState
+        }
+        other => VulkanGraphicsExecutorError::GuestBlendState(other),
+    })
+}
+
 pub fn validate_guest_blend_state(
     snapshot: &MaxwellRenderStateSnapshot,
 ) -> Result<(), VulkanGraphicsExecutorError> {
-    for (index, target) in snapshot.blend_targets.iter().enumerate() {
-        if target.enable.valid == 0 {
-            continue;
-        }
-        if target.enable.raw & !1 != 0 {
-            return Err(VulkanGraphicsExecutorError::InvalidGuestBlendState);
-        }
-        if target.enable.raw & 1 != 0 {
-            return Err(VulkanGraphicsExecutorError::GuestBlendStateNotSupported(index as u8));
-        }
-    }
-    Ok(())
+    decode_guest_blend_state(snapshot).map(|_| ())
 }
 
 /// One compile-time-known bindless TIC reference used by TLD.B.
@@ -1085,12 +1094,33 @@ pub fn compute_pipeline_cache_key(
     vertex_shader_digest: [u8; 32],
     fragment_shader_digest: [u8; 32],
 ) -> [u8; 32] {
+    compute_pipeline_cache_key_with_blend(
+        compatibility_key,
+        color_format,
+        vertex_shader_digest,
+        fragment_shader_digest,
+        GuestColorBlendAttachment::disabled(),
+    )
+}
+
+/// Pipeline keys include all six translated blend factors/operations and the
+/// enable bit so changing guest blend state cannot reuse a stale pipeline.
+pub fn compute_pipeline_cache_key_with_blend(
+    compatibility_key: u64,
+    color_format: vk::Format,
+    vertex_shader_digest: [u8; 32],
+    fragment_shader_digest: [u8; 32],
+    blend_state: GuestColorBlendAttachment,
+) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(&PIPELINE_CACHE_KEY_SCHEMA.to_le_bytes());
     hash.update(&compatibility_key.to_le_bytes());
     hash.update(&color_format.as_raw().to_le_bytes());
     hash.update(&vertex_shader_digest);
     hash.update(&fragment_shader_digest);
+    for word in blend_state.cache_key_words() {
+        hash.update(&word.to_le_bytes());
+    }
     hash.finalize()
 }
 
@@ -1370,6 +1400,7 @@ pub enum VulkanGraphicsExecutorError {
     GuestRenderTargetNotBound,
     InvalidGuestBlendState,
     GuestBlendStateNotSupported(u8),
+    GuestBlendState(MaxwellBlendStateError),
     InvalidNativeResourceBinding,
     DescriptorSetCacheFull,
     InvalidUniformBufferDescriptor,
@@ -1895,16 +1926,18 @@ impl VulkanGraphicsDrawExecutor {
         guest_pair: Option<&CompiledGuestGraphicsShaderPair>,
         color_format: vk::Format,
         render_pass: vk::RenderPass,
+        blend_state: GuestColorBlendAttachment,
         vertex_module: vk::ShaderModule,
         vertex_digest: [u8; 32],
         fragment_module: vk::ShaderModule,
         fragment_digest: [u8; 32],
     ) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::DescriptorSetLayout), VulkanGraphicsExecutorError> {
-        let key = compute_pipeline_cache_key(
+        let key = compute_pipeline_cache_key_with_blend(
             plan.compatibility_key,
             color_format,
             vertex_digest,
             fragment_digest,
+            blend_state,
         );
         if let Some(existing) = self.pipelines.get(&key) {
             return Ok((existing.layout, existing.pipeline, existing.descriptor_set_layout));
@@ -1944,9 +1977,7 @@ impl VulkanGraphicsDrawExecutor {
             .front_face(vk::FrontFace::COUNTER_CLOCKWISE);
         let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let color_blend_attachment = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)
-            .blend_enable(false)];
+        let color_blend_attachment = [blend_state.to_vulkan()];
         let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
             .attachments(&color_blend_attachment);
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
@@ -2447,7 +2478,7 @@ impl VulkanGraphicsDrawExecutor {
             } else {
                 validate_guest_render_target_binding(&draw.render_state_snapshot)?;
             }
-            validate_guest_blend_state(&draw.render_state_snapshot)?;
+            let blend_state = decode_guest_blend_state(&draw.render_state_snapshot)?;
             let draw_native_textures = if let Some(groups) = native_textures_per_draw {
                 Some(groups[draw_index].as_slice())
             } else {
@@ -2486,6 +2517,7 @@ impl VulkanGraphicsDrawExecutor {
                 guest_pair,
                 color_format,
                 render_pass,
+                blend_state,
                 vertex_module,
                 vertex_digest,
                 fragment_module,
