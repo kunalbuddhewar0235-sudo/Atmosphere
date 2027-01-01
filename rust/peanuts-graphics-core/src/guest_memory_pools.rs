@@ -447,6 +447,23 @@ impl GuestMemoryPools {
         })
     }
 
+    /// Reserve transient Application-pool backing used while decoding an
+    /// executable segment before its contents are copied into guest pages.
+    /// The lease is released after the temporary decoder output is dropped.
+    pub(crate) fn reserve_application_temporary(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolReservation, GuestMemoryPoolError> {
+        lock_ledger(&self.ledger).reserve(AllocationClass::ApplicationGameplay, bytes)?;
+        Ok(PoolReservation {
+            _lease: PoolLease {
+                ledger: self.ledger.clone(),
+                class: AllocationClass::ApplicationGameplay,
+                bytes,
+            },
+        })
+    }
+
     pub fn allocate_applet_buffer(&self, bytes: u64) -> Result<PoolBuffer, GuestMemoryPoolError> {
         PoolBuffer::try_new(&self.ledger, AllocationClass::Applet, bytes)
     }
@@ -578,6 +595,19 @@ mod tests {
             GuestMemoryPoolPlan::calculate(64 * MIB, APPLET_GAMEPLAY_DEFAULT_BYTES),
             Err(GuestMemoryPoolError::BudgetTooSmall),
         );
+    }
+
+    #[test]
+    fn application_temporary_reservation_is_charged_until_drop() {
+        let pools = GuestMemoryPools::try_new(four_gib_plan()).unwrap();
+        let baseline = pools.snapshot().application_gameplay_used_bytes;
+        let reservation = pools.reserve_application_temporary(2 * 1024 * 1024).unwrap();
+        assert_eq!(
+            pools.snapshot().application_gameplay_used_bytes,
+            baseline + 2 * 1024 * 1024,
+        );
+        drop(reservation);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, baseline);
     }
 
     #[test]
