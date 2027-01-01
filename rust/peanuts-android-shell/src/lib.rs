@@ -216,7 +216,7 @@ fn start_local_diagnostic_download(report: String) -> Result<String, String> {
                                 Ok(count) => {
                                     received += count;
                                     if request[..received].windows(4)
-                                        .any(|window| window == b"\\r\\n\\r\\n")
+                                        .any(|window| window == b"\r\n\r\n")
                                     {
                                         break;
                                     }
@@ -233,7 +233,7 @@ fn start_local_diagnostic_download(report: String) -> Result<String, String> {
                         {
                             let body = report.as_bytes();
                             let header = format!(
-                                "HTTP/1.1 200 OK\\r\\nContent-Type: text/plain; charset=utf-8\\r\\nContent-Length: {}\\r\\nContent-Disposition: attachment; filename=\\"peanuts-diagnostics.txt\\"\\r\\nCache-Control: no-store\\r\\nConnection: close\\r\\n\\r\\n",
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\\"peanuts-diagnostics.txt\\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                                 body.len(),
                             );
                             let _ = stream.write_all(header.as_bytes());
@@ -244,7 +244,7 @@ fn start_local_diagnostic_download(report: String) -> Result<String, String> {
 
                         let body = b"Peanuts Atmosphere diagnostics download is ready. Open /peanuts-diagnostics.txt.";
                         let header = format!(
-                            "HTTP/1.1 404 Not Found\\r\\nContent-Type: text/plain; charset=utf-8\\r\\nContent-Length: {}\\r\\nConnection: close\\r\\n\\r\\n",
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                             body.len(),
                         );
                         let _ = stream.write_all(header.as_bytes());
@@ -328,7 +328,7 @@ mod diagnostic_download_tests {
 
     #[test]
     fn local_download_endpoint_returns_the_complete_report_as_an_attachment() {
-        let report = "PEANUTS TEST REPORT\\nRESULTS: 4 PASS / 0 FAIL\\n".to_owned();
+        let report = "PEANUTS TEST REPORT\nRESULTS: 4 PASS / 0 FAIL\n".to_owned();
         let url = start_local_diagnostic_download(report.clone()).unwrap();
         let address = url.strip_prefix("http://")
             .and_then(|value| value.split('/').next())
@@ -336,7 +336,7 @@ mod diagnostic_download_tests {
         let mut stream = TcpStream::connect(address).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         stream.write_all(
-            b"GET /peanuts-diagnostics.txt HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nConnection: close\\r\\n\\r\\n",
+            b"GET /peanuts-diagnostics.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
         ).unwrap();
         let mut response = String::new();
         stream.read_to_string(&mut response).unwrap();
