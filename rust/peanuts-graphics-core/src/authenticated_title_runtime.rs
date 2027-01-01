@@ -75,7 +75,7 @@ use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE
 use crate::package::{
     pfs0::{Pfs0Archive, Pfs0Error},
     xci_package_source::{XciSecurePackageSource, XciSecurePackageSourceError},
-    ReadAt,
+    FileSource, ReadAt,
 };
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 
@@ -358,6 +358,12 @@ pub struct AuthenticatedTitleRuntime {
     /// Authenticated update/DLC relationship selection used to launch this title.
     /// This is metadata availability, not a claim that DLC file systems are mounted.
     resolved_content_set: Option<ResolvedTitleContentSet>,
+    /// Immutable package sources remain open for the complete title-session
+    /// lifetime so a guest filesystem service can expose authenticated content
+    /// without reopening mutable user-selected paths.
+    retained_base_package: Option<FileSource>,
+    retained_update_packages: Vec<FileSource>,
+    retained_add_on_packages: Vec<FileSource>,
     released: bool,
 }
 
@@ -590,6 +596,64 @@ impl AuthenticatedTitleRuntime {
         Ok((runtime, resolved))
     }
 
+    /// Owned-source variant of package-set launch. All source descriptors are
+    /// transferred into the runtime after validation and retained until the
+    /// title session is stopped/released.
+    pub fn load_from_owned_content_package_set(
+        base_source: FileSource,
+        update_sources: Vec<FileSource>,
+        add_on_sources: Vec<FileSource>,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<(Self, ResolvedTitleContentSet), AuthenticatedTitleRuntimeError> {
+        let mut update_refs: Vec<&dyn ReadAt> = Vec::new();
+        update_refs.try_reserve_exact(update_sources.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::ContentSetResolution(
+                ContentSetResolutionError::AllocationFailure,
+            ))?;
+        for source in &update_sources {
+            update_refs.push(source);
+        }
+
+        let mut add_on_refs: Vec<&dyn ReadAt> = Vec::new();
+        add_on_refs.try_reserve_exact(add_on_sources.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::ContentSetResolution(
+                ContentSetResolutionError::AllocationFailure,
+            ))?;
+        for source in &add_on_sources {
+            add_on_refs.push(source);
+        }
+
+        let (mut runtime, resolved) = Self::load_from_content_package_set(
+            &base_source,
+            &update_refs,
+            &add_on_refs,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+        )?;
+        runtime.retained_base_package = Some(base_source);
+        runtime.retained_update_packages = update_sources;
+        runtime.retained_add_on_packages = add_on_sources;
+        Ok((runtime, resolved))
+    }
+
+    /// The authenticated base source for the active title.
+    pub fn retained_base_package_source(&self) -> Option<&dyn ReadAt> {
+        self.retained_base_package.as_ref().map(|source| source as &dyn ReadAt)
+    }
+
+    /// Authenticated update source by the original input-order index.
+    pub fn retained_update_package_source(&self, index: usize) -> Option<&dyn ReadAt> {
+        self.retained_update_packages.get(index).map(|source| source as &dyn ReadAt)
+    }
+
+    /// Authenticated add-on source by the original input-order index.
+    pub fn retained_add_on_package_source(&self, index: usize) -> Option<&dyn ReadAt> {
+        self.retained_add_on_packages.get(index).map(|source| source as &dyn ReadAt)
+    }
+
     /// Reconcile and load a selected program from PFS0, then publish its
     /// authenticated main thread in a process-owned address space.
     ///
@@ -703,6 +767,9 @@ impl AuthenticatedTitleRuntime {
             guest_graphics_shader_cache: std::collections::HashMap::new(),
             memory_pools,
             resolved_content_set: None,
+            retained_base_package: None,
+            retained_update_packages: Vec::new(),
+            retained_add_on_packages: Vec::new(),
             released: false,
         })
     }
