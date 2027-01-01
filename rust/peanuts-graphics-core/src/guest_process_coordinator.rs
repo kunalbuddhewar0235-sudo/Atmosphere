@@ -294,13 +294,17 @@ impl GuestProcessSessionCoordinator {
             let _ = self.manager.release_process(&mut token);
             return Err(GuestProcessCoordinatorError::ThreadResources(error));
         }
+        let ipc_runtime = match session.memory_pools() {
+            Some(pools) => GuestIpcRuntime::new_with_memory_pools(pools),
+            None => GuestIpcRuntime::new(),
+        };
 
         let record = match try_box(|| ManagedGuestProcess {
             process_id,
             session,
             scheduler: GuestRoundRobinScheduler::new(),
             sync_runtime: GuestSyncRuntime::new(),
-            ipc_runtime: GuestIpcRuntime::new(),
+            ipc_runtime,
             thread_resources,
             gpu_memory_map: GuestGpuMemoryMap::new(),
             maxwell_shader_contexts: HashMap::new(),
