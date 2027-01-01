@@ -20,7 +20,8 @@ use crate::{
     },
     nca_ctr_reader::{NcaCtrReaderError, NcaCtrSectionSource},
     nca_fs_header::{
-        parse_nca_fs_header, verify_nca_section_and_open_pfs0, NcaEncryptionType,
+        parse_nca_fs_header, verify_nca_section_and_open_pfs0,
+        verify_nca_section_and_open_pfs0_with_memory_pools, NcaEncryptionType,
         NcaFsHeaderError, NcaFsHeaderMetadata, NcaFsType, NcaVerifiedDataSource,
         ENCRYPTION_AES_CTR, ENCRYPTION_NONE,
     },
