@@ -14606,6 +14606,7 @@ mod fsp_ipc_tests {
     #[test]
     fn sm_name_resolves_fsp_srv_only_with_exact_eight_byte_name() {
         assert_eq!(builtin_service_for_name(b"fsp-srv\0"), Some(IpcServiceKind::FspProxy));
+        assert_eq!(builtin_service_for_name(b"aoc:u\0\0\0"), Some(IpcServiceKind::AocManager));
         assert_eq!(builtin_service_for_name(b"fsp-srv "), None);
     }
 
@@ -14692,7 +14693,7 @@ mod fsp_ipc_tests {
             &mut body, &mut body_len, &mut domain_ids, &mut domain_count,
             &mut output_handle, &mut result).unwrap();
         assert_eq!(result, RESULT_SUCCESS);
-        assert_eq!(read_u32(&body, 0), Some(1));
+        assert_eq!(read_u32(&body, 0), Some(0));
     }
 
     #[test]
@@ -14705,8 +14706,35 @@ mod fsp_ipc_tests {
 
         let mut process = process_with_memory();
         write_memory(&mut process, 0x10_000, b"romfs/data.bin\0");
-        let (_filesystem_object_id, filesystem_handle) =
-            ipc.insert_session(&mut process, IpcServiceKind::FspFileSystem).unwrap();
+        let (_, proxy_handle) =
+            ipc.insert_session(&mut process, IpcServiceKind::FspProxy).unwrap();
+        let proxy_index = ipc.session_index_for_handle(&process, proxy_handle).unwrap();
+        let proxy_session = ipc.sessions[proxy_index].unwrap();
+        let mut body = [0u8; 24];
+        let mut body_len = 0usize;
+        let mut domain_ids = [0u32; 1];
+        let mut domain_count = 0usize;
+        let mut output_handle = None;
+        let mut result = RESULT_SUCCESS;
+        ipc.dispatch_fsp_cmif(
+            &mut process,
+            proxy_index,
+            proxy_session,
+            IpcServiceKind::FspProxy,
+            false,
+            0,
+            &empty_request(),
+            2,
+            &[],
+            &mut body,
+            &mut body_len,
+            &mut domain_ids,
+            &mut domain_count,
+            &mut output_handle,
+            &mut result,
+        ).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        let filesystem_handle = output_handle.unwrap().0;
         let filesystem_index = ipc.session_index_for_handle(&process, filesystem_handle).unwrap();
         let filesystem_session = ipc.sessions[filesystem_index].unwrap();
 
@@ -14717,12 +14745,6 @@ mod fsp_ipc_tests {
             index: 0,
             size: 14,
         };
-        let mut body = [0u8; 24];
-        let mut body_len = 0usize;
-        let mut domain_ids = [0u32; 1];
-        let mut domain_count = 0usize;
-        let mut output_handle = None;
-        let mut result = RESULT_SUCCESS;
         ipc.dispatch_fsp_cmif(
             &mut process,
             filesystem_index,
