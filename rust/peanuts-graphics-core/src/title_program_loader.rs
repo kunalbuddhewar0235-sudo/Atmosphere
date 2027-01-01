@@ -25,10 +25,15 @@ use crate::{
         NcaFilesystemOpenError,
     },
     npdm::AuthenticatedNpdmMetadata,
-    npdm_title_loader::{load_authenticated_npdm_from_verified_exefs, NpdmTitleLoadError},
+    npdm_title_loader::{
+        load_authenticated_npdm_from_verified_exefs,
+        load_authenticated_npdm_from_verified_exefs_with_memory_pools,
+        NpdmTitleLoadError,
+    },
     nso_loader::LoadedNsoModule,
     nso_title_loader::{
         load_nso_entry_with_mod0_from_verified_nca_pfs0,
+        load_nso_entry_with_mod0_from_verified_nca_pfs0_and_memory_pools,
         NsoTitleLoadError,
     },
     package::pfs0::Pfs0Archive,
@@ -403,23 +408,40 @@ fn load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
         if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
             return Err(AuthenticatedProgramNsoLoadError::NcaContentTypeMismatch);
         }
-        let npdm = load_authenticated_npdm_from_verified_exefs(
-            verified_data,
-            nca_header.program_id,
-            npdm_entry_name,
-        )
+        let npdm = match memory_pools {
+            Some(pools) => load_authenticated_npdm_from_verified_exefs_with_memory_pools(
+                verified_data,
+                nca_header.program_id,
+                npdm_entry_name,
+                pools,
+            ),
+            None => load_authenticated_npdm_from_verified_exefs(
+                verified_data,
+                nca_header.program_id,
+                npdm_entry_name,
+            ),
+        }
         .map_err(AuthenticatedProgramNsoLoadError::Npdm)?;
         crate::nca_header_signature::verify_nca_header_sign2_for_authenticated_header(
             decrypted_main_header,
             &npdm,
         )
         .map_err(AuthenticatedProgramNsoLoadError::NcaHeaderSign2)?;
-        let loaded = load_nso_entry_with_mod0_from_verified_nca_pfs0(
-            verified_data,
-            nso_entry_name,
-            memory,
-            module_base,
-        )
+        let loaded = match memory_pools {
+            Some(pools) => load_nso_entry_with_mod0_from_verified_nca_pfs0_and_memory_pools(
+                verified_data,
+                nso_entry_name,
+                memory,
+                module_base,
+                pools,
+            ),
+            None => load_nso_entry_with_mod0_from_verified_nca_pfs0(
+                verified_data,
+                nso_entry_name,
+                memory,
+                module_base,
+            ),
+        }
         .map_err(AuthenticatedProgramNsoLoadError::Nso)?;
         Ok(LoadedAuthenticatedProgramNso {
             module: loaded.module,
