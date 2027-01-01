@@ -7,6 +7,8 @@
 //! Kotlin, Java, C++, JNI, or project-owned native-language bridge.
 
 pub mod romfs;
+pub mod nca_ivfc;
+pub mod nca_ivfc;
 pub mod graphics_batch;
 pub mod memory;
 pub mod horizon_physical_memory;
