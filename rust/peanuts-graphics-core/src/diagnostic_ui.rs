@@ -628,6 +628,80 @@ impl DiagnosticUiModel {
         self.touch_revision();
     }
 
+    fn run_fragmented_guest_memory_check(pools: &GuestMemoryPools) -> bool {
+        let mut memory = match GuestMemory::new_with_pools(64 * 1024, pools.clone()) {
+            Ok(memory) => memory,
+            Err(_) => return false,
+        };
+        let base = 0x0300_0000u64;
+
+        // Create eight separated one-page mappings, then remove every other
+        // mapping. The holes are deliberately non-uniform when they are reused.
+        for index in 0..8usize {
+            let address = base + (index as u64) * 3 * PAGE_SIZE as u64;
+            if memory.map(address, PAGE_SIZE, Permissions::READ_WRITE, None).is_err() {
+                return false;
+            }
+            let payload = [0x30u8.wrapping_add(index as u8); PAGE_SIZE];
+            if memory.write(address, &payload).is_err() {
+                return false;
+            }
+        }
+        for index in (1..8usize).step_by(2) {
+            let address = base + (index as u64) * 3 * PAGE_SIZE as u64;
+            if memory.unmap(address).is_err() {
+                return false;
+            }
+        }
+
+        // Reuse each odd hole for a two-page mapping. This exercises sorted
+        // region metadata, sparse page commit, recycled pages and live neighbors.
+        for index in (1..8usize).step_by(2) {
+            let address = base + (index as u64) * 3 * PAGE_SIZE as u64;
+            if memory.map(address, PAGE_SIZE * 2, Permissions::READ_WRITE, None).is_err() {
+                return false;
+            }
+            let payload = [0x70u8.wrapping_add(index as u8); PAGE_SIZE * 2];
+            if memory.write(address, &payload).is_err() {
+                return false;
+            }
+            let mut readback = [0u8; PAGE_SIZE * 2];
+            if memory.read(address, &mut readback).is_err() || readback != payload {
+                return false;
+            }
+        }
+
+        // The four original even mappings must remain intact after the
+        // fragmented unmap/remap sequence.
+        for index in (0..8usize).step_by(2) {
+            let address = base + (index as u64) * 3 * PAGE_SIZE as u64;
+            let expected = [0x30u8.wrapping_add(index as u8); PAGE_SIZE];
+            let mut readback = [0u8; PAGE_SIZE];
+            if memory.read(address, &mut readback).is_err() || readback != expected {
+                return false;
+            }
+        }
+        if memory.committed_bytes() != (PAGE_SIZE * 12) as u64
+            || pools.snapshot().application_gameplay_used_bytes != (PAGE_SIZE * 12) as u64
+        {
+            return false;
+        }
+        for index in 0..8usize {
+            let address = base + (index as u64) * 3 * PAGE_SIZE as u64;
+            if memory.unmap(address).is_err() {
+                return false;
+            }
+        }
+        if memory.committed_bytes() != 0
+            || memory.cached_backing_bytes() != (PAGE_SIZE * 12) as u64
+            || memory.trim_cached_backing_pages() != (PAGE_SIZE * 12) as u64
+            || pools.snapshot().application_gameplay_used_bytes != 0
+        {
+            return false;
+        }
+        true
+    }
+
     fn run_memory_pool_check(&self) -> (DiagnosticTestState, &'static str) {
         let plan = match GuestMemoryPoolPlan::calculate(
             MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
@@ -689,6 +763,10 @@ impl DiagnosticUiModel {
         }
         drop(guest_memory);
 
+        if !Self::run_fragmented_guest_memory_check(&pools) {
+            return (DiagnosticTestState::Failed, "FRAGMENTED 12-PAGE REMAP, NEIGHBOR PRESERVATION OR RECLAMATION FAILED");
+        }
+
         let applet = match pools.allocate_applet_buffer(4096) {
             Ok(buffer) => buffer,
             Err(_) => return (DiagnosticTestState::Failed, "APPLET POOL 4 KIB ALLOCATION FAILED"),
@@ -707,7 +785,7 @@ impl DiagnosticUiModel {
         if pools.snapshot().total_used_bytes != 0 {
             return (DiagnosticTestState::Failed, "POOL LEASES DID NOT RELEASE AFTER DROP");
         }
-        (DiagnosticTestState::Passed, "4 GIB PLAN, 3 LAZY GUEST PAGES CHARGED/READ BACK, REUSE-CACHED ON UNMAP AND RECLAIMED ON PRESSURE TRIM, APPLET/SYSTEM VERIFIED")
+        (DiagnosticTestState::Passed, "4 GIB PLAN, 3 LAZY PAGES CHARGED/READ BACK, FRAGMENTED 12-PAGE REMAP AND NEIGHBOR PRESERVATION VERIFIED, CACHE TRIM RECLAIMED, APPLET/SYSTEM VERIFIED")
     }
 
     /// Exercises the same live pool ledger used by the title runtime. These
@@ -839,8 +917,66 @@ impl DiagnosticUiModel {
             return (DiagnosticTestState::Failed, "PRESSURE PAGE CACHE TRIM DID NOT RECLAIM APPLICATION-POOL LEASES");
         }
 
+        // Repeated four-worker contention against one aggregate 256 KiB cap.
+        // Each worker holds a 128 KiB Application lease at the barrier, so
+        // exactly two may succeed in every round; no thread can over-admit.
+        let concurrent = match GuestMemoryPools::try_new(plan) {
+            Ok(pools) => pools,
+            Err(_) => return (DiagnosticTestState::Failed, "CONCURRENT POOL LEDGER CREATION FAILED"),
+        };
+        const CONCURRENT_LIMIT: u64 = 256 * 1024;
+        const WORKERS: usize = 4;
+        const ROUNDS: usize = 64;
+        if concurrent.set_backing_budget_limit(CONCURRENT_LIMIT).is_err() {
+            return (DiagnosticTestState::Failed, "CONCURRENT AGGREGATE LIMIT COULD NOT BE APPLIED");
+        }
+        let barrier = std::sync::Barrier::new(WORKERS + 1);
+        let successes = std::sync::atomic::AtomicUsize::new(0);
+        let failures = std::sync::atomic::AtomicUsize::new(0);
+        let violated = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            for _ in 0..WORKERS {
+                let worker_pools = concurrent.clone();
+                let worker_barrier = &barrier;
+                let worker_successes = &successes;
+                let worker_failures = &failures;
+                scope.spawn(move || {
+                    for _ in 0..ROUNDS {
+                        let lease = worker_pools.reserve_application_page(128 * 1024).ok();
+                        if lease.is_some() {
+                            worker_successes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        } else {
+                            worker_failures.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        }
+                        worker_barrier.wait();
+                        worker_barrier.wait();
+                        drop(lease);
+                    }
+                });
+            }
+            for _ in 0..ROUNDS {
+                barrier.wait();
+                let snapshot = concurrent.snapshot();
+                if snapshot.total_used_bytes != CONCURRENT_LIMIT
+                    || snapshot.application_gameplay_used_bytes != CONCURRENT_LIMIT
+                    || successes.load(std::sync::atomic::Ordering::Acquire) != 2
+                    || failures.load(std::sync::atomic::Ordering::Acquire) != 2
+                {
+                    violated.store(true, std::sync::atomic::Ordering::Release);
+                }
+                successes.store(0, std::sync::atomic::Ordering::Release);
+                failures.store(0, std::sync::atomic::Ordering::Release);
+                barrier.wait();
+            }
+        });
+        if violated.load(std::sync::atomic::Ordering::Acquire)
+            || concurrent.snapshot().total_used_bytes != 0
+        {
+            return (DiagnosticTestState::Failed, "64-ROUND CONCURRENT ADMISSION EXCEEDED OR FAILED TO RECLAIM THE AGGREGATE LIMIT");
+        }
+
         (DiagnosticTestState::Passed,
-            "APPLICATION/SYSTEM EXHAUSTION, APPLET CLAMP, AGGREGATE REJECTION, RESIDENT-PAGE PRESSURE FLOOR, REUSE-CACHE RETENTION, TRIM AND ROLLBACK VERIFIED")
+            "APPLICATION/SYSTEM EXHAUSTION, APPLET CLAMP, RESIDENT-PAGE PRESSURE, REUSE-CACHE/TRIM, ROLLBACK AND 64-ROUND FOUR-WORKER AGGREGATE ADMISSION VERIFIED")
     }
 
     pub fn passed_count(&self) -> usize {
@@ -1532,7 +1668,7 @@ mod tests {
         ui.run_test("pool-pressure");
         let result = ui.tests().iter().find(|test| test.id == "pool-pressure").unwrap();
         assert_eq!(result.state, DiagnosticTestState::Passed, "{}", result.detail);
-        assert!(result.detail.contains("RESIDENT-PAGE PRESSURE FLOOR"));
+        assert!(result.detail.contains("64-ROUND FOUR-WORKER AGGREGATE ADMISSION"));
         assert!(result.elapsed_micros > 0);
     }
 
@@ -1573,7 +1709,7 @@ mod tests {
         ui.run_test("memory-pools");
         let result = ui.tests().iter().find(|test| test.id == "memory-pools").unwrap();
         assert_eq!(result.state, DiagnosticTestState::Passed, "{}", result.detail);
-        assert!(result.detail.contains("3 LAZY GUEST PAGES"));
+        assert!(result.detail.contains("FRAGMENTED 12-PAGE REMAP"));
     }
 
     #[test]
