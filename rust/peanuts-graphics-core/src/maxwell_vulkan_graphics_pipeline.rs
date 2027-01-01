@@ -19,8 +19,10 @@
 //! SCOPE BOUNDARY:
 //! Straight-line GM20B Vertex/Fragment programs with reflected uniform-buffer
 //! descriptors and the bounded B197 TLD.B.LZ texture-fetch subset execute through
-//! this path. General control flow, filtered sampler instructions, guest color
-//! target import/writeback, MRT, depth/stencil, blend state and full viewport/
+//! this path. One single-layer PITCH B197 RT0 target is supported through an
+//! offscreen Vulkan color attachment and native guest-buffer upload/writeback.
+//! General control flow, filtered sampler instructions, block-linear/array
+//! render targets, MRT, depth/stencil, blend state and full Maxwell viewport/
 //! scissor translation remain unsupported and must fail closed.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
@@ -762,9 +764,9 @@ pub fn validate_fragment_output_targets(
     Ok(())
 }
 
-/// The Android presenter currently owns only a swapchain framebuffer. It
-/// cannot treat a captured guest GPU virtual address as that framebuffer:
-/// proper guest VkImage allocation/import and memory writeback are not wired.
+/// Validate the default swapchain-only recording path. Guest-target recording
+/// uses the separate PITCH target API and verifies that every draw references
+/// the exact target whose image/buffer lifetime is pinned through the frame fence.
 /// Keep this validation independent so it can be exercised without a VkDevice.
 pub fn validate_guest_render_target_binding(
     snapshot: &MaxwellRenderStateSnapshot,
