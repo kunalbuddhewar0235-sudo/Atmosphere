@@ -372,6 +372,7 @@ pub struct DiagnosticUiModel {
     revision: u64,
     environment: DiagnosticEnvironment,
     status_message: String,
+    download_url: Option<String>,
 }
 
 impl Default for DiagnosticUiModel {
@@ -403,6 +404,7 @@ impl Default for DiagnosticUiModel {
             revision: 1,
             environment: DiagnosticEnvironment::default(),
             status_message: "TAP RUN ALL TESTS TO START".to_owned(),
+            download_url: None,
         }
     }
 }
@@ -414,6 +416,7 @@ impl DiagnosticUiModel {
     pub fn logs(&self) -> &[DiagnosticLogEntry] { &self.logs }
     pub fn dropped_log_entries(&self) -> u64 { self.dropped_log_entries }
     pub fn environment(&self) -> &DiagnosticEnvironment { &self.environment }
+    pub fn download_url(&self) -> Option<&str> { self.download_url.as_deref() }
 
     fn touch_revision(&mut self) {
         self.revision = self.revision.saturating_add(1);
@@ -616,15 +619,17 @@ impl DiagnosticUiModel {
         output
     }
 
-    pub fn export_succeeded(&mut self, path: &str) {
-        self.status_message = format!("LOGS EXPORTED: {path}");
-        self.push_log(DiagnosticLogLevel::Info, &self.status_message.clone());
+    pub fn export_succeeded(&mut self, url: &str) {
+        self.download_url = Some(url.to_owned());
+        self.status_message = "DOWNLOAD LINK READY - OPEN IN CHROME".to_owned();
+        self.push_log(DiagnosticLogLevel::Info, "DIAGNOSTIC DOWNLOAD LINK READY");
         self.select_tab(DiagnosticTab::Logs);
         self.touch_revision();
     }
 
     pub fn export_failed(&mut self, detail: &str) {
-        self.status_message = format!("LOG EXPORT FAILED: {detail}");
+        self.download_url = None;
+        self.status_message = format!("LOG DOWNLOAD FAILED: {detail}");
         self.push_log(DiagnosticLogLevel::Error, &self.status_message.clone());
         self.select_tab(DiagnosticTab::Logs);
         self.touch_revision();
@@ -761,7 +766,7 @@ impl DiagnosticUiModel {
         g.rect(36.0, 414.0, 195.0, 54.0, [0.10, 0.32, 0.50, 1.0])?;
         g.text(56.0, 435.0, "RUN ALL TESTS", 1.55, white, 165.0)?;
         g.rect(248.0, 414.0, 195.0, 54.0, [0.12, 0.18, 0.26, 1.0])?;
-        g.text(267.0, 435.0, "EXPORT LOGS", 1.55, white, 160.0)?;
+        g.text(267.0, 435.0, "DOWNLOAD LOGS", 1.35, white, 170.0)?;
         g.text(470.0, 432.0, &self.status_message, 1.25, accent, 440.0)?;
         Ok(())
     }
@@ -901,16 +906,23 @@ impl DiagnosticUiModel {
         panel_alt: [f32; 4],
     ) -> Result<(), DiagnosticUiError> {
         g.text(36.0, 122.0, "LIVE DIAGNOSTIC LOG", 1.8, white, 400.0)?;
-        let start = self.logs.len().saturating_sub(10);
+        let start = self.logs.len().saturating_sub(8);
         for (index, entry) in self.logs[start..].iter().enumerate() {
-            let y = 150.0 + index as f32 * 27.0;
+            let y = 145.0 + index as f32 * 25.0;
             g.rect(36.0, y - 5.0, 878.0, 21.0, panel_alt)?;
             g.text(48.0, y, &format!("#{:04} {}", entry.sequence, entry.level.label()),
                 1.0, entry.level.color(), 115.0)?;
             g.text(176.0, y, &entry.message, 1.0, white, 400.0)?;
         }
+        if let Some(url) = self.download_url.as_deref() {
+            g.text(36.0, 355.0, "OPEN CHROME ON THIS PHONE AND VISIT:", 1.0, muted, 820.0)?;
+            g.text(36.0, 381.0, url, 1.05, [0.30, 0.68, 0.98, 1.0], 820.0)?;
+            g.text(36.0, 407.0, "CHROME WILL DOWNLOAD THE REPORT TO DOWNLOADS.", 0.95, muted, 820.0)?;
+        } else {
+            g.text(36.0, 378.0, "TAP DOWNLOAD LOGS TO CREATE A LINK OPENABLE IN CHROME.", 1.0, muted, 820.0)?;
+        }
         g.rect(36.0, 440.0, 195.0, 42.0, [0.10, 0.32, 0.50, 1.0])?;
-        g.text(55.0, 455.0, "EXPORT LOGS", 1.35, white, 170.0)?;
+        g.text(55.0, 455.0, "DOWNLOAD LOGS", 1.25, white, 175.0)?;
         g.rect(248.0, 440.0, 195.0, 42.0, [0.12, 0.18, 0.26, 1.0])?;
         g.text(268.0, 455.0, "CLEAR LOGS", 1.35, white, 170.0)?;
         g.text(470.0, 455.0, &format!("{} ENTRIES / {} DROPPED",
@@ -1027,6 +1039,16 @@ mod tests {
         ui.run_test("memory-pools");
         assert_eq!(ui.tests().iter().find(|test| test.id == "memory-pools").unwrap().state,
             DiagnosticTestState::Passed);
+    }
+
+    #[test]
+    fn successful_log_download_stores_the_url_and_shows_it_on_logs_tab() {
+        let mut ui = DiagnosticUiModel::default();
+        let url = "http://127.0.0.1:43829/peanuts-diagnostics.txt";
+        ui.export_succeeded(url);
+        assert_eq!(ui.selected_tab(), DiagnosticTab::Logs);
+        assert_eq!(ui.download_url(), Some(url));
+        assert!(ui.status_message.contains("DOWNLOAD LINK READY"));
     }
 
     #[test]
