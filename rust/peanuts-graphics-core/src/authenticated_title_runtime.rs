@@ -669,6 +669,289 @@ fn merge_romfs_directory_entries(
     Ok(lower_priority)
 }
 
+struct RetainedFspKeyBytes(Vec<u8>);
+
+impl Drop for RetainedFspKeyBytes {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
+fn copy_retained_fsp_key_bytes(
+    bytes: &[u8],
+) -> Result<std::sync::Arc<RetainedFspKeyBytes>, AuthenticatedTitleRuntimeError> {
+    let mut owned = Vec::new();
+    owned.try_reserve_exact(bytes.len())
+        .map_err(|_| AuthenticatedTitleRuntimeError::Memory(MemoryError::AllocationFailure))?;
+    owned.extend_from_slice(bytes);
+    Ok(std::sync::Arc::new(RetainedFspKeyBytes(owned)))
+}
+
+fn map_authenticated_romfs_error_to_fsp(
+    error: &AuthenticatedTitleRuntimeError,
+) -> crate::fsp_srv::FspError {
+    use crate::fsp_srv::FspError;
+    match error {
+        AuthenticatedTitleRuntimeError::NcaFilesystem(NcaFilesystemOpenError::SourceChanged) => {
+            FspError::SourceChanged
+        }
+        AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::InvalidPath),
+        ) => FspError::InvalidPath,
+        AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::FileNotFound | RomFsError::DirectoryNotFound),
+        ) => FspError::NotFound,
+        AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::ExpectedFile),
+        ) => FspError::NotFile,
+        AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::ExpectedDirectory),
+        ) => FspError::NotDirectory,
+        AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::AllocationFailure),
+        ) => FspError::AllocationFailure,
+        AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::FileTooLarge),
+        ) => FspError::FileTooLarge,
+        _ => FspError::BackendFailure,
+    }
+}
+
+/// Package-backed FSP view. The only content IDs accepted by this type are
+/// selected from digest-verified CNMT Data records and re-verified against the
+/// package catalog, NCA signatures and IVFC tree on each newly opened item.
+struct AuthenticatedTitleRomFsBackend {
+    base_source: std::sync::Arc<FileSource>,
+    update_source: Option<std::sync::Arc<FileSource>>,
+    base_content_id: [u8; 16],
+    update_content_id: Option<[u8; 16]>,
+    prod_keys: std::sync::Arc<RetainedFspKeyBytes>,
+    title_keys: Option<std::sync::Arc<RetainedFspKeyBytes>>,
+    filesystem_index: usize,
+}
+
+impl AuthenticatedTitleRomFsBackend {
+    fn prod_keys_contents(&self) -> &[u8] {
+        &self.prod_keys.0
+    }
+
+    fn title_keys_contents(&self) -> Option<&[u8]> {
+        self.title_keys.as_ref().map(|keys| keys.0.as_slice())
+    }
+
+    fn entry_type_inner(&self, path: &str) -> Result<RomFsEntryType, AuthenticatedTitleRuntimeError> {
+        if let (Some(update_source), Some(update_content_id)) =
+            (self.update_source.as_ref(), self.update_content_id.as_ref())
+        {
+            let prefixes = romfs_path_prefixes(path)?;
+            for (index, prefix) in prefixes.iter().enumerate() {
+                match read_romfs_entry_type_from_package_source(
+                    update_source, update_content_id, self.prod_keys_contents(),
+                    self.title_keys_contents(), self.filesystem_index, prefix,
+                ) {
+                    Ok(RomFsEntryType::File) if index + 1 < prefixes.len() => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
+                        ));
+                    }
+                    Ok(entry_type) if index + 1 == prefixes.len() => return Ok(entry_type),
+                    Ok(RomFsEntryType::Directory) => {}
+                    Err(error) if is_missing_romfs_entry(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        read_romfs_entry_type_from_package_source(
+            &self.base_source, &self.base_content_id, self.prod_keys_contents(),
+            self.title_keys_contents(), self.filesystem_index, path,
+        )
+    }
+
+    fn read_file_inner(
+        &self,
+        path: &str,
+        maximum_file_bytes: u64,
+    ) -> Result<Vec<u8>, AuthenticatedTitleRuntimeError> {
+        if let (Some(update_source), Some(update_content_id)) =
+            (self.update_source.as_ref(), self.update_content_id.as_ref())
+        {
+            let prefixes = romfs_path_prefixes(path)?;
+            for (index, prefix) in prefixes.iter().enumerate() {
+                match read_romfs_entry_type_from_package_source(
+                    update_source, update_content_id, self.prod_keys_contents(),
+                    self.title_keys_contents(), self.filesystem_index, prefix,
+                ) {
+                    Ok(RomFsEntryType::File) if index + 1 < prefixes.len() => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
+                        ));
+                    }
+                    Ok(RomFsEntryType::File) => {
+                        return read_romfs_file_from_package_source(
+                            update_source, update_content_id, self.prod_keys_contents(),
+                            self.title_keys_contents(), self.filesystem_index, path,
+                            maximum_file_bytes,
+                        );
+                    }
+                    Ok(RomFsEntryType::Directory) if index + 1 == prefixes.len() => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::ExpectedFile),
+                        ));
+                    }
+                    Ok(RomFsEntryType::Directory) => {}
+                    Err(error) if is_missing_romfs_entry(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        read_romfs_file_from_package_source(
+            &self.base_source, &self.base_content_id, self.prod_keys_contents(),
+            self.title_keys_contents(), self.filesystem_index, path, maximum_file_bytes,
+        )
+    }
+
+    fn read_directory_inner(
+        &self,
+        path: &str,
+    ) -> Result<Vec<RomFsDirectoryEntry>, AuthenticatedTitleRuntimeError> {
+        if let (Some(update_source), Some(update_content_id)) =
+            (self.update_source.as_ref(), self.update_content_id.as_ref())
+        {
+            let prefixes = romfs_path_prefixes(path)?;
+            let mut update_directory_exists = prefixes.is_empty();
+            for (index, prefix) in prefixes.iter().enumerate() {
+                match read_romfs_entry_type_from_package_source(
+                    update_source, update_content_id, self.prod_keys_contents(),
+                    self.title_keys_contents(), self.filesystem_index, prefix,
+                ) {
+                    Ok(RomFsEntryType::File) if index + 1 < prefixes.len() => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::DirectoryNotFound),
+                        ));
+                    }
+                    Ok(RomFsEntryType::File) if index + 1 == prefixes.len() => {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::RomFs(RomFsError::ExpectedDirectory),
+                        ));
+                    }
+                    Ok(RomFsEntryType::Directory) if index + 1 == prefixes.len() => {
+                        update_directory_exists = true;
+                    }
+                    Ok(RomFsEntryType::Directory) => {}
+                    Err(error) if is_missing_romfs_entry(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if update_directory_exists {
+                let update_entries = read_romfs_directory_from_package_source(
+                    update_source, update_content_id, self.prod_keys_contents(),
+                    self.title_keys_contents(), self.filesystem_index, path,
+                )?;
+                let base_entries = match read_romfs_entry_type_from_package_source(
+                    &self.base_source, &self.base_content_id, self.prod_keys_contents(),
+                    self.title_keys_contents(), self.filesystem_index, path,
+                ) {
+                    Ok(RomFsEntryType::Directory) => read_romfs_directory_from_package_source(
+                        &self.base_source, &self.base_content_id, self.prod_keys_contents(),
+                        self.title_keys_contents(), self.filesystem_index, path,
+                    )?,
+                    Ok(RomFsEntryType::File) => Vec::new(),
+                    Err(error) if is_missing_romfs_entry(&error) => Vec::new(),
+                    Err(error) => return Err(error),
+                };
+                return merge_romfs_directory_entries(base_entries, update_entries);
+            }
+        }
+        read_romfs_directory_from_package_source(
+            &self.base_source, &self.base_content_id, self.prod_keys_contents(),
+            self.title_keys_contents(), self.filesystem_index, path,
+        )
+    }
+}
+
+impl crate::fsp_srv::FspReadOnlyBackend for AuthenticatedTitleRomFsBackend {
+    fn entry_type(
+        &self,
+        path: &str,
+    ) -> Result<crate::fsp_srv::FspEntryType, crate::fsp_srv::FspError> {
+        let path = crate::fsp_srv::normalize_fsp_path(path)
+            .map_err(|_| crate::fsp_srv::FspError::InvalidPath)?;
+        self.entry_type_inner(&path)
+            .map(|entry_type| match entry_type {
+                RomFsEntryType::File => crate::fsp_srv::FspEntryType::File,
+                RomFsEntryType::Directory => crate::fsp_srv::FspEntryType::Directory,
+            })
+            .map_err(|error| map_authenticated_romfs_error_to_fsp(&error))
+    }
+
+    fn read_file(
+        &self,
+        path: &str,
+        maximum_bytes: u64,
+    ) -> Result<std::sync::Arc<[u8]>, crate::fsp_srv::FspError> {
+        let path = crate::fsp_srv::normalize_fsp_path(path)
+            .map_err(|_| crate::fsp_srv::FspError::InvalidPath)?;
+        let maximum_bytes = maximum_bytes.min(crate::fsp_srv::MAX_FSP_OPEN_FILE_BYTES);
+        let bytes = self.read_file_inner(&path, maximum_bytes)
+            .map_err(|error| map_authenticated_romfs_error_to_fsp(&error))?;
+        Ok(std::sync::Arc::from(bytes))
+    }
+
+    fn read_directory(
+        &self,
+        path: &str,
+    ) -> Result<Vec<crate::fsp_srv::FspDirectoryEntry>, crate::fsp_srv::FspError> {
+        let path = crate::fsp_srv::normalize_fsp_path(path)
+            .map_err(|_| crate::fsp_srv::FspError::InvalidPath)?;
+        let entries = self.read_directory_inner(&path)
+            .map_err(|error| map_authenticated_romfs_error_to_fsp(&error))?;
+        let mut output = Vec::new();
+        output.try_reserve_exact(entries.len())
+            .map_err(|_| crate::fsp_srv::FspError::AllocationFailure)?;
+        for entry in entries {
+            output.push(crate::fsp_srv::FspDirectoryEntry {
+                name: entry.name,
+                entry_type: match entry.entry_type {
+                    RomFsEntryType::File => crate::fsp_srv::FspEntryType::File,
+                    RomFsEntryType::Directory => crate::fsp_srv::FspEntryType::Directory,
+                },
+                file_size: entry.file_size,
+            });
+        }
+        Ok(output)
+    }
+}
+
+fn select_authenticated_romfs_data_content_id(
+    source: &dyn ReadAt,
+    cnmt: &VerifiedCnmt,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+) -> Result<Option<[u8; 16]>, AuthenticatedTitleRuntimeError> {
+    let mut selected = None;
+    for record in cnmt.content_records().iter()
+        .filter(|record| record.content_type == crate::cnmt::CNMT_CONTENT_TYPE_DATA)
+    {
+        match read_romfs_directory_from_package_source(
+            source, &record.content_id, prod_keys_contents, title_keys_contents,
+            filesystem_index, "",
+        ) {
+            Ok(_) => {
+                if selected.is_some() {
+                    return Err(AuthenticatedTitleRuntimeError::InvalidConfiguration);
+                }
+                selected = Some(record.content_id);
+            }
+            Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                NcaFilesystemOpenError::UnexpectedFileSystemType { .. },
+            )) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(selected)
+}
+
 /// One authenticated title instance. The coordinator owns the process,
 /// address space, scheduler, synchronization runtime and thread resources.
 pub struct AuthenticatedTitleRuntime {
