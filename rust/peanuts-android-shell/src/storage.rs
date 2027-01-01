@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const MAX_BROWSER_ENTRIES: usize = 1024;
+pub const MAX_BROWSER_ENTRIES: usize = 8192;
 pub const MAX_KEY_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,6 +66,46 @@ pub fn list_browser_entries(directory: &Path, mode: BrowserMode) -> io::Result<V
     entries.sort_by(|a, b| b.is_directory.cmp(&a.is_directory)
         .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())));
     Ok(entries)
+}
+
+
+/// Clamp the visible browser window after a scroll gesture or keyboard page move.
+pub fn clamp_browser_scroll_offset(
+    current_offset: usize,
+    delta_rows: isize,
+    entry_count: usize,
+    visible_entries: usize,
+) -> usize {
+    let maximum = entry_count.saturating_sub(visible_entries);
+    let requested = if delta_rows < 0 {
+        current_offset.saturating_sub(delta_rows.unsigned_abs())
+    } else {
+        current_offset.saturating_add(delta_rows as usize)
+    };
+    requested.min(maximum)
+}
+
+/// Keep a keyboard-selected entry inside the visible browser window.
+pub fn browser_offset_for_selection(
+    current_offset: usize,
+    selected_index: usize,
+    entry_count: usize,
+    visible_entries: usize,
+) -> usize {
+    if entry_count == 0 || visible_entries == 0 {
+        return 0;
+    }
+    let maximum = entry_count.saturating_sub(visible_entries);
+    let current = current_offset.min(maximum);
+    if selected_index < current {
+        selected_index.min(maximum)
+    } else if selected_index >= current.saturating_add(visible_entries) {
+        selected_index.saturating_add(1)
+            .saturating_sub(visible_entries)
+            .min(maximum)
+    } else {
+        current
+    }
 }
 
 fn valid_key_text(bytes: &[u8]) -> bool {
@@ -187,6 +227,41 @@ pub fn read_content_packages(directory: &Path, base_package: &Path) -> Vec<(Cont
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn browser_scroll_window_clamps_and_keeps_keyboard_selection_visible() {
+        assert_eq!(clamp_browser_scroll_offset(0, -3, 30, 7), 0);
+        assert_eq!(clamp_browser_scroll_offset(0, 4, 30, 7), 4);
+        assert_eq!(clamp_browser_scroll_offset(4, 5, 30, 7), 9);
+        assert_eq!(clamp_browser_scroll_offset(23, 20, 30, 7), 23);
+        assert_eq!(clamp_browser_scroll_offset(23, -99, 30, 7), 0);
+        assert_eq!(clamp_browser_scroll_offset(0, 10, 4, 7), 0);
+        assert_eq!(browser_offset_for_selection(0, 6, 30, 7), 0);
+        assert_eq!(browser_offset_for_selection(0, 7, 30, 7), 1);
+        assert_eq!(browser_offset_for_selection(10, 4, 30, 7), 4);
+        assert_eq!(browser_offset_for_selection(10, 12, 30, 7), 10);
+        assert_eq!(browser_offset_for_selection(0, 5, 0, 7), 0);
+    }
+
+    #[test]
+    fn browser_lists_more_than_the_old_1024_entry_limit() {
+        let root = std::env::temp_dir().join(format!(
+            "peanuts-browser-{}-{}",
+            std::process::id(),
+            0x5a17u32,
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for index in 0..1100 {
+            std::fs::create_dir(root.join(format!("folder-{index:04}"))).unwrap();
+        }
+        let entries = list_browser_entries(&root, BrowserMode::GameFolder).unwrap();
+        assert_eq!(entries.len(), 1100);
+        assert_eq!(entries[0].name, "folder-0000");
+        assert_eq!(entries[1099].name, "folder-1099");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn mode_filters_supported_files() {

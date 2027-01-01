@@ -1483,6 +1483,17 @@ enum LauncherScreen { Library, Browser, KeyManager, ContentManager }
 const BROWSER_VISIBLE_ENTRIES: usize = 7;
 
 #[cfg(target_os = "android")]
+#[derive(Clone, Copy, Debug)]
+struct BrowserTouchState {
+    start_x: f32,
+    start_y: f32,
+    start_logical_y: f32,
+    last_y: f32,
+    drag_accumulator: f32,
+    moved: bool,
+}
+
+#[cfg(target_os = "android")]
 struct LauncherState {
     games_dir: PathBuf,
     keys_dir: PathBuf,
@@ -1497,6 +1508,9 @@ struct LauncherState {
     browser_dir: PathBuf,
     browser_entries: Vec<storage::BrowserEntry>,
     browser_selected_index: usize,
+    browser_scroll_offset: usize,
+    browser_truncated: bool,
+    browser_touch: Option<BrowserTouchState>,
     storage_access: bool,
     registry_dir: PathBuf,
     settings_file: PathBuf,
@@ -1536,6 +1550,7 @@ impl LauncherState {
             loading: false, load_result: None,
             screen: LauncherScreen::Library, browser_mode: None, browser_dir,
             browser_entries: Vec::new(), browser_selected_index: 0,
+            browser_scroll_offset: 0, browser_truncated: false, browser_touch: None,
             storage_access, registry_dir, settings_file,
             #[cfg(feature = "graphics-diagnostics")]
             diagnostics_open: false,
@@ -1767,6 +1782,9 @@ impl LauncherState {
         self.browser_mode = Some(mode);
         self.screen = LauncherScreen::Browser;
         self.browser_selected_index = 0;
+        self.browser_scroll_offset = 0;
+        self.browser_truncated = false;
+        self.browser_touch = None;
         self.browser_dir = if self.storage_access { storage::shared_storage_root() } else { self.games_dir.clone() };
         self.refresh_browser();
     }
@@ -1776,22 +1794,145 @@ impl LauncherState {
         match storage::list_browser_entries(&self.browser_dir, mode) {
             Ok(entries) => {
                 self.browser_entries = entries;
+                self.browser_truncated = self.browser_entries.len() >= storage::MAX_BROWSER_ENTRIES;
                 self.browser_selected_index = self.browser_selected_index.min(self.browser_entries.len().saturating_sub(1));
+                self.browser_scroll_offset = self.browser_scroll_offset.min(
+                    self.browser_entries.len().saturating_sub(BROWSER_VISIBLE_ENTRIES),
+                );
                 self.status = if self.browser_entries.is_empty() {
                     String::from("NO MATCHING FILES OR FOLDERS HERE")
-                } else { format!("{} ITEMS FOUND", self.browser_entries.len()) };
+                } else if self.browser_truncated {
+                    format!("FIRST {} ITEMS SHOWN; OPEN A SUBFOLDER TO NARROW THE LIST", storage::MAX_BROWSER_ENTRIES)
+                } else {
+                    format!("{} ITEMS FOUND", self.browser_entries.len())
+                };
             }
             Err(error) => {
                 self.browser_entries.clear();
                 self.browser_selected_index = 0;
+                self.browser_scroll_offset = 0;
+                self.browser_truncated = false;
                 self.status = format!("CANNOT READ THIS FOLDER: {error}");
             }
         }
     }
 
     fn browser_visible_start(&self) -> usize {
-        self.browser_selected_index.saturating_sub(BROWSER_VISIBLE_ENTRIES / 2)
-            .min(self.browser_entries.len().saturating_sub(BROWSER_VISIBLE_ENTRIES))
+        self.browser_scroll_offset.min(
+            self.browser_entries.len().saturating_sub(BROWSER_VISIBLE_ENTRIES),
+        )
+    }
+
+    fn scroll_browser_by(&mut self, rows: isize) {
+        self.browser_scroll_offset = storage::clamp_browser_scroll_offset(
+            self.browser_scroll_offset,
+            rows,
+            self.browser_entries.len(),
+            BROWSER_VISIBLE_ENTRIES,
+        );
+        if !self.browser_entries.is_empty() {
+            let first = self.browser_visible_start();
+            let last = (first + BROWSER_VISIBLE_ENTRIES - 1)
+                .min(self.browser_entries.len() - 1);
+            self.browser_selected_index = self.browser_selected_index.clamp(first, last);
+        }
+    }
+
+    fn move_browser_selection(&mut self, delta: isize) {
+        if self.browser_entries.is_empty() {
+            return;
+        }
+        let last = self.browser_entries.len() - 1;
+        self.browser_selected_index = if delta < 0 {
+            self.browser_selected_index.saturating_sub(delta.unsigned_abs())
+        } else {
+            self.browser_selected_index.saturating_add(delta as usize).min(last)
+        };
+        self.browser_scroll_offset = storage::browser_offset_for_selection(
+            self.browser_scroll_offset,
+            self.browser_selected_index,
+            self.browser_entries.len(),
+            BROWSER_VISIBLE_ENTRIES,
+        );
+        self.status = format!(
+            "SELECTED FOLDER/FILE {} OF {}",
+            self.browser_selected_index + 1,
+            self.browser_entries.len(),
+        );
+    }
+
+    fn begin_browser_touch(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        if self.screen != LauncherScreen::Browser {
+            return false;
+        }
+        let Some((logical_x, logical_y)) = launcher_logical_point(x, y, width, height) else {
+            return false;
+        };
+        if !(30.0..680.0).contains(&logical_x)
+            || !(150.0..444.0).contains(&logical_y)
+        {
+            return false;
+        }
+        self.browser_touch = Some(BrowserTouchState {
+            start_x: x,
+            start_y: y,
+            start_logical_y: logical_y,
+            last_y: logical_y,
+            drag_accumulator: 0.0,
+            moved: false,
+        });
+        true
+    }
+
+    fn move_browser_touch(
+        &mut self,
+        x: f32,
+        y: f32,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        let Some((_, logical_y)) = launcher_logical_point(x, y, width, height) else {
+            return self.browser_touch.is_some();
+        };
+        let Some(touch) = self.browser_touch.as_mut() else {
+            return false;
+        };
+        let delta = touch.last_y - logical_y;
+        touch.last_y = logical_y;
+        touch.drag_accumulator += delta;
+        if (logical_y - touch.start_logical_y).abs() > 12.0 {
+            touch.moved = true;
+        }
+        let rows = if touch.drag_accumulator >= 42.0 {
+            (touch.drag_accumulator / 42.0).floor() as isize
+        } else if touch.drag_accumulator <= -42.0 {
+            (touch.drag_accumulator / 42.0).ceil() as isize
+        } else {
+            0
+        };
+        if rows != 0 {
+            touch.drag_accumulator -= rows as f32 * 42.0;
+        }
+        if rows != 0 {
+            self.scroll_browser_by(rows);
+        }
+        true
+    }
+
+    fn end_browser_touch(&mut self, width: u32, height: u32) -> bool {
+        let Some(touch) = self.browser_touch.take() else {
+            return false;
+        };
+        if !touch.moved {
+            self.handle_tap(touch.start_x, touch.start_y, width, height);
+        }
+        true
     }
 
     fn close_subscreen(&mut self) {
@@ -1804,6 +1945,8 @@ impl LauncherState {
             LauncherScreen::KeyManager | LauncherScreen::ContentManager | LauncherScreen::Library => LauncherScreen::Library,
         };
         self.browser_mode = None;
+        self.browser_touch = None;
+        self.browser_scroll_offset = 0;
         self.refresh();
     }
 
@@ -1811,6 +1954,8 @@ impl LauncherState {
         if let Some(parent) = self.browser_dir.parent().map(Path::to_path_buf) {
             self.browser_dir = parent;
             self.browser_selected_index = 0;
+            self.browser_scroll_offset = 0;
+            self.browser_touch = None;
             self.refresh_browser();
         } else { self.close_subscreen(); }
     }
@@ -1821,6 +1966,8 @@ impl LauncherState {
         if entry.is_directory {
             self.browser_dir = entry.path;
             self.browser_selected_index = 0;
+            self.browser_scroll_offset = 0;
+            self.browser_touch = None;
             self.refresh_browser();
             return;
         }
@@ -1899,20 +2046,47 @@ impl LauncherState {
                     let y = 150.0 + visible as f32 * 42.0;
                     let index = self.browser_visible_start() + visible;
                     let Some(entry) = self.browser_entries.get(index) else { break; };
-                    canvas.rect(30.0, y, 660.0, 38.0, if index == self.browser_selected_index { selected } else { row });
-                    canvas.text(&truncate_ascii(&format!("{} {}", if entry.is_directory { "DIR" } else { "FILE" }, entry.name), 70), 42.0, y + 8.0, 1.1, white, 70);
+                    canvas.rect(30.0, y, 650.0, 38.0, if index == self.browser_selected_index { selected } else { row });
+                    canvas.text(&truncate_ascii(&format!("{} {}", if entry.is_directory { "DIR" } else { "FILE" }, entry.name), 68), 42.0, y + 8.0, 1.1, white, 68);
                 }
-                canvas.text("TAP FOLDER TO OPEN", 728.0, 145.0, 0.9, muted, 30);
-                canvas.text("USE CURRENT FOLDER", 728.0, 175.0, 0.9, muted, 30);
-                canvas.text(if self.storage_access { "SHARED STORAGE OK" } else { "STORAGE ACCESS NEEDED" }, 728.0, 215.0, 0.9, warning, 30);
+                let total = self.browser_entries.len();
+                let first = self.browser_visible_start();
+                let shown = total.saturating_sub(first).min(BROWSER_VISIBLE_ENTRIES);
+                if total > BROWSER_VISIBLE_ENTRIES {
+                    let track_height = 288.0;
+                    let thumb_height = (track_height * BROWSER_VISIBLE_ENTRIES as f32 / total as f32).max(18.0);
+                    let available = (track_height - thumb_height).max(0.0);
+                    let maximum = total.saturating_sub(BROWSER_VISIBLE_ENTRIES);
+                    let thumb_y = 150.0 + if maximum == 0 { 0.0 } else {
+                        available * first as f32 / maximum as f32
+                    };
+                    canvas.rect(686.0, 150.0, 5.0, track_height, row);
+                    canvas.rect(686.0, thumb_y, 5.0, thumb_height, selected);
+                }
+                if total > 0 {
+                    canvas.text(&format!("ITEMS {}-{} / {}", first + 1, first + shown, total), 728.0, 145.0, 0.85, muted, 30);
+                }
+                canvas.text("SWIPE UP/DOWN TO SCROLL", 728.0, 174.0, 0.85, white, 32);
+                canvas.text("TAP A FOLDER TO OPEN", 728.0, 202.0, 0.85, muted, 30);
+                canvas.text("USE CURRENT FOLDER", 728.0, 230.0, 0.85, muted, 30);
+                canvas.text(if self.storage_access { "SHARED STORAGE ACCESS OK" } else { "ALL-FILES ACCESS OFF" }, 728.0, 270.0, 0.82, warning, 32);
                 if !self.storage_access {
-                    canvas.text("SETTINGS > APPS > PEANUTS", 728.0, 265.0, 0.8, muted, 30);
-                    canvas.text("SPECIAL APP ACCESS", 728.0, 290.0, 0.8, muted, 30);
-                    canvas.text("ALL FILES ACCESS > ALLOW", 728.0, 315.0, 0.8, muted, 30);
-                    canvas.text("RETURN HERE AFTER ALLOWING", 728.0, 340.0, 0.75, warning, 32);
+                    canvas.text("SETTINGS > APPS > SPECIAL APP", 728.0, 305.0, 0.72, muted, 34);
+                    canvas.text("ACCESS > ALL FILES ACCESS", 728.0, 330.0, 0.72, muted, 34);
+                    canvas.text("ALLOW PEANUTS ATMOSPHERE", 728.0, 355.0, 0.72, muted, 34);
+                    canvas.text("RETURN AND TAP RECHECK", 728.0, 380.0, 0.72, warning, 34);
+                } else {
+                    canvas.text("ANDROID/DATA AND ANDROID/OBB", 728.0, 305.0, 0.65, muted, 34);
+                    canvas.text("ARE RESTRICTED BY ANDROID", 728.0, 330.0, 0.65, muted, 34);
+                    canvas.text("ON RECENT RELEASES", 728.0, 355.0, 0.65, muted, 34);
                 }
-                canvas.text("KEYS COPIED TO", 728.0, 300.0, 0.9, muted, 30);
-                canvas.text("PRIVATE APP STORAGE", 728.0, 326.0, 0.9, muted, 30);
+                if matches!(mode, storage::BrowserMode::ProdKeys | storage::BrowserMode::TitleKeys) {
+                    canvas.text("KEYS COPIED TO PRIVATE", 728.0, 410.0, 0.72, muted, 30);
+                    canvas.text("APP STORAGE AFTER IMPORT", 728.0, 431.0, 0.72, muted, 30);
+                }
+                if self.browser_truncated {
+                    canvas.text("LIST LIMIT REACHED; OPEN A SUBFOLDER", 728.0, 245.0, 0.62, warning, 40);
+                }
                 canvas.rect(28.0, 455.0, 120.0, 36.0, button);
                 canvas.rect(165.0, 455.0, 220.0, 36.0, button);
                 canvas.rect(475.0, 455.0, 170.0, 36.0, if self.storage_access { row } else { button });
@@ -1974,7 +2148,7 @@ impl LauncherState {
                 if y >= 445.0 && x >= 790.0 { self.close_subscreen(); return true; }
                 if y >= 445.0 && (475.0..645.0).contains(&x) {
                     if !self.storage_access {
-                        self.status = String::from("SETTINGS > APPS > PEANUTS > SPECIAL APP ACCESS > ALL FILES");
+                        self.status = String::from("SETTINGS > APPS > SPECIAL APP ACCESS > ALL FILES ACCESS > PEANUTS > ALLOW; RETURN AND RECHECK");
                     } else { self.refresh_browser(); }
                     return true;
                 }
@@ -2520,8 +2694,10 @@ fn handle_launcher_input_event(
             if launcher.screen != LauncherScreen::Library {
                 match key_code {
                     4 => launcher.close_subscreen(),
-                    19 => launcher.browser_selected_index = launcher.browser_selected_index.saturating_sub(1),
-                    20 => launcher.browser_selected_index = launcher.browser_selected_index.saturating_add(1).min(launcher.browser_entries.len().saturating_sub(1)),
+                    19 if launcher.screen == LauncherScreen::Browser => launcher.move_browser_selection(-1),
+                    20 if launcher.screen == LauncherScreen::Browser => launcher.move_browser_selection(1),
+                    92 if launcher.screen == LauncherScreen::Browser => launcher.scroll_browser_by(-(BROWSER_VISIBLE_ENTRIES as isize)),
+                    93 if launcher.screen == LauncherScreen::Browser => launcher.scroll_browser_by(BROWSER_VISIBLE_ENTRIES as isize),
                     23 | 66 | 96 if launcher.screen == LauncherScreen::Browser => launcher.choose_browser_entry(launcher.browser_selected_index),
                     _ => return InputStatus::Unhandled,
                 }
@@ -2554,21 +2730,47 @@ fn handle_launcher_input_event(
             InputStatus::Handled
         }
         InputEvent::MotionEvent(motion) if motion.source().is_pointer_class() => {
-            if motion.action() != MotionAction::Down || motion.pointer_count() == 0 {
+            if motion.pointer_count() == 0 {
                 return InputStatus::Unhandled;
             }
             let Some(pointer) = motion.pointers().next() else {
                 return InputStatus::Unhandled;
             };
-            if launcher.handle_tap(
-                pointer.x(),
-                pointer.y(),
-                surface_width,
-                surface_height,
-            ) {
-                InputStatus::Handled
-            } else {
-                InputStatus::Unhandled
+            match motion.action() {
+                MotionAction::Down => {
+                    if launcher.begin_browser_touch(
+                        pointer.x(), pointer.y(), surface_width, surface_height,
+                    ) {
+                        InputStatus::Handled
+                    } else if launcher.handle_tap(
+                        pointer.x(), pointer.y(), surface_width, surface_height,
+                    ) {
+                        InputStatus::Handled
+                    } else {
+                        InputStatus::Unhandled
+                    }
+                }
+                MotionAction::Move => {
+                    if launcher.move_browser_touch(
+                        pointer.x(), pointer.y(), surface_width, surface_height,
+                    ) {
+                        InputStatus::Handled
+                    } else {
+                        InputStatus::Unhandled
+                    }
+                }
+                MotionAction::Up | MotionAction::PointerUp => {
+                    if launcher.end_browser_touch(surface_width, surface_height) {
+                        InputStatus::Handled
+                    } else {
+                        InputStatus::Unhandled
+                    }
+                }
+                MotionAction::Cancel => {
+                    let was_browsing = launcher.browser_touch.take().is_some();
+                    if was_browsing { InputStatus::Handled } else { InputStatus::Unhandled }
+                }
+                _ => InputStatus::Unhandled,
             }
         }
         _ => InputStatus::Unhandled,
@@ -3047,9 +3249,14 @@ pub fn android_main(app: AndroidApp) {
                 if accessible && launcher.screen == LauncherScreen::Browser {
                     launcher.browser_dir = storage::shared_storage_root();
                     launcher.browser_selected_index = 0;
+                    launcher.browser_scroll_offset = 0;
                     launcher.refresh_browser();
                 }
-                launcher.status = if accessible { String::from("SHARED STORAGE ACCESS GRANTED") } else { String::from("SHARED STORAGE ACCESS NOT GRANTED") };
+                launcher.status = if accessible {
+                    String::from("SHARED STORAGE ACCESS GRANTED; BROWSER REFRESHED")
+                } else {
+                    String::from("SHARED STORAGE ACCESS NOT GRANTED; ENABLE ALL FILES ACCESS IN SETTINGS")
+                };
             }
             last_storage_access_check = Instant::now();
         }
