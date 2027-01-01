@@ -106,6 +106,7 @@ pub enum PendingDrawStageError {
     GuestVertexProgramComposition(Gm20bVertexCompositionError),
     GuestShaderStageConfiguration,
     UnsupportedGuestShaderResources,
+    MemoryPool(GuestMemoryPoolError),
     AllocationFailure,
 }
 
@@ -115,6 +116,9 @@ pub enum PendingDrawStageError {
 pub struct PendingGpuDrawBatch {
     pub batch: StagedGraphicsDrawBatch,
     pub submission_ids: Vec<u64>,
+    /// Persistent shader-cache leases remain alive until the real GPU batch owner
+    /// releases this value, including after a cache eviction.
+    _shader_memory_reservations: Vec<std::sync::Arc<PoolReservation>>,
 }
 
 impl From<MemoryError> for AuthenticatedTitleRuntimeError {
@@ -217,7 +221,10 @@ pub struct AuthenticatedTitleRuntime {
     /// and region revision. A mapping reuse or content write cannot hit stale SPIR-V.
     guest_graphics_shader_cache: std::collections::HashMap<
         GuestGraphicsShaderCacheKey,
-        std::sync::Arc<CompiledGuestGraphicsShaderPair>,
+        (
+            std::sync::Arc<CompiledGuestGraphicsShaderPair>,
+            Option<std::sync::Arc<PoolReservation>>,
+        ),
     >,
     /// Shared pool ledger for fixed 4 GiB-mode application/applet/system limits.
     /// Test runtimes built around pre-existing synthetic GuestMemory may omit it.
@@ -1145,7 +1152,11 @@ impl AuthenticatedTitleRuntime {
         &self,
         event: &MaxwellDrawEvent,
     ) -> Result<
-        Option<(GuestGraphicsShaderCacheKey, std::sync::Arc<CompiledGuestGraphicsShaderPair>)>,
+        Option<(
+            GuestGraphicsShaderCacheKey,
+            std::sync::Arc<CompiledGuestGraphicsShaderPair>,
+            Option<std::sync::Arc<PoolReservation>>,
+        )>,
         PendingDrawStageError,
     > {
         let mut vertex_a_slot = None;
@@ -1201,8 +1212,12 @@ impl AuthenticatedTitleRuntime {
             vertex_b: vertex_b.as_ref().map(stage_key),
             fragment: stage_key(&fragment),
         };
-        if let Some(cached) = self.guest_graphics_shader_cache.get(&key) {
-            return Ok(Some((key, std::sync::Arc::clone(cached))));
+        if let Some((cached, reservation)) = self.guest_graphics_shader_cache.get(&key) {
+            return Ok(Some((
+                key,
+                std::sync::Arc::clone(cached),
+                reservation.as_ref().map(std::sync::Arc::clone),
+            )));
         }
 
         let compiled = match (vertex_a.as_ref(), vertex_b.as_ref()) {
@@ -1224,7 +1239,18 @@ impl AuthenticatedTitleRuntime {
             ),
             (None, None) => return Err(PendingDrawStageError::GuestShaderStageConfiguration),
         }.map_err(PendingDrawStageError::GuestShaderTranslation)?;
-        Ok(Some((key, std::sync::Arc::new(compiled))))
+        let compiled = std::sync::Arc::new(compiled);
+        let reservation = match self.memory_pools.as_ref() {
+            Some(pools) => {
+                let bytes = compiled.resident_memory_bytes()
+                    .ok_or(PendingDrawStageError::AllocationFailure)?;
+                let reservation = pools.reserve_system_core(bytes.max(1))
+                    .map_err(PendingDrawStageError::MemoryPool)?;
+                Some(std::sync::Arc::new(reservation))
+            }
+            None => None,
+        };
+        Ok(Some((key, compiled, reservation)))
     }
 
     /// Atomically validate, plan, and stage every pending Maxwell draw event
@@ -1272,6 +1298,10 @@ impl AuthenticatedTitleRuntime {
         shader_cache_updates
             .try_reserve_exact(events.len())
             .map_err(|_| PendingDrawStageError::AllocationFailure)?;
+        let mut shader_memory_reservations = Vec::new();
+        shader_memory_reservations
+            .try_reserve_exact(events.len())
+            .map_err(|_| PendingDrawStageError::AllocationFailure)?;
         let mut total_bytes = 0u64;
 
         for event in events {
@@ -1281,16 +1311,21 @@ impl AuthenticatedTitleRuntime {
                 .map_err(PendingDrawStageError::Plan)?;
 
             let guest_shaders = self.guest_graphics_shader_pair_for_draw(event)?;
-            if let Some((key, pair)) = guest_shaders.as_ref() {
+            if let Some((key, pair, reservation)) = guest_shaders {
                 self.append_guest_constant_buffer_uploads(
                     &mut plan,
                     &description.shader_state,
-                    pair,
+                    &pair,
                     limits,
                 )?;
-                shader_cache_updates.push((*key, std::sync::Arc::clone(pair)));
+                shader_cache_updates.push((key, std::sync::Arc::clone(&pair), reservation.as_ref().map(std::sync::Arc::clone)));
+                if let Some(reservation) = reservation {
+                    shader_memory_reservations.push(reservation);
+                }
+                shader_pairs.push(Some(pair));
+            } else {
+                shader_pairs.push(None);
             }
-            shader_pairs.push(guest_shaders.map(|(_, pair)| pair));
 
             let aligned_offset = align_up_u64(total_bytes, DRAW_STAGING_ALIGNMENT_BYTES)
                 .ok_or(PendingDrawStageError::Plan(
@@ -1363,7 +1398,7 @@ impl AuthenticatedTitleRuntime {
 
         // No fallible operation remains after queue transfer. Cache publication
         // is now allocation-free because capacity was reserved above.
-        for (key, pair) in shader_cache_updates {
+        for (key, pair, reservation) in shader_cache_updates {
             if self.guest_graphics_shader_cache.len() >= MAX_GUEST_GRAPHICS_SHADER_CACHE_ENTRIES
                 && !self.guest_graphics_shader_cache.contains_key(&key)
             {
@@ -1371,7 +1406,7 @@ impl AuthenticatedTitleRuntime {
                     self.guest_graphics_shader_cache.remove(&oldest);
                 }
             }
-            self.guest_graphics_shader_cache.insert(key, pair);
+            self.guest_graphics_shader_cache.insert(key, (pair, reservation));
         }
 
         Ok(Some(PendingGpuDrawBatch {
@@ -1380,6 +1415,7 @@ impl AuthenticatedTitleRuntime {
                 staging_bytes,
             },
             submission_ids,
+            _shader_memory_reservations: shader_memory_reservations,
         }))
     }
 
