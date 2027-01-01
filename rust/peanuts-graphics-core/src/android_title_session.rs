@@ -821,6 +821,85 @@ fn next_session_handle() -> Option<u64> {
         .ok()
 }
 
+fn publish_authenticated_title_runtime(
+    mut runtime: AuthenticatedTitleRuntime,
+    memory_budget: u64,
+    output_ref: &mut PeanutsTitleSessionCreateReport,
+) -> i32 {
+    let entropy = match OsSecureEntropy::open() {
+        Ok(entropy) => entropy,
+        Err(_) => {
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_ENTROPY_UNAVAILABLE;
+            return TITLE_SESSION_ENTROPY_UNAVAILABLE;
+        }
+    };
+
+    let handle = match next_session_handle() {
+        Some(handle) => handle,
+        None => {
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
+            return TITLE_SESSION_HANDLE_EXHAUSTED;
+        }
+    };
+
+    let mut sessions = match registry().lock() {
+        Ok(sessions) => sessions,
+        Err(_) => {
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    if sessions.len() >= MAXIMUM_ACTIVE_TITLE_SESSIONS {
+        drop(sessions);
+        let _ = runtime.stop_and_release();
+        output_ref.status = TITLE_SESSION_ALREADY_ACTIVE;
+        return TITLE_SESSION_ALREADY_ACTIVE;
+    }
+    if sessions.contains_key(&handle) {
+        drop(sessions);
+        let _ = runtime.stop_and_release();
+        output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
+        return TITLE_SESSION_HANDLE_EXHAUSTED;
+    }
+
+    let mut input_state = match hid_input_state().lock() {
+        Ok(state) => state,
+        Err(_) => {
+            drop(sessions);
+            let _ = runtime.stop_and_release();
+            output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    *input_state = HidInputState::default();
+
+    let program_id = runtime.program_id();
+    let entry_point = runtime.entry_point();
+    sessions.insert(
+        handle,
+        ActiveTitleSession {
+            runtime,
+            entropy,
+            slices_completed: 0,
+        },
+    );
+    HID_INPUT_SESSION_HANDLE.store(handle, Ordering::Release);
+    drop(input_state);
+
+    *output_ref = PeanutsTitleSessionCreateReport {
+        abi_version: TITLE_SESSION_ABI_VERSION,
+        status: TITLE_SESSION_OK,
+        session_handle: handle,
+        program_id,
+        entry_point,
+        guest_memory_budget_bytes: memory_budget,
+    };
+    TITLE_SESSION_OK
+}
+
 fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
     match error {
         AuthenticatedTitleRuntimeError::InvalidConfiguration => TITLE_SESSION_INVALID_ARGUMENT,
