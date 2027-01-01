@@ -161,10 +161,12 @@ enum IpcServiceKind {
     FspFileSystem = 6,
     FspFile = 7,
     FspDirectory = 8,
+    AocManager = 9,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 enum FspObjectState {
+    FileSystem(Arc<dyn FspReadOnlyBackend>),
     File(Arc<[u8]>),
     Directory(Arc<Mutex<FspDirectoryState>>),
 }
@@ -175,7 +177,7 @@ struct FspDirectoryState {
     cursor: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct FspObjectEntry {
     session_object_id: u64,
     domain_object_id: u32,
@@ -770,6 +772,7 @@ fn builtin_service_for_name(name: &[u8; 8]) -> Option<IpcServiceKind> {
         b"hid\0\0\0\0\0" | b"hid:sys\0" => Some(IpcServiceKind::Hid),
         b"nvdrv\0\0\0" => Some(IpcServiceKind::NvDrv),
         b"fsp-srv\0" => Some(IpcServiceKind::FspProxy),
+        b"aoc:u\0\0\0" => Some(IpcServiceKind::AocManager),
         _ => None,
     }
 }
@@ -831,6 +834,9 @@ pub struct GuestIpcRuntime {
     nvdrv: NvDrvManager,
     nvdrv_events: Vec<NvDrvEventEndpoint>,
     fsp_backend: Option<Arc<dyn FspReadOnlyBackend>>,
+    fsp_add_on_backends: Vec<(u64, Arc<dyn FspReadOnlyBackend>)>,
+    aoc_application_id: Option<u64>,
+    aoc_add_on_content_indices: Vec<u32>,
     fsp_objects: Vec<FspObjectEntry>,
     /// Copy-handle alias retained by INvDrvServices::Initialize until NvDrv teardown.
     nvdrv_transfer_memory_handle: Option<u32>,
@@ -868,6 +874,9 @@ impl GuestIpcRuntime {
             nvdrv: NvDrvManager::new(),
             nvdrv_events: Vec::new(),
             fsp_backend: None,
+            fsp_add_on_backends: Vec::new(),
+            aoc_application_id: None,
+            aoc_add_on_content_indices: Vec::new(),
             fsp_objects: Vec::new(),
             nvdrv_transfer_memory_handle: None,
             hid_shared_memory: None,
@@ -904,9 +913,52 @@ impl GuestIpcRuntime {
         Ok(())
     }
 
+    pub fn mount_add_on_content_filesystems(
+        &mut self,
+        application_id: u64,
+        mut indices: Vec<u32>,
+        mut backends: Vec<(u64, Arc<dyn FspReadOnlyBackend>)>,
+    ) -> Result<(), HorizonIpcError> {
+        if application_id == 0 || self.aoc_application_id.is_some()
+            || !self.aoc_add_on_content_indices.is_empty()
+            || !self.fsp_add_on_backends.is_empty()
+        {
+            return Err(HorizonIpcError::InvalidState);
+        }
+        let base_title_id = (application_id & !0x1fff)
+            .checked_add(0x1000)
+            .ok_or(HorizonIpcError::InvalidArgument)?;
+        indices.sort_unstable();
+        if indices.iter().any(|index| *index == 0 || *index > 0x7ff)
+            || indices.windows(2).any(|pair| pair[0] == pair[1])
+        {
+            return Err(HorizonIpcError::InvalidArgument);
+        }
+        for (title_id, _) in &backends {
+            let index = title_id.checked_sub(base_title_id)
+                .filter(|value| *value > 0 && *value <= 0x7ff)
+                .ok_or(HorizonIpcError::InvalidArgument)?;
+            let index = u32::try_from(index).map_err(|_| HorizonIpcError::InvalidArgument)?;
+            if indices.binary_search(&index).is_err() {
+                return Err(HorizonIpcError::InvalidArgument);
+            }
+        }
+        backends.sort_unstable_by_key(|entry| entry.0);
+        if backends.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(HorizonIpcError::InvalidArgument);
+        }
+        self.aoc_application_id = Some(application_id);
+        self.aoc_add_on_content_indices = indices;
+        self.fsp_add_on_backends = backends;
+        Ok(())
+    }
+
     pub fn unmount_read_only_fsp_filesystem(&mut self) {
         self.fsp_objects.clear();
         self.fsp_backend = None;
+        self.fsp_add_on_backends.clear();
+        self.aoc_add_on_content_indices.clear();
+        self.aoc_application_id = None;
     }
 
     fn allocate_object_id(&mut self) -> Result<u64, HorizonIpcError> {
@@ -5568,6 +5620,12 @@ impl GuestIpcRuntime {
                     result = RESULT_NOT_SUPPORTED;
                 }
             }
+            IpcServiceKind::AocManager => {
+                self.dispatch_aoc_cmif(
+                    process, request, command_id, payload, &mut body, &mut body_len,
+                    &mut output_handle, &mut result,
+                )?;
+            }
             IpcServiceKind::FspProxy | IpcServiceKind::FspFileSystem
             | IpcServiceKind::FspFile | IpcServiceKind::FspDirectory => {
                 self.dispatch_fsp_cmif(
@@ -5842,6 +5900,120 @@ impl GuestIpcRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn dispatch_aoc_cmif(
+        &self,
+        process: &mut GuestProcessSession,
+        request: &ParsedHipcMessage,
+        command_id: u32,
+        payload: &[u8],
+        body: &mut [u8; 24],
+        body_len: &mut usize,
+        output_handle: &mut Option<(u32, bool)>,
+        result: &mut u64,
+    ) -> Result<(), HorizonIpcError> {
+        *body_len = 0;
+        *output_handle = None;
+        let Some(application_id) = self.aoc_application_id else {
+            *result = RESULT_NOT_SUPPORTED;
+            return Ok(());
+        };
+        let needs_pid = matches!(command_id, 2 | 3 | 5 | 7);
+        if request.has_pid != needs_pid
+            || (needs_pid && request.process_id.is_none())
+            || request.pointer_count != 0 || request.send_count != 0
+            || request.exchange_count != 0 || request.receive_static_count != 0
+            || request.receive_static_mode != 0 || request.copy_count != 0
+            || request.move_count != 0
+        {
+            return Err(HorizonIpcError::UnsupportedMessage);
+        }
+        let (requested_application_id, offset, maximum) = match command_id {
+            0 | 2 | 4 | 5 => {
+                if payload.len() != 8 || request.receive_count != 0 {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                (read_u64(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?, 0usize, 0usize)
+            }
+            1 | 3 => {
+                if payload.len() != 16 || request.receive_count != 1 {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                (
+                    read_u64(payload, 8).ok_or(HorizonIpcError::InvalidMessage)?,
+                    read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)? as usize,
+                    read_u32(payload, 4).ok_or(HorizonIpcError::InvalidMessage)? as usize,
+                )
+            }
+            6 | 7 => {
+                if payload.len() != 12 || request.receive_count != 0 {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                (
+                    read_u64(payload, 4).ok_or(HorizonIpcError::InvalidMessage)?,
+                    read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)? as usize,
+                    0usize,
+                )
+            }
+            _ => {
+                *result = RESULT_NOT_SUPPORTED;
+                return Ok(());
+            }
+        };
+        if requested_application_id != application_id {
+            *result = RESULT_NOT_SUPPORTED;
+            return Ok(());
+        }
+        match command_id {
+            0 | 2 => {
+                write_u32(body, 0, self.aoc_add_on_content_indices.len() as u32);
+                *body_len = 4;
+            }
+            1 | 3 => {
+                let output = request.receive_buffers[0];
+                let size = usize::try_from(output.size).map_err(|_| HorizonIpcError::InvalidMessage)?;
+                if size > crate::fsp_srv::MAX_FSP_READ_BYTES || size % 4 != 0 {
+                    return Err(HorizonIpcError::InvalidPointer);
+                }
+                let capacity = size / 4;
+                let count = if offset >= self.aoc_add_on_content_indices.len() {
+                    0
+                } else {
+                    maximum.min(capacity).min(self.aoc_add_on_content_indices.len() - offset)
+                };
+                let byte_len = count.checked_mul(4).ok_or(HorizonIpcError::InvalidMessage)?;
+                if byte_len != 0 {
+                    if output.address == 0 {
+                        return Err(HorizonIpcError::InvalidPointer);
+                    }
+                    let mut encoded = Vec::new();
+                    encoded.try_reserve_exact(byte_len).map_err(|_| HorizonIpcError::OutOfResource)?;
+                    for index in &self.aoc_add_on_content_indices[offset..offset + count] {
+                        encoded.extend_from_slice(&index.to_le_bytes());
+                    }
+                    process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?
+                        .write(output.address, &encoded).map_err(|_| HorizonIpcError::InvalidPointer)?;
+                }
+                write_u32(body, 0, count as u32);
+                *body_len = 4;
+            }
+            4 | 5 => {
+                let base_id = (application_id & !0x1fff)
+                    .checked_add(0x1000).ok_or(HorizonIpcError::InvalidArgument)?;
+                write_u64(body, 0, base_id);
+                *body_len = 8;
+            }
+            6 | 7 => {
+                let index = u32::try_from(offset).map_err(|_| HorizonIpcError::InvalidMessage)?;
+                if !self.aoc_add_on_content_indices.contains(&index) {
+                    *result = RESULT_NOT_SUPPORTED;
+                }
+            }
+            _ => *result = RESULT_NOT_SUPPORTED,
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_fsp_cmif(
         &mut self,
         process: &mut GuestProcessSession,
@@ -5871,33 +6043,39 @@ impl GuestIpcRuntime {
         let object_key = if domain { domain_object_id } else { 0 };
         match service {
             IpcServiceKind::FspProxy => {
-                // IFileSystemProxy::OpenDataFileSystemByCurrentProcess.
-                if command_id != 2 || !payload.is_empty()
-                    || request.pointer_count != 0 || request.send_count != 0
+                if request.pointer_count != 0 || request.send_count != 0
                     || request.receive_count != 0 || request.exchange_count != 0
                     || request.receive_static_count != 0
                 {
                     *result = RESULT_NOT_SUPPORTED;
                     return Ok(());
                 }
-                if self.fsp_backend.is_none() {
+                let backend = match command_id {
+                    2 if payload.is_empty() => self.fsp_backend.as_ref().cloned(),
+                    9 if payload.len() == 8 => {
+                        let program_id = read_u64(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                        self.fsp_add_on_backends.iter()
+                            .find(|(title_id, _)| *title_id == program_id)
+                            .map(|(_, backend)| Arc::clone(backend))
+                    }
+                    _ => None,
+                };
+                let Some(backend) = backend else {
                     *result = RESULT_NOT_SUPPORTED;
                     return Ok(());
-                }
-                if domain {
-                    let object_id = self.sessions.get_mut(session_index)
-                        .and_then(Option::as_mut)
-                        .ok_or(HorizonIpcError::InvalidHandle)?
-                        .add_domain_object(IpcServiceKind::FspFileSystem)?;
-                    output_domain_ids[0] = object_id;
-                    *output_domain_count = 1;
-                } else {
-                    let (_, handle) = self.insert_session(process, IpcServiceKind::FspFileSystem)?;
-                    *output_handle = Some((handle, false));
-                }
+                };
+                self.publish_fsp_object(
+                    process, session_index, session, domain,
+                    IpcServiceKind::FspFileSystem, FspObjectState::FileSystem(backend),
+                    output_domain_ids, output_domain_count, output_handle,
+                )?;
             }
             IpcServiceKind::FspFileSystem => {
-                let Some(backend) = self.fsp_backend.as_ref().cloned() else {
+                let state = self.fsp_objects.iter().find(|object| {
+                    object.session_object_id == session.object_id
+                        && object.domain_object_id == object_key
+                }).map(|object| object.state.clone());
+                let Some(FspObjectState::FileSystem(backend)) = state else {
                     *result = RESULT_NOT_SUPPORTED;
                     return Ok(());
                 };
@@ -14429,6 +14607,92 @@ mod fsp_ipc_tests {
     fn sm_name_resolves_fsp_srv_only_with_exact_eight_byte_name() {
         assert_eq!(builtin_service_for_name(b"fsp-srv\0"), Some(IpcServiceKind::FspProxy));
         assert_eq!(builtin_service_for_name(b"fsp-srv "), None);
+    }
+
+    #[test]
+    fn aoc_u_counts_and_lists_selected_add_on_indices() {
+        let application_id = 0x0100_0000_0000_1000u64;
+        let mut ipc = GuestIpcRuntime::new();
+        let mut backend = FspMemoryBackend::new();
+        backend.insert_file("dlc.bin", Arc::<[u8]>::from(&b"dlc"[..])).unwrap();
+        let backend: Arc<dyn FspReadOnlyBackend> = Arc::new(backend);
+        ipc.mount_add_on_content_filesystems(application_id, vec![2, 1],
+            vec![(application_id + 1, backend)]).unwrap();
+        let mut process = process_with_memory();
+        let mut req = empty_request();
+        req.has_pid = true;
+        req.process_id = Some(0x1234);
+        let mut body = [0u8; 24];
+        let mut body_len = 0usize;
+        let mut handle = None;
+        let mut result = RESULT_SUCCESS;
+        ipc.dispatch_aoc_cmif(&mut process, &req, 2, &application_id.to_le_bytes(),
+            &mut body, &mut body_len, &mut handle, &mut result).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        assert_eq!(read_u32(&body, 0), Some(2));
+
+        let mut list_req = empty_request();
+        list_req.has_pid = true;
+        list_req.process_id = Some(0x1234);
+        list_req.receive_count = 1;
+        list_req.receive_buffers[0] = GuestIpcMappedBuffer { address: 0x10_100, size: 8 };
+        let mut payload = [0u8; 16];
+        write_u32(&mut payload, 0, 0);
+        write_u32(&mut payload, 4, 8);
+        write_u64(&mut payload, 8, application_id);
+        result = RESULT_SUCCESS;
+        ipc.dispatch_aoc_cmif(&mut process, &list_req, 3, &payload,
+            &mut body, &mut body_len, &mut handle, &mut result).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        let list = read_memory(&process, 0x10_100, 8);
+        assert_eq!(read_u32(&list, 0), Some(1));
+        assert_eq!(read_u32(&list, 4), Some(2));
+
+        result = RESULT_SUCCESS;
+        ipc.dispatch_aoc_cmif(&mut process, &req, 5, &application_id.to_le_bytes(),
+            &mut body, &mut body_len, &mut handle, &mut result).unwrap();
+        assert_eq!(read_u64(&body, 0), Some(application_id));
+    }
+
+    #[test]
+    fn fsp_proxy_opens_add_on_data_filesystem_by_program_id() {
+        let application_id = 0x0100_0000_0000_1000u64;
+        let dlc_title_id = application_id + 1;
+        let mut backend = FspMemoryBackend::new();
+        backend.insert_file("dlc.bin", Arc::<[u8]>::from(&b"dlc"[..])).unwrap();
+        let backend: Arc<dyn FspReadOnlyBackend> = Arc::new(backend);
+        let mut ipc = GuestIpcRuntime::new();
+        ipc.mount_add_on_content_filesystems(application_id, vec![1],
+            vec![(dlc_title_id, backend)]).unwrap();
+        let mut process = process_with_memory();
+        let (_, proxy_handle) = ipc.insert_session(&mut process, IpcServiceKind::FspProxy).unwrap();
+        let proxy_index = ipc.session_index_for_handle(&process, proxy_handle).unwrap();
+        let proxy_session = ipc.sessions[proxy_index].unwrap();
+        let mut body = [0u8; 24];
+        let mut body_len = 0usize;
+        let mut domain_ids = [0u32; 1];
+        let mut domain_count = 0usize;
+        let mut output_handle = None;
+        let mut result = RESULT_SUCCESS;
+        ipc.dispatch_fsp_cmif(&mut process, proxy_index, proxy_session, IpcServiceKind::FspProxy,
+            false, 0, &empty_request(), 9, &dlc_title_id.to_le_bytes(),
+            &mut body, &mut body_len, &mut domain_ids, &mut domain_count,
+            &mut output_handle, &mut result).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        let fs_handle = output_handle.unwrap().0;
+        let fs_index = ipc.session_index_for_handle(&process, fs_handle).unwrap();
+        let fs_session = ipc.sessions[fs_index].unwrap();
+        write_memory(&mut process, 0x10_000, b"dlc.bin\0");
+        let mut path_req = empty_request();
+        path_req.pointer_count = 1;
+        path_req.pointer_buffers[0] = GuestIpcPointerBuffer { address: 0x10_000, index: 0, size: 8 };
+        result = RESULT_SUCCESS;
+        ipc.dispatch_fsp_cmif(&mut process, fs_index, fs_session, IpcServiceKind::FspFileSystem,
+            false, 0, &path_req, 7, &[],
+            &mut body, &mut body_len, &mut domain_ids, &mut domain_count,
+            &mut output_handle, &mut result).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        assert_eq!(read_u32(&body, 0), Some(1));
     }
 
     #[test]

@@ -934,6 +934,19 @@ impl crate::fsp_srv::FspReadOnlyBackend for AuthenticatedTitleRomFsBackend {
     }
 }
 
+fn add_on_content_index(
+    application_id: u64,
+    title_id: u64,
+) -> Result<u32, AuthenticatedTitleRuntimeError> {
+    let base_title_id = (application_id & !0x1fff)
+        .checked_add(0x1000)
+        .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+    let index = title_id.checked_sub(base_title_id)
+        .filter(|value| *value > 0 && *value <= 0x7ff)
+        .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+    u32::try_from(index).map_err(|_| AuthenticatedTitleRuntimeError::InvalidConfiguration)
+}
+
 fn select_authenticated_romfs_data_content_id(
     source: &dyn ReadAt,
     cnmt: &VerifiedCnmt,
@@ -991,6 +1004,11 @@ pub struct AuthenticatedTitleRuntime {
     retained_update_packages: Vec<std::sync::Arc<FileSource>>,
     retained_add_on_packages: Vec<std::sync::Arc<FileSource>>,
     authenticated_fsp_backend: Option<std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend>>,
+    authenticated_add_on_content_indices: Vec<u32>,
+    authenticated_add_on_fsp_backends: Vec<(
+        u64,
+        std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend>,
+    )>,
     released: bool,
 }
 
@@ -1301,6 +1319,17 @@ impl AuthenticatedTitleRuntime {
             retained_add_ons.push(std::sync::Arc::new(source));
         }
 
+        let retained_prod_keys = if base_romfs_content_id.is_some() || !resolved.add_ons.is_empty() {
+            Some(copy_retained_fsp_key_bytes(prod_keys_contents)?)
+        } else {
+            None
+        };
+        let retained_title_keys = if retained_prod_keys.is_some() {
+            title_keys_contents.map(copy_retained_fsp_key_bytes).transpose()?
+        } else {
+            None
+        };
+
         if let Some(base_content_id) = base_romfs_content_id {
             let (update_source, update_content_id) = match selected_update {
                 Some((index, content_id)) => (
@@ -1310,23 +1339,56 @@ impl AuthenticatedTitleRuntime {
                 ),
                 None => (None, None),
             };
-            let prod_keys = copy_retained_fsp_key_bytes(prod_keys_contents)?;
-            let title_keys = title_keys_contents
-                .map(copy_retained_fsp_key_bytes)
-                .transpose()?;
+            let prod_keys = retained_prod_keys.as_ref()
+                .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?.clone();
             let backend: std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend> =
                 std::sync::Arc::new(AuthenticatedTitleRomFsBackend {
-                    base_source: retained_base.clone(),
-                    update_source,
-                    base_content_id,
-                    update_content_id,
-                    prod_keys,
-                    title_keys,
+                    base_source: retained_base.clone(), update_source, base_content_id,
+                    update_content_id, prod_keys, title_keys: retained_title_keys.clone(),
                     filesystem_index,
                 });
             runtime.coordinator.mount_read_only_fsp_filesystem(&runtime.token, backend.clone())?;
             runtime.authenticated_fsp_backend = Some(backend);
         }
+
+        let mut add_on_indices = Vec::new();
+        add_on_indices.try_reserve_exact(resolved.add_ons.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::Memory(MemoryError::AllocationFailure))?;
+        let mut add_on_backends: Vec<(
+            u64,
+            std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend>,
+        )> = Vec::new();
+        add_on_backends.try_reserve_exact(resolved.add_ons.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::Memory(MemoryError::AllocationFailure))?;
+        for add_on in &resolved.add_ons {
+            add_on_indices.push(add_on_content_index(resolved.application_id, add_on.title_id)?);
+            let add_on_source = retained_add_ons.get(add_on.package_index)
+                .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+            let add_on_cnmt = discover_verified_cnmt_from_package_source(
+                add_on_source.as_ref(), prod_keys_contents, title_keys_contents, filesystem_index,
+            )?;
+            let add_on_content_id = select_authenticated_romfs_data_content_id(
+                add_on_source.as_ref(), &add_on_cnmt, prod_keys_contents,
+                title_keys_contents, filesystem_index,
+            )?;
+            if let Some(content_id) = add_on_content_id {
+                let prod_keys = retained_prod_keys.as_ref()
+                    .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?.clone();
+                let backend: std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend> =
+                    std::sync::Arc::new(AuthenticatedTitleRomFsBackend {
+                        base_source: add_on_source.clone(), update_source: None,
+                        base_content_id: content_id, update_content_id: None, prod_keys,
+                        title_keys: retained_title_keys.clone(), filesystem_index,
+                    });
+                add_on_backends.push((add_on.title_id, backend));
+            }
+        }
+        runtime.coordinator.mount_add_on_content_filesystems(
+            &runtime.token, resolved.application_id,
+            add_on_indices.clone(), add_on_backends.clone(),
+        )?;
+        runtime.authenticated_add_on_content_indices = add_on_indices;
+        runtime.authenticated_add_on_fsp_backends = add_on_backends;
 
         runtime.retained_base_package = Some(retained_base);
         runtime.retained_update_packages = retained_updates;
@@ -1371,14 +1433,29 @@ impl AuthenticatedTitleRuntime {
         if self.released {
             return Err(AuthenticatedTitleRuntimeError::Released);
         }
-        let backend = self.authenticated_fsp_backend.clone()
-            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
-        self.coordinator.mount_read_only_fsp_filesystem(&self.token, backend)?;
+        if let Some(backend) = self.authenticated_fsp_backend.clone() {
+            self.coordinator.mount_read_only_fsp_filesystem(&self.token, backend)?;
+        }
+        if let Some(content_set) = self.resolved_content_set.as_ref() {
+            self.coordinator.mount_add_on_content_filesystems(
+                &self.token, content_set.application_id,
+                self.authenticated_add_on_content_indices.clone(),
+                self.authenticated_add_on_fsp_backends.clone(),
+            )?;
+        }
+        if self.authenticated_fsp_backend.is_none() && self.resolved_content_set.is_none() {
+            return Err(AuthenticatedTitleRuntimeError::InvalidConfiguration);
+        }
         Ok(())
     }
 
     pub fn authenticated_title_filesystem_available(&self) -> bool {
-        self.authenticated_fsp_backend.is_some() && !self.released
+        (self.authenticated_fsp_backend.is_some() || self.resolved_content_set.is_some())
+            && !self.released
+    }
+
+    pub fn authenticated_add_on_content_indices(&self) -> &[u32] {
+        &self.authenticated_add_on_content_indices
     }
 
     pub fn unmount_read_only_fsp_filesystem(
@@ -1774,6 +1851,8 @@ impl AuthenticatedTitleRuntime {
             retained_update_packages: Vec::new(),
             retained_add_on_packages: Vec::new(),
             authenticated_fsp_backend: None,
+            authenticated_add_on_content_indices: Vec::new(),
+            authenticated_add_on_fsp_backends: Vec::new(),
             released: false,
         })
     }
@@ -2908,6 +2987,8 @@ impl AuthenticatedTitleRuntime {
         self.coordinator.release_process(&mut self.token)?;
         self.guest_graphics_shader_cache.clear();
         self.authenticated_fsp_backend = None;
+        self.authenticated_add_on_content_indices.clear();
+        self.authenticated_add_on_fsp_backends.clear();
         self.retained_base_package = None;
         self.retained_update_packages.clear();
         self.retained_add_on_packages.clear();

@@ -851,6 +851,20 @@ impl GuestProcessSessionCoordinator {
             .map_err(GuestProcessCoordinatorError::Ipc)
     }
 
+    pub fn mount_add_on_content_filesystems(
+        &mut self,
+        token: &GuestProcessToken,
+        application_id: u64,
+        indices: Vec<u32>,
+        backends: Vec<(u64, std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend>)>,
+    ) -> Result<(), GuestProcessCoordinatorError> {
+        let slot = self.process_slot_for_token(token)?;
+        let record = self.processes[slot].as_mut()
+            .ok_or(GuestProcessCoordinatorError::InvariantFailure)?;
+        record.ipc_runtime.mount_add_on_content_filesystems(application_id, indices, backends)
+            .map_err(GuestProcessCoordinatorError::Ipc)
+    }
+
     pub fn unmount_read_only_fsp_filesystem(
         &mut self,
         token: &GuestProcessToken,
