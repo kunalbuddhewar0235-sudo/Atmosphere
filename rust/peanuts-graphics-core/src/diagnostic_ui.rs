@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
+use crate::guest_memory::{GuestMemory, Permissions, PAGE_SIZE};
 use crate::guest_memory_pools::{
     GuestMemoryPoolError, GuestMemoryPoolPlan, GuestMemoryPools,
     APPLET_GAMEPLAY_DEFAULT_BYTES, APPLET_GAMEPLAY_MIN_BYTES,
@@ -639,6 +640,49 @@ impl DiagnosticUiModel {
             Ok(pools) => pools,
             Err(_) => return (DiagnosticTestState::Failed, "POOL LEDGER ALLOCATION FAILED"),
         };
+
+        // Exercise the actual sparse guest-memory implementation rather than
+        // only its reservation ledger. A 3-page RW mapping commits no backing
+        // until the guest writes, then releases all three leases on unmap.
+        let mut guest_memory = match GuestMemory::new_with_pools(
+            64 * 1024,
+            pools.clone(),
+        ) {
+            Ok(memory) => memory,
+            Err(_) => return (DiagnosticTestState::Failed, "POOL-BOUND GUEST MEMORY CONSTRUCTION FAILED"),
+        };
+        let guest_base = 0x0100_0000;
+        if guest_memory.map(
+            guest_base,
+            PAGE_SIZE * 3,
+            Permissions::READ_WRITE,
+            None,
+        ).is_err() {
+            return (DiagnosticTestState::Failed, "THREE-PAGE GUEST VIRTUAL MAPPING FAILED");
+        }
+        let guest_payload = [0xA5u8; PAGE_SIZE * 3];
+        if guest_memory.write(guest_base, &guest_payload).is_err() {
+            return (DiagnosticTestState::Failed, "LAZY GUEST PHYSICAL PAGE COMMIT FAILED");
+        }
+        if guest_memory.committed_bytes() != (PAGE_SIZE * 3) as u64
+            || pools.snapshot().application_gameplay_used_bytes != (PAGE_SIZE * 3) as u64
+        {
+            return (DiagnosticTestState::Failed, "GUEST BACKING PAGES WERE NOT CHARGED TO APPLICATION POOL");
+        }
+        let mut guest_readback = [0u8; PAGE_SIZE * 3];
+        if guest_memory.read(guest_base, &mut guest_readback).is_err()
+            || guest_readback != guest_payload
+        {
+            return (DiagnosticTestState::Failed, "GUEST PHYSICAL PAGE READBACK MISMATCH");
+        }
+        if guest_memory.unmap(guest_base).is_err()
+            || guest_memory.committed_bytes() != 0
+            || pools.snapshot().application_gameplay_used_bytes != 0
+        {
+            return (DiagnosticTestState::Failed, "GUEST PHYSICAL PAGE RELEASE DID NOT RECLAIM APPLICATION POOL");
+        }
+        drop(guest_memory);
+
         let applet = match pools.allocate_applet_buffer(4096) {
             Ok(buffer) => buffer,
             Err(_) => return (DiagnosticTestState::Failed, "APPLET POOL 4 KIB ALLOCATION FAILED"),
@@ -657,7 +701,7 @@ impl DiagnosticUiModel {
         if pools.snapshot().total_used_bytes != 0 {
             return (DiagnosticTestState::Failed, "POOL LEASES DID NOT RELEASE AFTER DROP");
         }
-        (DiagnosticTestState::Passed, "4 GIB PLAN, APPLET/SYSTEM RESERVATION AND RELEASE VERIFIED")
+        (DiagnosticTestState::Passed, "4 GIB PLAN, 3 LAZY GUEST PAGES CHARGED/READ BACK/RECLAIMED, APPLET/SYSTEM RESERVATION AND RELEASE VERIFIED")
     }
 
     /// Exercises the same live pool ledger used by the title runtime. These
@@ -1435,6 +1479,33 @@ mod tests {
         let result = ui.tests().iter().find(|test| test.id == "pool-pressure").unwrap();
         assert_eq!(result.state, DiagnosticTestState::Passed, "{}", result.detail);
         assert!(result.elapsed_micros > 0);
+    }
+
+    #[test]
+    fn guest_memory_page_commit_is_charged_to_and_released_from_application_pool() {
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let mut memory = GuestMemory::new_with_pools(64 * 1024, pools.clone()).unwrap();
+        let base = 0x0100_0000;
+        memory.map(base, PAGE_SIZE * 3, Permissions::READ_WRITE, None).unwrap();
+        assert_eq!(memory.committed_bytes(), 0, "mapping must remain sparse before a write");
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+
+        let input = [0x5Au8; PAGE_SIZE * 3];
+        memory.write(base, &input).unwrap();
+        assert_eq!(memory.committed_bytes(), (PAGE_SIZE * 3) as u64);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, (PAGE_SIZE * 3) as u64);
+
+        let mut output = [0u8; PAGE_SIZE * 3];
+        memory.read(base, &mut output).unwrap();
+        assert_eq!(output, input);
+
+        memory.unmap(base).unwrap();
+        assert_eq!(memory.committed_bytes(), 0);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
     }
 
     #[test]
