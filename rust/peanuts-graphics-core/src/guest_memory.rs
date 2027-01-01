@@ -428,7 +428,7 @@ impl GuestMemory {
         cloned_slots.try_reserve(total_page_slots).map_err(|_| MemoryError::AllocationFailure)?;
         let mut regions = RegionMap::new();
 
-        for (base, region) in &self.regions {
+        for (base, region) in self.regions.iter() {
             let mut pages = Vec::new();
             pages.try_reserve_exact(region.pages.len())
                 .map_err(|_| MemoryError::AllocationFailure)?;
@@ -1703,7 +1703,7 @@ impl GuestMemory {
         if !shared_page_ids.is_empty() {
             affected.try_reserve_exact(self.regions.len())
                 .map_err(|_| MemoryError::AllocationFailure)?;
-            for (region_base, region) in &self.regions {
+            for (region_base, region) in self.regions.iter() {
                 if region.pages.iter().any(|slot| {
                     shared_page_ids.binary_search(&(FallibleShared::as_ptr(slot) as usize)).is_ok()
                 }) {
@@ -2300,7 +2300,7 @@ impl GuestMemory {
         let mut touched_regions = Vec::<u64>::new();
         touched_regions.try_reserve_exact(self.regions.len())
             .map_err(|_| MemoryError::AllocationFailure)?;
-        for (base, region) in &self.regions {
+        for (base, region) in self.regions.iter() {
             if region.pages.iter().any(|slot| {
                 touched_page_ids.binary_search(&(FallibleShared::as_ptr(slot) as usize)).is_ok()
             }) {
