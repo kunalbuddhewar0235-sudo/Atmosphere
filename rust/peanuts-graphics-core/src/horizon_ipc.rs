@@ -5017,8 +5017,9 @@ impl GuestIpcRuntime {
                     .ok_or(HorizonIpcError::InvalidHandle)?;
                 let service = domain_parent.service_for_domain_object(object_id)
                     .ok_or(HorizonIpcError::InvalidHandle)?;
-                let (copied_object_id, handle) = self.insert_session(process, service)?;
-                if matches!(service, IpcServiceKind::FspFile | IpcServiceKind::FspDirectory) {
+                let copied_fsp_state = if matches!(
+                    service, IpcServiceKind::FspFile | IpcServiceKind::FspDirectory,
+                ) {
                     let state = self.fsp_objects.iter()
                         .find(|object| object.session_object_id == domain_parent.object_id
                             && object.domain_object_id == object_id)
@@ -5026,6 +5027,12 @@ impl GuestIpcRuntime {
                         .ok_or(HorizonIpcError::InvalidHandle)?;
                     self.fsp_objects.try_reserve(1)
                         .map_err(|_| HorizonIpcError::OutOfResource)?;
+                    Some(state)
+                } else {
+                    None
+                };
+                let (copied_object_id, handle) = self.insert_session(process, service)?;
+                if let Some(state) = copied_fsp_state {
                     self.fsp_objects.push(FspObjectEntry {
                         session_object_id: copied_object_id,
                         domain_object_id: 0,
