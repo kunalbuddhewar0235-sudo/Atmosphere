@@ -11,7 +11,11 @@
 //! arbitrary NSO bytes. Those values cannot bypass typed verification gates.
 
 use crate::cnmt_catalog::{
-    reconcile_verified_cnmt_with_pfs0, CatalogValidationError, VerifiedPackageCatalog,
+    reconcile_verified_cnmt_with_pfs0, CatalogValidationError, NcaContentHashError,
+    VerifiedPackageCatalog,
+};
+use crate::cnmt_content_resolver::{
+    resolve_verified_content_set, ContentSetResolutionError, ResolvedTitleContentSet,
 };
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
@@ -60,7 +64,8 @@ use crate::guest_thread_create::{
 use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
 use crate::horizon_physical_memory::HorizonPhysicalMemory;
 use crate::metadata_nca_loader::{
-    discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,
+    discover_verified_cnmt_from_pfs0_package, discover_verified_cnmt_from_xci_package,
+    MetadataNcaDiscoveryError,
 };
 use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES};
 use crate::package::{
@@ -87,6 +92,8 @@ pub enum AuthenticatedTitleRuntimeError {
     MemoryPools(GuestMemoryPoolError),
     Catalog(CatalogValidationError),
     MetadataNcaDiscovery(MetadataNcaDiscoveryError),
+    ContentSetResolution(ContentSetResolutionError),
+    NcaContentHash(NcaContentHashError),
     Pfs0(Pfs0Error),
     XciPackageSource(XciSecurePackageSourceError),
     UnsupportedPackageFormat,
@@ -206,6 +213,86 @@ struct GuestGraphicsShaderCacheKey {
 
 const MAX_GUEST_GRAPHICS_SHADER_CACHE_ENTRIES: usize = 64;
 
+/// Authenticate the unique metadata NCA from either an NSP/PFS0 package
+/// or an XCI secure partition. The returned CNMT has passed NCA Sign1,
+/// section-integrity and its own trailing digest checks.
+fn discover_verified_cnmt_from_package_source(
+    source: &dyn ReadAt,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+) -> Result<VerifiedCnmt, AuthenticatedTitleRuntimeError> {
+    if !source.is_stable() || source.len() < 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let source_len = source.len();
+    let mut magic = [0u8; 4];
+    source.read_exact_at(0, &mut magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &magic == b"PFS0" {
+        return discover_verified_cnmt_from_pfs0_package(
+            source, prod_keys_contents, title_keys_contents, filesystem_index,
+        ).map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery);
+    }
+    const XCI_CARD_MAGIC_OFFSET: u64 = 0x1100;
+    if source_len >= XCI_CARD_MAGIC_OFFSET + 4 {
+        let mut card_magic = [0u8; 4];
+        source.read_exact_at(XCI_CARD_MAGIC_OFFSET, &mut card_magic, source_len)
+            .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+        if &card_magic == b"HEAD" {
+            return discover_verified_cnmt_from_xci_package(
+                source, prod_keys_contents, title_keys_contents, filesystem_index,
+            ).map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery);
+        }
+    }
+    Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)
+}
+
+/// Reconcile all CNMT rows against the package index. When verify_hashes is
+/// true, stream every NCA in the package against its CNMT SHA-256 record.
+fn validate_content_package_catalog(
+    source: &dyn ReadAt,
+    cnmt: &VerifiedCnmt,
+    verify_hashes: bool,
+) -> Result<(), AuthenticatedTitleRuntimeError> {
+    let source_len = source.len();
+    let mut magic = [0u8; 4];
+    source.read_exact_at(0, &mut magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &magic == b"PFS0" {
+        let package = Pfs0Archive::parse(source).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+        return validate_pfs0_catalog(&package, cnmt, verify_hashes);
+    }
+    const XCI_CARD_MAGIC_OFFSET: u64 = 0x1100;
+    let mut card_magic = [0u8; 4];
+    source.read_exact_at(XCI_CARD_MAGIC_OFFSET, &mut card_magic, source_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &card_magic != b"HEAD" {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let secure_source = XciSecurePackageSource::new(source)
+        .map_err(AuthenticatedTitleRuntimeError::XciPackageSource)?;
+    let package = Pfs0Archive::parse(&secure_source)
+        .map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+    validate_pfs0_catalog(&package, cnmt, verify_hashes)
+}
+
+fn validate_pfs0_catalog(
+    package: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    verify_hashes: bool,
+) -> Result<(), AuthenticatedTitleRuntimeError> {
+    let catalog = reconcile_verified_cnmt_with_pfs0(package, cnmt)
+        .map_err(AuthenticatedTitleRuntimeError::Catalog)?;
+    if verify_hashes {
+        for record in cnmt.content_records() {
+            catalog.verify_nca_content_hash_default(package, &record.content_id)
+                .map_err(AuthenticatedTitleRuntimeError::NcaContentHash)?;
+        }
+    }
+    Ok(())
+}
+
 /// One authenticated title instance. The coordinator owns the process,
 /// address space, scheduler, synchronization runtime and thread resources.
 pub struct AuthenticatedTitleRuntime {
@@ -223,6 +310,9 @@ pub struct AuthenticatedTitleRuntime {
     /// Shared pool ledger for fixed 4 GiB-mode application/applet/system limits.
     /// Test runtimes built around pre-existing synthetic GuestMemory may omit it.
     memory_pools: Option<GuestMemoryPools>,
+    /// Authenticated update/DLC relationship selection used to launch this title.
+    /// This is metadata availability, not a claim that DLC file systems are mounted.
+    resolved_content_set: Option<ResolvedTitleContentSet>,
     released: bool,
 }
 
@@ -337,6 +427,93 @@ impl AuthenticatedTitleRuntime {
         )
     }
 
+    /// Load a base application plus optional update and AddOnContent packages.
+    ///
+    /// Each package's metadata NCA, NCA section integrity, CNMT digest, title
+    /// relationship and package catalog are validated before selection. The
+    /// highest matching Patch version is used as the executable package; if no
+    /// update is supplied, the base package is used. Add-on NCAs are completely
+    /// hashed against their CNMT records and retained as authenticated metadata
+    /// descriptors. Actual guest-visible DLC file-system mounting remains a
+    /// separate Horizon service integration.
+    pub fn load_from_content_package_set(
+        base_source: &dyn ReadAt,
+        update_sources: &[&dyn ReadAt],
+        add_on_sources: &[&dyn ReadAt],
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<(Self, ResolvedTitleContentSet), AuthenticatedTitleRuntimeError> {
+        config.validate()?;
+
+        let base_cnmt = discover_verified_cnmt_from_package_source(
+            base_source,
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+        )?;
+        validate_content_package_catalog(
+            base_source,
+            &base_cnmt,
+            false,
+        )?;
+
+        let mut update_cnmt_values = Vec::new();
+        update_cnmt_values.try_reserve_exact(update_sources.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::ContentSetResolution(
+                ContentSetResolutionError::AllocationFailure,
+            ))?;
+        for source in update_sources {
+            let cnmt = discover_verified_cnmt_from_package_source(
+                *source,
+                prod_keys_contents,
+                title_keys_contents,
+                config.filesystem_index,
+            )?;
+            validate_content_package_catalog(*source, &cnmt, false)?;
+            update_cnmt_values.push(cnmt);
+        }
+
+        let mut add_on_cnmt_values = Vec::new();
+        add_on_cnmt_values.try_reserve_exact(add_on_sources.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::ContentSetResolution(
+                ContentSetResolutionError::AllocationFailure,
+            ))?;
+        for source in add_on_sources {
+            let cnmt = discover_verified_cnmt_from_package_source(
+                *source,
+                prod_keys_contents,
+                title_keys_contents,
+                config.filesystem_index,
+            )?;
+            // DLC content is not considered available until every package NCA
+            // matches its authenticated CNMT SHA-256 and declared size.
+            validate_content_package_catalog(*source, &cnmt, true)?;
+            add_on_cnmt_values.push(cnmt);
+        }
+
+        let update_refs = update_cnmt_values.iter().collect::<Vec<_>>();
+        let add_on_refs = add_on_cnmt_values.iter().collect::<Vec<_>>();
+        let resolved = resolve_verified_content_set(
+            &base_cnmt,
+            &update_refs,
+            &add_on_refs,
+        )
+        .map_err(AuthenticatedTitleRuntimeError::ContentSetResolution)?;
+
+        let selected_source = resolved.update_package_index
+            .map(|index| update_sources[index])
+            .unwrap_or(base_source);
+        let mut runtime = Self::load_from_package_source(
+            selected_source,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+        )?;
+        runtime.resolved_content_set = Some(resolved.clone());
+        Ok((runtime, resolved))
+    }
+
     /// Reconcile and load a selected program from PFS0, then publish its
     /// authenticated main thread in a process-owned address space.
     ///
@@ -449,8 +626,16 @@ impl AuthenticatedTitleRuntime {
             dispatcher,
             guest_graphics_shader_cache: std::collections::HashMap::new(),
             memory_pools,
+            resolved_content_set: None,
             released: false,
         })
+    }
+
+    /// Returns the authenticated content relationship used for this title.
+    /// Add-on entries are validated and retained as metadata descriptors; this
+    /// does not make their files available to guest Horizon file-system services.
+    pub fn resolved_content_set(&self) -> Option<&ResolvedTitleContentSet> {
+        self.resolved_content_set.as_ref()
     }
 
     /// Execute one bounded guest CPU slice with authenticated CreateThread
