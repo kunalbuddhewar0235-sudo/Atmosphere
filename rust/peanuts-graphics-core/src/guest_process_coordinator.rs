@@ -7,11 +7,14 @@
 //! recreated address space and prevents a repeated start callback from
 //! re-signaling a handle after ResetSignal.
 
+use std::alloc::{alloc, dealloc, Layout};
 use std::collections::HashMap;
+use std::ptr::NonNull;
 
 use crate::a64_cpu::A64State;
 use crate::guest_handles::GuestHandle;
 use crate::guest_memory::{GuestMemory, MemoryError};
+use crate::guest_memory_pools::PoolReservation;
 use crate::guest_gpu_memory_map::{
     GuestGpuMemoryMap, GuestGpuMemoryMapError, GuestGpuMemoryObjectIdentity,
 };
@@ -54,6 +57,7 @@ use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::package::pfs0::Pfs0Archive;
 use crate::title_program_loader::{
     load_program_nso_with_authenticated_npdm_from_verified_title,
+    load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools,
     AuthenticatedProgramNsoLoadError, LoadedAuthenticatedProgramNso,
 };
 
@@ -137,8 +141,52 @@ impl From<GuestThreadTransactionError> for GuestProcessCoordinatorError {
     }
 }
 
+struct RawAllocationGuard {
+    pointer: NonNull<u8>,
+    layout: Layout,
+}
+
+impl Drop for RawAllocationGuard {
+    fn drop(&mut self) {
+        // SAFETY: the pointer was allocated with this exact layout and has not
+        // been transferred to Box when this guard is dropped.
+        unsafe { dealloc(self.pointer.as_ptr(), self.layout); }
+    }
+}
+
+fn try_box_with_allocator<T>(
+    build: impl FnOnce() -> T,
+    allocate: impl FnOnce(Layout) -> *mut u8,
+) -> Result<Box<T>, ()> {
+    let layout = Layout::new::<T>();
+    if layout.size() == 0 {
+        return Ok(Box::new(build()));
+    }
+    let pointer = NonNull::new(allocate(layout).cast::<T>()).ok_or(())?;
+    let guard = RawAllocationGuard {
+        pointer: pointer.cast(),
+        layout,
+    };
+    // SAFETY: the allocation is aligned for T, has sufficient size, and is
+    // uniquely owned by the guard until the initialized value becomes a Box.
+    unsafe { pointer.as_ptr().write(build()); }
+    let boxed = unsafe { Box::from_raw(pointer.as_ptr()) };
+    core::mem::forget(guard);
+    Ok(boxed)
+}
+
+fn try_box<T>(build: impl FnOnce() -> T) -> Result<Box<T>, ()> {
+    try_box_with_allocator(build, |layout| {
+        // SAFETY: Layout was constructed for the target type; null is handled.
+        unsafe { alloc(layout) }
+    })
+}
+
 struct ManagedGuestProcess {
     process_id: u64,
+    /// Charges the fixed Rust process/IPC/scheduler object to the shared
+    /// Horizon System-core budget for its complete lifetime.
+    _system_core_reservation: Option<PoolReservation>,
     session: GuestProcessSession,
     scheduler: GuestRoundRobinScheduler,
     sync_runtime: GuestSyncRuntime,
@@ -217,6 +265,15 @@ impl GuestProcessSessionCoordinator {
                 .try_reserve(1)
                 .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
         }
+        // Reserve room for every process slot to become free. Releasing a
+        // process is allocation-free and cannot fail halfway through teardown.
+        let required_free_capacity = self.processes.len()
+            .saturating_add(usize::from(self.free_slots.is_empty()));
+        let additional_free_capacity =
+            required_free_capacity.saturating_sub(self.free_slots.len());
+        self.free_slots
+            .try_reserve(additional_free_capacity)
+            .map_err(|_| GuestProcessCoordinatorError::OutOfResource)?;
 
         let mut thread_resources = GuestThreadResourceManager::new()
             .map_err(GuestProcessCoordinatorError::ThreadResourceInitialization)?;
@@ -242,21 +299,46 @@ impl GuestProcessSessionCoordinator {
             let _ = self.manager.release_process(&mut token);
             return Err(GuestProcessCoordinatorError::ThreadResources(error));
         }
+        let system_core_reservation = match session.memory_pools() {
+            Some(pools) => match pools.reserve_system_core(
+                core::mem::size_of::<ManagedGuestProcess>() as u64,
+            ) {
+                Ok(reservation) => Some(reservation),
+                Err(_) => {
+                    let _ = self.manager.terminate_process(&token);
+                    let _ = self.manager.release_process(&mut token);
+                    return Err(GuestProcessCoordinatorError::OutOfResource);
+                }
+            },
+            None => None,
+        };
+        let ipc_runtime = match session.memory_pools() {
+            Some(pools) => GuestIpcRuntime::new_with_memory_pools(pools),
+            None => GuestIpcRuntime::new(),
+        };
 
-        let slot = self.free_slots.pop().unwrap_or(self.processes.len());
-        let record = Box::new(ManagedGuestProcess {
+        let record = match try_box(|| ManagedGuestProcess {
             process_id,
+            _system_core_reservation: system_core_reservation,
             session,
             scheduler: GuestRoundRobinScheduler::new(),
             sync_runtime: GuestSyncRuntime::new(),
-            ipc_runtime: GuestIpcRuntime::new(),
+            ipc_runtime,
             thread_resources,
             gpu_memory_map: GuestGpuMemoryMap::new(),
             maxwell_shader_contexts: HashMap::new(),
             maxwell_command_processor: MaxwellCommandProcessorState::default(),
             next_maxwell_shader_context_id: 1,
             main_thread_policy: None,
-        });
+        }) {
+            Ok(record) => record,
+            Err(()) => {
+                let _ = self.manager.terminate_process(&token);
+                let _ = self.manager.release_process(&mut token);
+                return Err(GuestProcessCoordinatorError::OutOfResource);
+            }
+        };
+        let slot = self.free_slots.pop().unwrap_or(self.processes.len());
 
         if slot == self.processes.len() {
             self.processes.push(Some(record));
@@ -377,24 +459,41 @@ impl GuestProcessSessionCoordinator {
                 GuestProcessError::InvalidState,
             ));
         }
+        let memory_pools = record.session.memory_pools();
         let memory = record.session.address_space_mut().ok_or(
             GuestProcessCoordinatorError::Process(GuestProcessError::InvalidState),
         )?;
 
-        load_program_nso_with_authenticated_npdm_from_verified_title(
-            package,
-            cnmt,
-            catalog,
-            prod_keys_contents,
-            title_keys_contents,
-            program_id_offset,
-            filesystem_index,
-            npdm_entry_name,
-            nso_entry_name,
-            memory,
-            module_base,
-        )
-        .map_err(GuestProcessCoordinatorError::AuthenticatedProgramLoad)
+        let result = match memory_pools.as_ref() {
+            Some(pools) => load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools(
+                package,
+                cnmt,
+                catalog,
+                prod_keys_contents,
+                title_keys_contents,
+                program_id_offset,
+                filesystem_index,
+                npdm_entry_name,
+                nso_entry_name,
+                memory,
+                module_base,
+                pools,
+            ),
+            None => load_program_nso_with_authenticated_npdm_from_verified_title(
+                package,
+                cnmt,
+                catalog,
+                prod_keys_contents,
+                title_keys_contents,
+                program_id_offset,
+                filesystem_index,
+                npdm_entry_name,
+                nso_entry_name,
+                memory,
+                module_base,
+            ),
+        };
+        result.map_err(GuestProcessCoordinatorError::AuthenticatedProgramLoad)
     }
 
     /// Bind an already verified Program NCA/NPDM/NSO loader result to this
@@ -2149,6 +2248,42 @@ impl GuestProcessSessionCoordinator {
 }
 
 #[cfg(test)]
+mod fallible_box_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn failed_process_record_allocation_returns_before_constructing_the_record() {
+        let constructed = AtomicBool::new(false);
+        let result = try_box_with_allocator(
+            || {
+                constructed.store(true, Ordering::SeqCst);
+                7u64
+            },
+            |_layout| core::ptr::null_mut(),
+        );
+        assert!(result.is_err());
+        assert!(!constructed.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn fallible_process_record_box_owns_and_drops_its_value() {
+        use std::sync::atomic::AtomicUsize;
+        struct DropProbe(&'static AtomicUsize);
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        DROPS.store(0, Ordering::SeqCst);
+        let boxed = try_box(|| DropProbe(&DROPS)).unwrap();
+        drop(boxed);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::guest_process::GuestThreadState;
@@ -3382,6 +3517,65 @@ mod tests {
         assert_eq!(exit.disposition, crate::guest_scheduler::GuestSchedulerDisposition::ProcessStopped);
         assert_eq!(coordinator.thread_resource_snapshot(&process), Ok(GuestThreadResourceSnapshot::default()));
         coordinator.release_process(&mut process).unwrap();
+    }
+
+    #[test]
+    fn managed_process_runtime_is_charged_to_system_core_until_teardown() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let runtime_bytes = core::mem::size_of::<ManagedGuestProcess>() as u64;
+        assert!(runtime_bytes > 0);
+        assert!(runtime_bytes < plan.system_core_bytes);
+
+        let memory = GuestMemory::new_with_pools(
+            (PAGE_SIZE * 4) as u64,
+            pools.clone(),
+        ).unwrap();
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let _token = coordinator.create_process(memory).unwrap();
+        assert_eq!(pools.snapshot().system_core_used_bytes, runtime_bytes);
+
+        drop(coordinator);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
+    #[test]
+    fn process_creation_fails_cleanly_when_system_core_cannot_reserve_runtime_metadata() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES, SYSTEM_CORE_DISCIPLINE_BYTES,
+        };
+
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let runtime_bytes = core::mem::size_of::<ManagedGuestProcess>() as u64;
+        let filler_bytes = SYSTEM_CORE_DISCIPLINE_BYTES - runtime_bytes + 1;
+        let filler = pools.reserve_system_core(filler_bytes).unwrap();
+
+        let memory = GuestMemory::new_with_pools(
+            (PAGE_SIZE * 4) as u64,
+            pools.clone(),
+        ).unwrap();
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        assert!(matches!(
+            coordinator.create_process(memory),
+            Err(GuestProcessCoordinatorError::OutOfResource),
+        ));
+        assert_eq!(pools.snapshot().system_core_used_bytes, filler_bytes);
+
+        drop(filler);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
     }
 
     #[test]
