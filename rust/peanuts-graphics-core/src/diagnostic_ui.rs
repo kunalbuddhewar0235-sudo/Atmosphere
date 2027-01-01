@@ -440,7 +440,6 @@ impl DiagnosticUiModel {
     pub fn folder_picker_open(&self) -> bool { self.folder_picker_open }
     pub fn selected_export_directory(&self) -> &Path { &self.folder_path }
     pub fn folder_path(&self) -> &Path { &self.folder_path }
-    pub fn export_path(&self) -> Option<&str> { self.export_path.as_deref() }
 
     fn touch_revision(&mut self) {
         self.revision = self.revision.saturating_add(1);
