@@ -2607,7 +2607,7 @@ mod android {
                 return Err(VulkanAndroidBootstrapError::NoColorAttachmentUsage);
             }
 
-            let pre_transform = select_surface_pre_transform(
+            let pre_transform = super::select_surface_pre_transform(
                 capabilities.supported_transforms,
                 capabilities.current_transform,
             )
