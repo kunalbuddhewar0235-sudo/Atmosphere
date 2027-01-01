@@ -210,7 +210,7 @@ pub fn abi_self_check() -> bool {
 #[cfg(target_os = "android")]
 mod android {
     use super::{
-        choose_composite_alpha, choose_swapchain_image_count,
+        choose_composite_alpha, choose_surface_pre_transform, choose_swapchain_image_count,
         queue_supports_graphics_compute_present, select_surface_extent,
         select_surface_format, SwapchainInfo,
     };
