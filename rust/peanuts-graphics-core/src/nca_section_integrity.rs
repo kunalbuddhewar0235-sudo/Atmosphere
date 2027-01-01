@@ -662,6 +662,7 @@ mod tests {
             0xC00 + 0x5000,
             |offset, destination| read_memory(&storage, offset, destination),
             false,
+            None,
         );
         assert_eq!(result.error, ERROR_NONE);
         assert_eq!(result.blocks_verified, layout.block_count);
@@ -681,6 +682,7 @@ mod tests {
             0xC00 + 0x5000,
             |offset, destination| read_memory(&storage, offset, destination),
             false,
+            None,
         );
         assert_eq!(master_failure.error, ERROR_MASTER_HASH_MISMATCH);
         assert_eq!(master_failure.blocks_verified, 0);
@@ -693,6 +695,7 @@ mod tests {
             0xC00 + 0x5000,
             |offset, destination| read_memory(&storage, offset, destination),
             false,
+            None,
         );
         assert_eq!(data_failure.error, ERROR_DATA_HASH_MISMATCH);
         assert_eq!(data_failure.mismatch_block_index, 0);
@@ -875,4 +878,73 @@ mod tests {
         assert!(abi_self_check());
         assert_eq!(core::mem::size_of::<NcaSectionIntegrityResultFfi>(), 48);
     }
+
+    #[test]
+    fn pooled_nca_integrity_reserves_and_releases_system_scratch() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+
+        let (header, info, storage, layout) = valid_section_fixture();
+        let section_start = layout.section_offset as usize;
+        let section_end = section_start + 0x5000;
+        let source = SliceSource::new(&storage[section_start..section_end]);
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+
+        let result = verify_nca_section_integrity_from_source_with_memory_pools(
+            &header,
+            info,
+            0xC00 + 0x5000,
+            &source,
+            false,
+            Some(&pools),
+        );
+
+        assert_eq!(result.error, ERROR_NONE);
+        assert_eq!(result.blocks_verified, layout.block_count);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
+    #[test]
+    fn nca_integrity_fails_closed_when_system_scratch_budget_is_exhausted() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES, SYSTEM_CORE_DISCIPLINE_BYTES,
+        };
+
+        let (header, info, storage, layout) = valid_section_fixture();
+        let section_start = layout.section_offset as usize;
+        let section_end = section_start + 0x5000;
+        let source = SliceSource::new(&storage[section_start..section_end]);
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let scratch_bytes = (layout.hash_size + layout.block_size + 128) as u64;
+        let filler_bytes = SYSTEM_CORE_DISCIPLINE_BYTES - scratch_bytes + 1;
+        let filler = pools.reserve_system_core(filler_bytes).unwrap();
+
+        let result = verify_nca_section_integrity_from_source_with_memory_pools(
+            &header,
+            info,
+            0xC00 + 0x5000,
+            &source,
+            false,
+            Some(&pools),
+        );
+
+        assert_eq!(result.error, ERROR_SYSTEM_MEMORY_BUDGET_EXCEEDED);
+        assert_eq!(result.blocks_verified, 0);
+        assert_eq!(pools.snapshot().system_core_used_bytes, filler_bytes);
+
+        drop(filler);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
 }
