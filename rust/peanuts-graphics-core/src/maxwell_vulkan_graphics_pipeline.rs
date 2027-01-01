@@ -23,8 +23,8 @@
 //! offscreen Vulkan color attachment and native guest-buffer upload/writeback.
 //! General control flow, filtered sampler instructions, block-linear/array
 //! render targets, MRT, depth/stencil, constant-color and dual-source blending,
-//! color-write masks, and full Maxwell viewport/scissor translation remain
-//! unsupported and must fail closed.
+//! and full Maxwell viewport/scissor translation remain unsupported and must
+//! fail closed.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_blend_state::{
@@ -1103,8 +1103,8 @@ pub fn compute_pipeline_cache_key(
     )
 }
 
-/// Pipeline keys include all six translated blend factors/operations and the
-/// enable bit so changing guest blend state cannot reuse a stale pipeline.
+/// Pipeline keys include translated blend factors, operations, enablement and
+/// the component write mask so changed guest state cannot reuse a stale pipeline.
 pub fn compute_pipeline_cache_key_with_blend(
     compatibility_key: u64,
     color_format: vk::Format,
@@ -3552,6 +3552,40 @@ mod tests {
             base,
             compute_pipeline_cache_key(42, vk::Format::B8G8R8A8_UNORM, [1; 32], [9; 32])
         );
+    }
+
+    #[test]
+    fn pipeline_cache_key_changes_for_blend_equations_and_component_masks() {
+        let disabled = GuestColorBlendAttachment::disabled();
+        let enabled = GuestColorBlendAttachment {
+            enabled: true,
+            source_color: vk::BlendFactor::SRC_ALPHA,
+            destination_color: vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+            color_operation: vk::BlendOp::ADD,
+            source_alpha: vk::BlendFactor::ONE,
+            destination_alpha: vk::BlendFactor::ZERO,
+            alpha_operation: vk::BlendOp::ADD,
+            write_mask: vk::ColorComponentFlags::RGBA,
+        };
+        let base = compute_pipeline_cache_key_with_blend(
+            42, vk::Format::R8G8B8A8_UNORM, [1; 32], [2; 32], disabled,
+        );
+        let blended = compute_pipeline_cache_key_with_blend(
+            42, vk::Format::R8G8B8A8_UNORM, [1; 32], [2; 32], enabled,
+        );
+        let masked = compute_pipeline_cache_key_with_blend(
+            42,
+            vk::Format::R8G8B8A8_UNORM,
+            [1; 32],
+            [2; 32],
+            GuestColorBlendAttachment {
+                write_mask: vk::ColorComponentFlags::R | vk::ColorComponentFlags::B,
+                ..disabled
+            },
+        );
+        assert_ne!(base, blended);
+        assert_ne!(base, masked);
+        assert_ne!(blended, masked);
     }
 
     #[test]
