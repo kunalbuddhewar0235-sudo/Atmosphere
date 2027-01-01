@@ -59,9 +59,9 @@ fn decode_operation(raw: u32) -> Result<vk::LogicOp, MaxwellLogicOpStateError> {
 
 /// Decode the two B197 methods captured by `maxwell_render_state.rs`.
 ///
-/// Unwritten enable means disabled; an unwritten operation while enabled uses
-/// Maxwell's reset operation (CLEAR). An operation register is ignored when
-/// the logic-op unit is disabled.
+/// Unwritten enable means disabled; an unwritten operation while enabled
+/// follows Maxwell emulator fallback behavior (NO_OP). An operation register
+/// is ignored when the logic-op unit is disabled.
 pub fn decode_guest_logic_op(
     snapshot: &MaxwellRenderStateSnapshot,
 ) -> Result<GuestLogicOpState, MaxwellLogicOpStateError> {
@@ -74,7 +74,7 @@ pub fn decode_guest_logic_op(
     }
 
     let operation = if snapshot.logic_op.operation.valid == 0 {
-        0x1500
+        0x1505
     } else {
         snapshot.logic_op.operation.raw
     };
@@ -162,14 +162,14 @@ mod tests {
     }
 
     #[test]
-    fn enabled_logic_op_defaults_to_maxwell_clear_operation() {
+    fn enabled_logic_op_defaults_to_maxwell_no_op_fallback() {
         let mut snapshot = MaxwellRenderStateSnapshot::default();
         snapshot.logic_op.enable = value(1);
         assert_eq!(
             decode_guest_logic_op(&snapshot),
             Ok(GuestLogicOpState {
                 enabled: true,
-                operation: vk::LogicOp::CLEAR,
+                operation: vk::LogicOp::NO_OP,
             }),
         );
     }
