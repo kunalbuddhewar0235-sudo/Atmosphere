@@ -2512,8 +2512,8 @@ pub fn android_main(app: AndroidApp) {
                                             swapchain.pre_transform,
                                             if swapchain.current_transform != swapchain.pre_transform {
                                                 " (Android compositor handles display rotation)"
-                                            } else if swapchain.current_transform != swapchain.pre_transform {
-                                                " (Android compositor handles display rotation)"
+                                            } else if swapchain.application_pre_rotation_required {
+                                                " (identity transform unavailable; app-side rotation required)"
                                             } else {
                                                 ""
                                             }

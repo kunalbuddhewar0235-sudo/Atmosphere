@@ -154,6 +154,8 @@ pub struct SwapchainInfo {
     pub current_transform: vk::SurfaceTransformFlagsKHR,
     /// Transform selected for the swapchain. IDENTITY delegates rotation to Android.
     pub pre_transform: vk::SurfaceTransformFlagsKHR,
+    /// True when the surface requires the application to pre-rotate its rendering.
+    pub application_pre_rotation_required: bool,
     pub image_count: u32,
     pub present_mode: vk::PresentModeKHR,
 }
@@ -2869,6 +2871,9 @@ mod android {
                 extent,
                 current_transform: capabilities.current_transform,
                 pre_transform,
+                application_pre_rotation_required: pre_transform == capabilities.current_transform
+                    && capabilities.current_transform
+                        != vk::SurfaceTransformFlagsKHR::IDENTITY,
                 image_count: images.len() as u32,
                 present_mode: vk::PresentModeKHR::FIFO,
             };
