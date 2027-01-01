@@ -1241,6 +1241,7 @@ impl AuthenticatedTitleRuntime {
             add_on_refs.push(source);
         }
 
+        let filesystem_index = config.filesystem_index;
         let (mut runtime, resolved) = Self::load_from_content_package_set(
             &base_source,
             &update_refs,
@@ -1249,25 +1250,91 @@ impl AuthenticatedTitleRuntime {
             title_keys_contents,
             config,
         )?;
-        runtime.retained_base_package = Some(base_source);
-        runtime.retained_update_packages = update_sources;
-        runtime.retained_add_on_packages = add_on_sources;
+
+        // Select RomFS strictly from authenticated CNMT Data records. The
+        // Program NCA is never guessed to be a filesystem container.
+        let base_cnmt = discover_verified_cnmt_from_package_source(
+            &base_source, prod_keys_contents, title_keys_contents, filesystem_index,
+        )?;
+        let base_romfs_content_id = select_authenticated_romfs_data_content_id(
+            &base_source, &base_cnmt, prod_keys_contents, title_keys_contents, filesystem_index,
+        )?;
+
+        let selected_update = if let Some(index) = resolved.update_package_index {
+            let update_source = update_sources.get(index)
+                .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
+            let update_cnmt = discover_verified_cnmt_from_package_source(
+                update_source, prod_keys_contents, title_keys_contents, filesystem_index,
+            )?;
+            let update_content_id = select_authenticated_romfs_data_content_id(
+                update_source, &update_cnmt, prod_keys_contents, title_keys_contents,
+                filesystem_index,
+            )?;
+            update_content_id.map(|content_id| (index, content_id))
+        } else {
+            None
+        };
+
+        let retained_base = std::sync::Arc::new(base_source);
+        let mut retained_updates = Vec::new();
+        retained_updates.try_reserve_exact(update_sources.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::Memory(MemoryError::AllocationFailure))?;
+        for source in update_sources {
+            retained_updates.push(std::sync::Arc::new(source));
+        }
+        let mut retained_add_ons = Vec::new();
+        retained_add_ons.try_reserve_exact(add_on_sources.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::Memory(MemoryError::AllocationFailure))?;
+        for source in add_on_sources {
+            retained_add_ons.push(std::sync::Arc::new(source));
+        }
+
+        if let Some(base_content_id) = base_romfs_content_id {
+            let (update_source, update_content_id) = match selected_update {
+                Some((index, content_id)) => (
+                    Some(retained_updates.get(index)
+                        .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?.clone()),
+                    Some(content_id),
+                ),
+                None => (None, None),
+            };
+            let prod_keys = copy_retained_fsp_key_bytes(prod_keys_contents)?;
+            let title_keys = title_keys_contents
+                .map(copy_retained_fsp_key_bytes)
+                .transpose()?;
+            let backend: std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend> =
+                std::sync::Arc::new(AuthenticatedTitleRomFsBackend {
+                    base_source: retained_base.clone(),
+                    update_source,
+                    base_content_id,
+                    update_content_id,
+                    prod_keys,
+                    title_keys,
+                    filesystem_index,
+                });
+            runtime.coordinator.mount_read_only_fsp_filesystem(&runtime.token, backend.clone())?;
+            runtime.authenticated_fsp_backend = Some(backend);
+        }
+
+        runtime.retained_base_package = Some(retained_base);
+        runtime.retained_update_packages = retained_updates;
+        runtime.retained_add_on_packages = retained_add_ons;
         Ok((runtime, resolved))
     }
 
     /// The authenticated base source for the active title.
     pub fn retained_base_package_source(&self) -> Option<&dyn ReadAt> {
-        self.retained_base_package.as_ref().map(|source| source as &dyn ReadAt)
+        self.retained_base_package.as_ref().map(|source| source.as_ref() as &dyn ReadAt)
     }
 
     /// Authenticated update source by the original input-order index.
     pub fn retained_update_package_source(&self, index: usize) -> Option<&dyn ReadAt> {
-        self.retained_update_packages.get(index).map(|source| source as &dyn ReadAt)
+        self.retained_update_packages.get(index).map(|source| source.as_ref() as &dyn ReadAt)
     }
 
     /// Authenticated add-on source by the original input-order index.
     pub fn retained_add_on_package_source(&self, index: usize) -> Option<&dyn ReadAt> {
-        self.retained_add_on_packages.get(index).map(|source| source as &dyn ReadAt)
+        self.retained_add_on_packages.get(index).map(|source| source.as_ref() as &dyn ReadAt)
     }
 
     /// Mount an explicitly authenticated immutable RomFS backend into this title's
