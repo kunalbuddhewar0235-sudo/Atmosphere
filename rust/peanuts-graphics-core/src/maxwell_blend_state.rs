@@ -1,0 +1,387 @@
+//! B197 per-render-target blend-state decoding for the bounded Vulkan path.
+//!
+//! This module translates only blend operations and factors whose semantics
+//! are represented directly by Vulkan. Constant blend colors and dual-source
+//! factors remain rejected until their guest state and shader outputs are
+//! captured and translated. Unknown values never silently become defaults.
+
+use crate::maxwell_render_state::{MaxwellRenderStateSnapshot, RawBlendTargetState, RawMethodValue};
+use ash::vk;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaxwellBlendStateError {
+    InvalidBlendEnable { target: u8, raw: u32 },
+    UnsupportedBlendTarget(u8),
+    MissingRegister(&'static str),
+    InvalidSeparateAlpha(u32),
+    UnsupportedBlendOperation { field: &'static str, raw: u32 },
+    UnsupportedBlendFactor { field: &'static str, raw: u32 },
+    IllegalBlendFactorUse { field: &'static str, raw: u32 },
+}
+
+/// One Vulkan color attachment's translated B197 blend state.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuestColorBlendAttachment {
+    pub enabled: bool,
+    pub source_color: vk::BlendFactor,
+    pub destination_color: vk::BlendFactor,
+    pub color_operation: vk::BlendOp,
+    pub source_alpha: vk::BlendFactor,
+    pub destination_alpha: vk::BlendFactor,
+    pub alpha_operation: vk::BlendOp,
+}
+
+impl GuestColorBlendAttachment {
+    pub const fn disabled() -> Self {
+        Self {
+            enabled: false,
+            source_color: vk::BlendFactor::ONE,
+            destination_color: vk::BlendFactor::ZERO,
+            color_operation: vk::BlendOp::ADD,
+            source_alpha: vk::BlendFactor::ONE,
+            destination_alpha: vk::BlendFactor::ZERO,
+            alpha_operation: vk::BlendOp::ADD,
+        }
+    }
+
+    pub fn to_vulkan(self) -> vk::PipelineColorBlendAttachmentState {
+        vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(self.enabled)
+            .src_color_blend_factor(self.source_color)
+            .dst_color_blend_factor(self.destination_color)
+            .color_blend_op(self.color_operation)
+            .src_alpha_blend_factor(self.source_alpha)
+            .dst_alpha_blend_factor(self.destination_alpha)
+            .alpha_blend_op(self.alpha_operation)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+    }
+
+    /// Stable words included in the Vulkan pipeline-cache key.
+    pub fn cache_key_words(self) -> [u32; 7] {
+        [
+            u32::from(self.enabled),
+            self.source_color.as_raw() as u32,
+            self.destination_color.as_raw() as u32,
+            self.color_operation.as_raw() as u32,
+            self.source_alpha.as_raw() as u32,
+            self.destination_alpha.as_raw() as u32,
+            self.alpha_operation.as_raw() as u32,
+        ]
+    }
+}
+
+fn required(value: RawMethodValue, name: &'static str) -> Result<u32, MaxwellBlendStateError> {
+    if value.valid == 0 {
+        return Err(MaxwellBlendStateError::MissingRegister(name));
+    }
+    Ok(value.raw)
+}
+
+fn decode_operation(
+    raw: u32,
+    field: &'static str,
+) -> Result<vk::BlendOp, MaxwellBlendStateError> {
+    // B197 exposes both the OpenGL enum values and the compact D3D aliases.
+    let operation = match raw {
+        0x0000_8006 | 0x0000_0001 => vk::BlendOp::ADD,
+        0x0000_800a | 0x0000_0002 => vk::BlendOp::SUBTRACT,
+        0x0000_800b | 0x0000_0003 => vk::BlendOp::REVERSE_SUBTRACT,
+        0x0000_8007 | 0x0000_0004 => vk::BlendOp::MIN,
+        0x0000_8008 | 0x0000_0005 => vk::BlendOp::MAX,
+        other => {
+            return Err(MaxwellBlendStateError::UnsupportedBlendOperation {
+                field,
+                raw: other,
+            });
+        }
+    };
+    Ok(operation)
+}
+
+fn decode_factor(
+    raw: u32,
+    field: &'static str,
+    source_factor: bool,
+) -> Result<vk::BlendFactor, MaxwellBlendStateError> {
+    // OpenGL-style B197 factors.
+    let factor = match raw {
+        0x0000_4000 | 0x0000_0001 => vk::BlendFactor::ZERO,
+        0x0000_4001 | 0x0000_0002 => vk::BlendFactor::ONE,
+        0x0000_4300 | 0x0000_0003 => vk::BlendFactor::SRC_COLOR,
+        0x0000_4301 | 0x0000_0004 => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
+        0x0000_4302 | 0x0000_0005 => vk::BlendFactor::SRC_ALPHA,
+        0x0000_4303 | 0x0000_0006 => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+        0x0000_4304 | 0x0000_0007 => vk::BlendFactor::DST_ALPHA,
+        0x0000_4305 | 0x0000_0008 => vk::BlendFactor::ONE_MINUS_DST_ALPHA,
+        0x0000_4306 | 0x0000_0009 => vk::BlendFactor::DST_COLOR,
+        0x0000_4307 | 0x0000_000a => vk::BlendFactor::ONE_MINUS_DST_COLOR,
+        0x0000_4308 | 0x0000_000b if source_factor => {
+            vk::BlendFactor::SRC_ALPHA_SATURATE
+        }
+        0x0000_4308 | 0x0000_000b => {
+            return Err(MaxwellBlendStateError::IllegalBlendFactorUse { field, raw });
+        }
+        // Constant-color/constant-alpha factors need the guest blend-color
+        // register captured and included in dynamic/pipeline state.
+        0x0000_c001..=0x0000_c004 | 0x0000_000e..=0x0000_000f => {
+            return Err(MaxwellBlendStateError::UnsupportedBlendFactor { field, raw });
+        }
+        // Dual-source factors need a second fragment output, which this
+        // single-output pipeline deliberately rejects.
+        0x0000_c900..=0x0000_c903 | 0x0000_0010..=0x0000_0013 => {
+            return Err(MaxwellBlendStateError::UnsupportedBlendFactor { field, raw });
+        }
+        other => {
+            return Err(MaxwellBlendStateError::UnsupportedBlendFactor {
+                field,
+                raw: other,
+            });
+        }
+    };
+    Ok(factor)
+}
+
+fn decode_enabled_target(
+    target: &RawBlendTargetState,
+) -> Result<GuestColorBlendAttachment, MaxwellBlendStateError> {
+    let separate_alpha = required(target.separate_alpha, "separate_alpha")?;
+    if separate_alpha > 1 {
+        return Err(MaxwellBlendStateError::InvalidSeparateAlpha(separate_alpha));
+    }
+
+    let color_operation = decode_operation(
+        required(target.color_operation, "color_operation")?,
+        "color_operation",
+    )?;
+    let source_color = decode_factor(
+        required(target.color_source_factor, "color_source_factor")?,
+        "color_source_factor",
+        true,
+    )?;
+    let destination_color = decode_factor(
+        required(target.color_destination_factor, "color_destination_factor")?,
+        "color_destination_factor",
+        false,
+    )?;
+
+    let (alpha_operation, source_alpha, destination_alpha) = if separate_alpha == 1 {
+        (
+            decode_operation(
+                required(target.alpha_operation, "alpha_operation")?,
+                "alpha_operation",
+            )?,
+            decode_factor(
+                required(target.alpha_source_factor, "alpha_source_factor")?,
+                "alpha_source_factor",
+                true,
+            )?,
+            decode_factor(
+                required(target.alpha_destination_factor, "alpha_destination_factor")?,
+                "alpha_destination_factor",
+                false,
+            )?,
+        )
+    } else {
+        // With separate-alpha disabled, B197 uses the color equation/factors
+        // for alpha as well.
+        (color_operation, source_color, destination_color)
+    };
+
+    Ok(GuestColorBlendAttachment {
+        enabled: true,
+        source_color,
+        destination_color,
+        color_operation,
+        source_alpha,
+        destination_alpha,
+        alpha_operation,
+    })
+}
+
+/// Translate the currently supported B197 blending state for RT0.
+///
+/// The live renderer has one color attachment. A blend-enabled RT1..RT7 is
+/// rejected rather than silently applying a blend state to the wrong target.
+/// Unwritten enable registers retain the hardware's disabled-state behaviour;
+/// when RT0 blending is enabled, every register needed by its selected mode
+/// must have been captured explicitly.
+pub fn decode_guest_blend_attachment(
+    snapshot: &MaxwellRenderStateSnapshot,
+) -> Result<GuestColorBlendAttachment, MaxwellBlendStateError> {
+    for (index, target) in snapshot.blend_targets.iter().enumerate() {
+        if target.enable.valid == 0 {
+            continue;
+        }
+        if target.enable.raw > 1 {
+            return Err(MaxwellBlendStateError::InvalidBlendEnable {
+                target: index as u8,
+                raw: target.enable.raw,
+            });
+        }
+        if index != 0 && target.enable.raw == 1 {
+            return Err(MaxwellBlendStateError::UnsupportedBlendTarget(index as u8));
+        }
+    }
+
+    let target = &snapshot.blend_targets[0];
+    if target.enable.valid == 0 || target.enable.raw == 0 {
+        return Ok(GuestColorBlendAttachment::disabled());
+    }
+    decode_enabled_target(target)
+}
+
+pub fn abi_self_check() -> bool {
+    GuestColorBlendAttachment::disabled().cache_key_words()[0] == 0
+        && core::mem::size_of::<GuestColorBlendAttachment>() <= 32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value(raw: u32) -> RawMethodValue {
+        RawMethodValue { raw, valid: 1 }
+    }
+
+    fn rgba8_blending_snapshot() -> MaxwellRenderStateSnapshot {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        snapshot.blend_targets[0] = RawBlendTargetState {
+            enable: value(1),
+            separate_alpha: value(1),
+            color_operation: value(0x8006),
+            color_source_factor: value(0x4302),
+            color_destination_factor: value(0x4303),
+            alpha_operation: value(0x8006),
+            alpha_source_factor: value(0x4001),
+            alpha_destination_factor: value(0x4000),
+        };
+        snapshot
+    }
+
+    #[test]
+    fn disabled_blending_does_not_require_unused_factor_registers() {
+        let snapshot = MaxwellRenderStateSnapshot::default();
+        let state = decode_guest_blend_attachment(&snapshot).expect("disabled by default");
+        assert!(!state.enabled);
+        assert_eq!(state.to_vulkan().blend_enable, false);
+    }
+
+    #[test]
+    fn translates_separate_color_and_alpha_equations() {
+        let state = decode_guest_blend_attachment(&rgba8_blending_snapshot())
+            .expect("known B197 blend values");
+        assert!(state.enabled);
+        assert_eq!(state.source_color, vk::BlendFactor::SRC_ALPHA);
+        assert_eq!(state.destination_color, vk::BlendFactor::ONE_MINUS_SRC_ALPHA);
+        assert_eq!(state.color_operation, vk::BlendOp::ADD);
+        assert_eq!(state.source_alpha, vk::BlendFactor::ONE);
+        assert_eq!(state.destination_alpha, vk::BlendFactor::ZERO);
+        assert_eq!(state.alpha_operation, vk::BlendOp::ADD);
+        assert!(state.to_vulkan().blend_enable);
+    }
+
+    #[test]
+    fn reuses_color_equation_when_separate_alpha_is_disabled() {
+        let mut snapshot = rgba8_blending_snapshot();
+        snapshot.blend_targets[0].separate_alpha = value(0);
+        snapshot.blend_targets[0].alpha_operation = RawMethodValue::default();
+        snapshot.blend_targets[0].alpha_source_factor = RawMethodValue::default();
+        snapshot.blend_targets[0].alpha_destination_factor = RawMethodValue::default();
+        let state = decode_guest_blend_attachment(&snapshot).expect("shared color/alpha equation");
+        assert_eq!(state.alpha_operation, state.color_operation);
+        assert_eq!(state.source_alpha, state.source_color);
+        assert_eq!(state.destination_alpha, state.destination_color);
+    }
+
+    #[test]
+    fn translates_d3d_aliases_and_min_max_operations() {
+        let mut snapshot = rgba8_blending_snapshot();
+        snapshot.blend_targets[0].color_operation = value(4);
+        snapshot.blend_targets[0].color_source_factor = value(5);
+        snapshot.blend_targets[0].color_destination_factor = value(1);
+        snapshot.blend_targets[0].alpha_operation = value(5);
+        snapshot.blend_targets[0].alpha_source_factor = value(2);
+        snapshot.blend_targets[0].alpha_destination_factor = value(1);
+        let state = decode_guest_blend_attachment(&snapshot).expect("D3D aliases");
+        assert_eq!(state.color_operation, vk::BlendOp::MIN);
+        assert_eq!(state.source_color, vk::BlendFactor::SRC_ALPHA);
+        assert_eq!(state.alpha_operation, vk::BlendOp::MAX);
+        assert_eq!(state.source_alpha, vk::BlendFactor::ONE);
+    }
+
+    #[test]
+    fn rejects_constant_and_dual_source_factors_until_their_state_is_implemented() {
+        let mut snapshot = rgba8_blending_snapshot();
+        snapshot.blend_targets[0].color_source_factor = value(0xc001);
+        assert_eq!(
+            decode_guest_blend_attachment(&snapshot),
+            Err(MaxwellBlendStateError::UnsupportedBlendFactor {
+                field: "color_source_factor",
+                raw: 0xc001,
+            }),
+        );
+
+        snapshot.blend_targets[0].color_source_factor = value(0xc900);
+        assert_eq!(
+            decode_guest_blend_attachment(&snapshot),
+            Err(MaxwellBlendStateError::UnsupportedBlendFactor {
+                field: "color_source_factor",
+                raw: 0xc900,
+            }),
+        );
+    }
+
+    #[test]
+    fn rejects_destination_alpha_saturate_and_unknown_operations() {
+        let mut snapshot = rgba8_blending_snapshot();
+        snapshot.blend_targets[0].color_destination_factor = value(0x4308);
+        assert_eq!(
+            decode_guest_blend_attachment(&snapshot),
+            Err(MaxwellBlendStateError::IllegalBlendFactorUse {
+                field: "color_destination_factor",
+                raw: 0x4308,
+            }),
+        );
+
+        snapshot.blend_targets[0].color_destination_factor = value(0x4303);
+        snapshot.blend_targets[0].alpha_operation = value(0xdead);
+        assert_eq!(
+            decode_guest_blend_attachment(&snapshot),
+            Err(MaxwellBlendStateError::UnsupportedBlendOperation {
+                field: "alpha_operation",
+                raw: 0xdead,
+            }),
+        );
+    }
+
+    #[test]
+    fn rejects_missing_fields_malformed_flags_and_other_blend_attachments() {
+        let mut snapshot = rgba8_blending_snapshot();
+        snapshot.blend_targets[0].separate_alpha.valid = 0;
+        assert_eq!(
+            decode_guest_blend_attachment(&snapshot),
+            Err(MaxwellBlendStateError::MissingRegister("separate_alpha")),
+        );
+
+        snapshot = rgba8_blending_snapshot();
+        snapshot.blend_targets[0].separate_alpha = value(2);
+        assert_eq!(
+            decode_guest_blend_attachment(&snapshot),
+            Err(MaxwellBlendStateError::InvalidSeparateAlpha(2)),
+        );
+
+        snapshot = rgba8_blending_snapshot();
+        snapshot.blend_targets[0].enable = value(2);
+        assert_eq!(
+            decode_guest_blend_attachment(&snapshot),
+            Err(MaxwellBlendStateError::InvalidBlendEnable { target: 0, raw: 2 }),
+        );
+
+        snapshot = rgba8_blending_snapshot();
+        snapshot.blend_targets[1].enable = value(1);
+        assert_eq!(
+            decode_guest_blend_attachment(&snapshot),
+            Err(MaxwellBlendStateError::UnsupportedBlendTarget(1)),
+        );
+    }
+}
