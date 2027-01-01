@@ -3521,8 +3521,7 @@ mod tests {
             (PAGE_SIZE * 4) as u64,
             pools.clone(),
         ).unwrap();
-        let coordinator = GuestProcessSessionCoordinator::new();
-        let mut coordinator = coordinator;
+        let mut coordinator = GuestProcessSessionCoordinator::new();
         let _token = coordinator.create_process(memory).unwrap();
         assert_eq!(pools.snapshot().system_core_used_bytes, runtime_bytes);
 
