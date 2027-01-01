@@ -40,6 +40,12 @@ pub enum MetadataNcaDiscoveryError {
     NoNcaCandidates,
     TooManyNcaCandidates,
     NoAuthenticatedMetadataNca {
+        /// Number of parsed package entries in the PFS0 archive or XCI secure partition.
+        package_entry_count: usize,
+        /// Number of entries whose filename ends in .nca, case-insensitively.
+        nca_named_entry_count: usize,
+        /// NCA-suffixed entries excluded by the strict canonical lower-case content-ID rule.
+        noncanonical_nca_name_count: usize,
         candidates_scanned: usize,
         first_header_error: Option<NcaFilesystemOpenError>,
         /// Decrypted structural header data for successfully parsed candidates.
@@ -88,6 +94,11 @@ fn candidate_header_summary(
     })
 }
 
+fn has_nca_extension(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".nca")
+}
+
 fn nca_content_type_label(content_type: u8) -> &'static str {
     match content_type {
         0 => "Program",
@@ -107,6 +118,9 @@ impl MetadataNcaDiscoveryError {
     pub fn diagnostic_summary(&self) -> String {
         match self {
             Self::NoAuthenticatedMetadataNca {
+                package_entry_count,
+                nca_named_entry_count,
+                noncanonical_nca_name_count,
                 candidates_scanned,
                 first_header_error,
                 candidate_headers,
@@ -114,17 +128,16 @@ impl MetadataNcaDiscoveryError {
                 let header_error = first_header_error.as_ref()
                     .map_or_else(|| "none".to_owned(), |error| format!("{error:?}"));
                 let mut summary = format!(
-                    "META_NCA_NOT_FOUND:n={candidates_scanned}:hdr={header_error}"
+                    "META_NCA_NOT_FOUND:e={package_entry_count}:nca={nca_named_entry_count}:noncanonical={noncanonical_nca_name_count}:scanned={candidates_scanned}:hdr={header_error}"
                 );
                 for candidate in candidate_headers.iter().take(4) {
                     let content_id_prefix = candidate.entry_name.get(..8).unwrap_or("unknown");
                     use std::fmt::Write as _;
                     let _ = write!(
                         &mut summary,
-                        ";{content_id_prefix}:{}:v{}:p{:016x}:k{}:fs{}:hv{}",
+                        ";{content_id_prefix}:{}:v{}k{}:fs{}/hv{}",
                         nca_content_type_label(candidate.content_type),
                         candidate.format_version,
-                        candidate.program_id,
                         candidate.proper_key_generation,
                         candidate.section_count,
                         candidate.section_header_hashes_verified,
@@ -198,13 +211,23 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
         None => Pfs0Archive::parse(source),
     }
     .map_err(MetadataNcaDiscoveryError::Pfs0)?;
+    let package_entry_count = package.entries().len();
+    let mut nca_named_entry_count = 0usize;
+    let mut noncanonical_nca_name_count = 0usize;
     let mut candidates_scanned = 0usize;
     let mut first_header_error = None;
     let mut candidate_headers = Vec::new();
     let mut selected: Option<VerifiedCnmt> = None;
 
     for entry in package.entries() {
+        let has_nca_name = has_nca_extension(&entry.name);
+        if has_nca_name {
+            nca_named_entry_count += 1;
+        }
         if !is_canonical_nca_entry_name(&entry.name) {
+            if has_nca_name {
+                noncanonical_nca_name_count += 1;
+            }
             continue;
         }
         if candidates_scanned == MAXIMUM_METADATA_NCA_CANDIDATES {
@@ -266,10 +289,13 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
         selected = Some(cnmt);
     }
 
-    if candidates_scanned == 0 {
+    if candidates_scanned == 0 && nca_named_entry_count == 0 {
         return Err(MetadataNcaDiscoveryError::NoNcaCandidates);
     }
     selected.ok_or(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
+        package_entry_count,
+        nca_named_entry_count,
+        noncanonical_nca_name_count,
         candidates_scanned,
         first_header_error,
         candidate_headers,
@@ -320,13 +346,23 @@ fn discover_verified_cnmt_from_xci_package_inner(
     memory_pools: Option<&GuestMemoryPools>,
 ) -> Result<VerifiedCnmt, MetadataNcaDiscoveryError> {
     let inspection = XciReader::parse(source).map_err(MetadataNcaDiscoveryError::Xci)?;
+    let package_entry_count = inspection.secure_entries.len();
+    let mut nca_named_entry_count = 0usize;
+    let mut noncanonical_nca_name_count = 0usize;
     let mut candidates_scanned = 0usize;
     let mut first_header_error = None;
     let mut candidate_headers = Vec::new();
     let mut selected: Option<VerifiedCnmt> = None;
 
     for entry in &inspection.secure_entries {
+        let has_nca_name = has_nca_extension(&entry.name);
+        if has_nca_name {
+            nca_named_entry_count += 1;
+        }
         if !is_canonical_nca_entry_name(&entry.name) {
+            if has_nca_name {
+                noncanonical_nca_name_count += 1;
+            }
             continue;
         }
         if candidates_scanned == MAXIMUM_METADATA_NCA_CANDIDATES {
@@ -388,10 +424,13 @@ fn discover_verified_cnmt_from_xci_package_inner(
         selected = Some(cnmt);
     }
 
-    if candidates_scanned == 0 {
+    if candidates_scanned == 0 && nca_named_entry_count == 0 {
         return Err(MetadataNcaDiscoveryError::NoNcaCandidates);
     }
     selected.ok_or(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
+        package_entry_count,
+        nca_named_entry_count,
+        noncanonical_nca_name_count,
         candidates_scanned,
         first_header_error,
         candidate_headers,
@@ -478,16 +517,30 @@ mod tests {
     }
 
     #[test]
-    fn rejects_noncanonical_uppercase_nca_names_as_candidates() {
-        let bytes = make_pfs0(&[(
-            "00112233445566778899AABBCCDDEEFF.nca",
-            b"not an NCA image",
-        )]);
+    fn reports_but_never_trusts_noncanonical_uppercase_nca_names() {
+        let bytes = make_pfs0(&[
+            ("readme.txt", b"package metadata"),
+            ("00112233445566778899AABBCCDDEEFF.nca", b"not an NCA image"),
+        ]);
         let source = SliceSource::new(&bytes);
-        assert_eq!(
-            discover_verified_cnmt_from_pfs0_package(&source, b"", None, 0),
-            Err(MetadataNcaDiscoveryError::NoNcaCandidates)
-        );
+        match discover_verified_cnmt_from_pfs0_package(&source, b"", None, 0) {
+            Err(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
+                package_entry_count,
+                nca_named_entry_count,
+                noncanonical_nca_name_count,
+                candidates_scanned,
+                first_header_error,
+                candidate_headers,
+            }) => {
+                assert_eq!(package_entry_count, 2);
+                assert_eq!(nca_named_entry_count, 1);
+                assert_eq!(noncanonical_nca_name_count, 1);
+                assert_eq!(candidates_scanned, 0);
+                assert!(first_header_error.is_none());
+                assert!(candidate_headers.is_empty());
+            }
+            other => panic!("unexpected discovery result: {other:?}"),
+        }
     }
 
     #[test]
