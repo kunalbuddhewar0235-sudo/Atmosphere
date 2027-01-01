@@ -162,6 +162,39 @@ impl MetadataNcaDiscoveryError {
                 }
                 summary
             }
+            Self::NcaFilesystem(NcaFilesystemOpenError::SectionIntegrityFailure {
+                cause: NcaFsHeaderError::IntegrityVerificationFailed {
+                    error_code,
+                    error_name,
+                    blocks_verified,
+                    mismatch_block_index,
+                    failing_block_offset_bytes,
+                    section_start_sector,
+                    section_end_sector,
+                    section_offset_bytes,
+                    data_offset_bytes,
+                    data_size_bytes,
+                    hash_block_size,
+                    hash_region_offset,
+                    hash_region_size,
+                    data_region_offset,
+                    data_region_size,
+                    encryption_type,
+                },
+                filesystem_index,
+                key_generation,
+                key_generation2,
+                proper_key_generation,
+                key_index,
+                has_rights_id,
+                key_source,
+                aes_ctr_upper_iv,
+            }) => format!(
+                "NCA_FS_INTEGRITY_FAIL:code={error_code}:{error_name}:verified={blocks_verified}:block={}:offset={}:section={section_start_sector}-{section_end_sector}@{section_offset_bytes}:data={data_offset_bytes}+{data_size_bytes}:block_size={hash_block_size}:hash={hash_region_offset}+{hash_region_size}:data_region={data_region_offset}+{data_region_size}:enc={encryption_type:?}:fs={filesystem_index}:src={key_source}:kg={key_generation}/{key_generation2}/{proper_key_generation}:ki={key_index}:rid={}:iv={aes_ctr_upper_iv:016x}",
+                mismatch_block_index.map_or_else(|| "none".to_owned(), |value| value.to_string()),
+                failing_block_offset_bytes.map_or_else(|| "none".to_owned(), |value| value.to_string()),
+                u8::from(has_rights_id),
+            ),
             Self::NcaFilesystem(NcaFilesystemOpenError::FileSystemHeader(
                 NcaFsHeaderError::IntegrityVerificationFailed {
                     error_code,
@@ -557,6 +590,49 @@ mod tests {
         assert!(summary.contains("enc=AesCtr"));
         assert!(summary.contains("section=6-46@3072"));
         assert!(summary.contains("offset=none"));
+    }
+
+    #[test]
+    fn section_integrity_summary_includes_non_secret_ctr_context() {
+        let error = MetadataNcaDiscoveryError::NcaFilesystem(
+            NcaFilesystemOpenError::SectionIntegrityFailure {
+                cause: NcaFsHeaderError::IntegrityVerificationFailed {
+                    error_code: 19,
+                    error_name: "MASTER_HASH_MISMATCH",
+                    blocks_verified: 0,
+                    mismatch_block_index: None,
+                    failing_block_offset_bytes: None,
+                    section_start_sector: 6,
+                    section_end_sector: 7,
+                    section_offset_bytes: 0xC00,
+                    data_offset_bytes: 0xC20,
+                    data_size_bytes: 0x190,
+                    hash_block_size: 0x1000,
+                    hash_region_offset: 0,
+                    hash_region_size: 0x20,
+                    data_region_offset: 0x20,
+                    data_region_size: 0x190,
+                    encryption_type: NcaEncryptionType::AesCtr,
+                },
+                filesystem_index: 0,
+                key_generation: 0,
+                key_generation2: 0,
+                proper_key_generation: 0,
+                key_index: 0,
+                has_rights_id: false,
+                key_source: "prod.keys-key-area",
+                aes_ctr_upper_iv: 0x1122334455667788,
+            },
+        );
+
+        let summary = error.diagnostic_summary();
+        assert!(summary.len() <= 384, "summary exceeds Android log bound: {}", summary.len());
+        assert!(summary.contains("MASTER_HASH_MISMATCH"));
+        assert!(summary.contains("src=prod.keys-key-area"));
+        assert!(summary.contains("kg=0/0/0"));
+        assert!(summary.contains("ki=0:rid=0"));
+        assert!(summary.contains("iv=1122334455667788"));
+        assert!(!summary.contains("section_key"));
     }
 
     #[test]
