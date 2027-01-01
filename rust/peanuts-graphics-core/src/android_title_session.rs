@@ -1933,6 +1933,7 @@ mod tests {
     };
 
     static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
+    static SESSION_REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn temporary_package_path() -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -1967,6 +1968,7 @@ mod tests {
 
     #[test]
     fn creation_reservation_prevents_parallel_large_address_space_allocations() {
+        let _guard = SESSION_REGISTRY_TEST_LOCK.lock().unwrap();
         let first = SessionCreationReservation::try_acquire().unwrap();
         assert_eq!(
             SessionCreationReservation::try_acquire().err(),
@@ -1974,6 +1976,37 @@ mod tests {
         );
         drop(first);
         assert!(SessionCreationReservation::try_acquire().is_ok());
+    }
+
+    #[test]
+    fn active_title_registry_snapshot_reads_real_pooled_runtime_and_clears_on_release() {
+        let _guard = SESSION_REGISTRY_TEST_LOCK.lock().unwrap();
+        assert!(registry().lock().unwrap().is_empty());
+
+        let runtime = crate::authenticated_title_runtime::tests::
+            initialized_runtime_with_memory_pools();
+        let entropy = OsSecureEntropy::open().unwrap();
+        let handle = next_session_handle().unwrap();
+        {
+            let mut sessions = registry().lock().unwrap();
+            sessions.insert(handle, ActiveTitleSession {
+                runtime,
+                entropy,
+                slices_completed: 0,
+            });
+        }
+        *hid_input_state().lock().unwrap() = HidInputState::default();
+        HID_INPUT_SESSION_HANDLE.store(handle, Ordering::Release);
+
+        let (snapshot, plan) = title_memory_pool_snapshot(handle).unwrap();
+        assert!(snapshot.application_gameplay_used_bytes >= crate::guest_memory::PAGE_SIZE as u64);
+        assert_eq!(snapshot.backing_budget_limit_bytes, plan.host_constrained_budget_bytes);
+        assert!(snapshot.total_used_bytes <= snapshot.backing_budget_limit_bytes);
+        assert_eq!(active_title_session_handle(), Some(handle));
+
+        assert_eq!(unsafe { peanuts_title_session_stop_and_release(handle) }, TITLE_SESSION_OK);
+        assert_eq!(active_title_session_handle(), None);
+        assert_eq!(title_memory_pool_snapshot(handle), Err(TITLE_SESSION_NOT_FOUND));
     }
 
     #[test]
