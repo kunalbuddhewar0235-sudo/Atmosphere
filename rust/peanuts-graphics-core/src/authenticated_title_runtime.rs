@@ -452,10 +452,12 @@ impl AuthenticatedTitleRuntime {
             title_keys_contents,
             config.filesystem_index,
         )?;
+        // Validate every declared base NCA against the digest-authenticated
+        // CNMT record before selecting any replacement content.
         validate_content_package_catalog(
             base_source,
             &base_cnmt,
-            false,
+            true,
         )?;
 
         let mut update_cnmt_values = Vec::new();
@@ -470,7 +472,9 @@ impl AuthenticatedTitleRuntime {
                 title_keys_contents,
                 config.filesystem_index,
             )?;
-            validate_content_package_catalog(*source, &cnmt, false)?;
+            // Updates may replace more than the executable NCA. Verify every
+            // payload so a corrupt patch cannot be partially accepted.
+            validate_content_package_catalog(*source, &cnmt, true)?;
             update_cnmt_values.push(cnmt);
         }
 
@@ -492,8 +496,22 @@ impl AuthenticatedTitleRuntime {
             add_on_cnmt_values.push(cnmt);
         }
 
-        let update_refs = update_cnmt_values.iter().collect::<Vec<_>>();
-        let add_on_refs = add_on_cnmt_values.iter().collect::<Vec<_>>();
+        let mut update_refs: Vec<&VerifiedCnmt> = Vec::new();
+        update_refs.try_reserve_exact(update_cnmt_values.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::ContentSetResolution(
+                ContentSetResolutionError::AllocationFailure,
+            ))?;
+        for cnmt in &update_cnmt_values {
+            update_refs.push(cnmt);
+        }
+        let mut add_on_refs: Vec<&VerifiedCnmt> = Vec::new();
+        add_on_refs.try_reserve_exact(add_on_cnmt_values.len())
+            .map_err(|_| AuthenticatedTitleRuntimeError::ContentSetResolution(
+                ContentSetResolutionError::AllocationFailure,
+            ))?;
+        for cnmt in &add_on_cnmt_values {
+            add_on_refs.push(cnmt);
+        }
         let resolved = resolve_verified_content_set(
             &base_cnmt,
             &update_refs,
@@ -501,9 +519,13 @@ impl AuthenticatedTitleRuntime {
         )
         .map_err(AuthenticatedTitleRuntimeError::ContentSetResolution)?;
 
-        let selected_source = resolved.update_package_index
-            .map(|index| update_sources[index])
-            .unwrap_or(base_source);
+        let selected_source = match resolved.update_package_index {
+            Some(index) => *update_sources.get(index)
+                .ok_or(AuthenticatedTitleRuntimeError::ContentSetResolution(
+                    ContentSetResolutionError::AllocationFailure,
+                ))?,
+            None => base_source,
+        };
         let mut runtime = Self::load_from_package_source(
             selected_source,
             prod_keys_contents,
