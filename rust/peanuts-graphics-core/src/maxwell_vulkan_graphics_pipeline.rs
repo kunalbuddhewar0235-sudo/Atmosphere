@@ -22,9 +22,8 @@
 //! this path. One single-layer PITCH B197 RT0 target is supported through an
 //! offscreen Vulkan color attachment and native guest-buffer upload/writeback.
 //! General control flow, filtered sampler instructions, block-linear/array
-//! render targets, MRT, depth/stencil, dual-source blend factors, logic
-//! operations, and full Maxwell viewport/scissor translation remain unsupported
-//! and must fail closed.
+//! render targets, MRT, depth/stencil, logic operations, and full Maxwell
+//! viewport/scissor translation remain unsupported and must fail closed.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_blend_state::{
@@ -2971,6 +2970,63 @@ mod tests {
             validate_fragment_output_targets(&outputs, false),
             Err(Gm20bShaderCompileError::UnsupportedColorTargetOutput(3)),
         );
+    }
+
+    #[test]
+    fn compiles_and_remaps_guest_rt1_as_vulkan_dual_source_output() {
+        use crate::maxwell_gm20b_graphics::encode;
+        use crate::maxwell_sph::{
+            MaxwellSphHeader, SphInterpMode, MAXWELL_COLOR_TARGET_COUNT,
+            MAXWELL_GENERIC_ATTR_COUNT,
+        };
+
+        let (vertex_program, _) =
+            crate::maxwell_gm20b_graphics::build_gm20b_passthrough_program_pair();
+        let mut outputs = [[false; 4]; MAXWELL_COLOR_TARGET_COUNT];
+        outputs[0] = [true; 4];
+        outputs[1] = [true; 4];
+        let fragment_sph = MaxwellSphHeader::pixel_with_io(
+            [false; 4],
+            [[SphInterpMode::Unused; 4]; MAXWELL_GENERIC_ATTR_COUNT],
+            outputs,
+            false,
+        );
+        let fragment_program = encode::pack_program(
+            &fragment_sph,
+            &[
+                encode::mov32i(0, 0.25_f32.to_bits()),
+                encode::mov32i(1, 0.5_f32.to_bits()),
+                encode::mov32i(2, 0.75_f32.to_bits()),
+                encode::mov32i(3, 1.0_f32.to_bits()),
+                encode::mov32i(4, 0.5_f32.to_bits()),
+                encode::mov32i(5, 0.25_f32.to_bits()),
+                encode::mov32i(6, 1.0_f32.to_bits()),
+                encode::mov32i(7, 1.0_f32.to_bits()),
+                encode::exit_al(),
+            ],
+        );
+
+        let pair = CompiledGuestGraphicsShaderPair::from_gm20b_programs(
+            &vertex_program,
+            &fragment_program,
+        )
+        .expect("RT0 and RT1 candidate outputs compile");
+        assert!(pair.has_secondary_fragment_output);
+        let remapped = remap_dual_source_fragment_output(&pair.fragment_spirv)
+            .expect("RT1 moves to Location 0 Index 1");
+        assert_eq!(remapped.validate(), Ok(()));
+
+        let decorations = super::spirv_decorations_for_test(remapped.words());
+        assert!(decorations.iter().any(|decoration| {
+            decoration.len() == 3
+                && decoration[1] == 30
+                && decoration[2] == 0
+        }));
+        assert!(decorations.iter().any(|decoration| {
+            decoration.len() == 3
+                && decoration[1] == 32
+                && decoration[2] == 1
+        }));
     }
 
     #[test]
