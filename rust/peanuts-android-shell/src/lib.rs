@@ -1688,6 +1688,11 @@ fn dispatch_diagnostic_ui_action(
         DiagnosticUiAction::None => InputStatus::Unhandled,
         DiagnosticUiAction::RunAllTests => {
             ui.push_log(DiagnosticLogLevel::Info, "USER STARTED ALL ON-DEVICE DIAGNOSTICS");
+            let (title_active, pools) = collect_active_title_pool_usage();
+            let mut environment = ui.environment().clone();
+            environment.guest_title_active = title_active;
+            environment.guest_memory_pools = pools;
+            ui.update_environment(environment);
             ui.run_all_tests();
             let gpu = active_window.as_ref().map(|active| &active._gpu);
             let detail = active_window.as_ref()
