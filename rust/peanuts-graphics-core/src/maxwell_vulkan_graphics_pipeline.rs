@@ -2718,8 +2718,10 @@ impl VulkanGraphicsDrawExecutor {
         native_textures_per_draw: &'a [Vec<NativeGuestTextureBinding<'a>>],
         target: MaxwellColorTargetDescriptor,
     ) -> Result<RecordedGuestTextureLeases<'a>, VulkanGraphicsExecutorError> {
+        let logical_width = target.logical_width_pixels()
+            .map_err(|_| VulkanGraphicsExecutorError::InvalidGuestRenderTarget)?;
         if extent.width == 0 || extent.height == 0
-            || extent.width != target.width
+            || extent.width != logical_width
             || extent.height != target.height
             || color_format != target.format.vk_format
         {
