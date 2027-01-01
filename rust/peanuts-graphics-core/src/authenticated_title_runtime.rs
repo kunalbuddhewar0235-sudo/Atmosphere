@@ -986,6 +986,30 @@ impl AuthenticatedTitleRuntime {
         self.retained_add_on_packages.get(index).map(|source| source as &dyn ReadAt)
     }
 
+    /// Mount an explicitly authenticated immutable RomFS backend into this title's
+    /// process-owned Horizon FSP-SRV. The backend must have completed package,
+    /// NCA Sign1 and IVFC verification before it is passed here.
+    pub fn mount_read_only_fsp_filesystem(
+        &mut self,
+        backend: std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend>,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.mount_read_only_fsp_filesystem(&self.token, backend)?;
+        Ok(())
+    }
+
+    pub fn unmount_read_only_fsp_filesystem(
+        &mut self,
+    ) -> Result<(), AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        self.coordinator.unmount_read_only_fsp_filesystem(&self.token)?;
+        Ok(())
+    }
+
     /// Read an authenticated file from one NCA RomFS in the base package.
     /// content_id is a CNMT content ID from that same package.
     pub fn read_base_romfs_file(
