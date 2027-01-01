@@ -14,14 +14,15 @@ use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, apply_title_memory_pressure_sample,
+    title_memory_pool_snapshot,
     reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
     update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
 use peanuts_graphics_core::diagnostic_ui::{
-    DiagnosticEnvironment, DiagnosticLogLevel, DiagnosticTab, DiagnosticUiAction,
-    DiagnosticUiModel,
+    DiagnosticEnvironment, DiagnosticLogLevel, DiagnosticPoolUsage, DiagnosticTab,
+    DiagnosticUiAction, DiagnosticUiModel,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
@@ -1044,6 +1045,24 @@ fn collect_diagnostic_environment(
 ) -> DiagnosticEnvironment {
     let swapchain = gpu.swapchain_info();
     let stats = gpu.tegra_gpu_memory_manager().map(|manager| manager.stats());
+    let guest_memory_pools = active_title_session_handle()
+        .and_then(|handle| title_memory_pool_snapshot(handle).ok())
+        .map(|(snapshot, plan)| DiagnosticPoolUsage {
+            application_used_bytes: snapshot.application_gameplay_used_bytes
+                .saturating_add(snapshot.application_emergency_borrowed_bytes),
+            application_limit_bytes: plan.application_pool_bytes,
+            applet_used_bytes: snapshot.applet_used_bytes,
+            applet_limit_bytes: snapshot.applet_limit_bytes,
+            system_core_used_bytes: snapshot.system_core_used_bytes
+                .saturating_add(snapshot.fatal_crash_buffer_bytes),
+            system_core_limit_bytes: snapshot.system_core_limit_bytes,
+            system_mod_asset_used_bytes: snapshot.system_mod_asset_used_bytes,
+            system_mod_asset_limit_bytes: snapshot.system_mod_asset_limit_bytes,
+            emergency_borrowed_bytes: snapshot.application_emergency_borrowed_bytes,
+            emergency_borrow_limit_bytes: snapshot.application_emergency_borrow_limit_bytes,
+            aggregate_used_bytes: snapshot.total_used_bytes,
+            aggregate_limit_bytes: snapshot.backing_budget_limit_bytes,
+        });
     DiagnosticEnvironment {
         vulkan_ready: true,
         swapchain_ready: swapchain.is_some(),
@@ -1055,6 +1074,7 @@ fn collect_diagnostic_environment(
         gpu_budget_bytes: stats.map_or(0, |value| value.total_budget_bytes),
         gpu_used_bytes: stats.map_or(0, |value| value.used_bytes),
         guest_title_active: title_active,
+        guest_memory_pools,
     }
 }
 
