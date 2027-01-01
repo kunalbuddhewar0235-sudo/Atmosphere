@@ -181,6 +181,11 @@ impl GuestMemorySharedRegion {
             let slot = self.pages.get(index).ok_or(MemoryError::MissingMapping)?;
             let mut page = slot.write().unwrap_or_else(|error| error.into_inner());
             if page.is_none() {
+                if self.system_core_pool.is_some() {
+                    // A pooled write must never fall back to an unaccounted page
+                    // if a concurrent lifecycle change invalidated the staging pass.
+                    return Err(MemoryError::MissingMapping);
+                }
                 let page_bytes = <&[u8; PAGE_SIZE]>::try_from(chunk)
                     .map_err(|_| MemoryError::InvalidInput)?;
                 *page = Some(try_copy_page_bytes(page_bytes)?);
