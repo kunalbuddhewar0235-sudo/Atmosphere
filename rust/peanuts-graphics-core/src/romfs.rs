@@ -288,7 +288,10 @@ impl<'a> RomFsArchive<'a> {
         }
         let normalized = path.trim_matches('/');
         if normalized.is_empty() { return Ok(Vec::new()); }
+        let component_count = normalized.bytes().filter(|byte| *byte == b'/').count()
+            .checked_add(1).ok_or(RomFsError::InvalidPath)?;
         let mut components = Vec::new();
+        components.try_reserve_exact(component_count).map_err(|_| RomFsError::AllocationFailure)?;
         for component in normalized.split('/') {
             if component.is_empty() || component == "." || component == ".." || component.contains('\\') {
                 return Err(RomFsError::InvalidPath);
@@ -618,6 +621,63 @@ mod tests {
         bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
 
+    fn make_romfs_files(files: &[(&str, &[u8])]) -> Vec<u8> {
+        assert!(!files.is_empty());
+        let dir_meta_offset = ROMFS_HEADER_SIZE as usize;
+        let dir_meta_size = 28usize;
+        let dir_hash_offset = dir_meta_offset + dir_meta_size;
+        let file_meta_offset = dir_hash_offset + 4;
+        let mut record_offsets = Vec::new();
+        record_offsets.try_reserve_exact(files.len()).unwrap();
+        let mut file_meta_size = 0usize;
+        for (name, _) in files {
+            file_meta_size = (file_meta_size + 3) & !3;
+            record_offsets.push(file_meta_size);
+            file_meta_size += 0x20 + name.len();
+        }
+        file_meta_size = (file_meta_size + 3) & !3;
+        let file_hash_offset = file_meta_offset + file_meta_size;
+        let data_offset = file_hash_offset + 4;
+        let payload_size: usize = files.iter().map(|(_, payload)| payload.len()).sum();
+        let mut bytes = vec![0u8; data_offset + payload_size];
+
+        put64(&mut bytes, 0, ROMFS_HEADER_SIZE);
+        put64(&mut bytes, 8, dir_hash_offset as u64);
+        put64(&mut bytes, 0x10, 4);
+        put64(&mut bytes, 0x18, dir_meta_offset as u64);
+        put64(&mut bytes, 0x20, dir_meta_size as u64);
+        put64(&mut bytes, 0x28, file_hash_offset as u64);
+        put64(&mut bytes, 0x30, 4);
+        put64(&mut bytes, 0x38, file_meta_offset as u64);
+        put64(&mut bytes, 0x40, file_meta_size as u64);
+        put64(&mut bytes, 0x48, data_offset as u64);
+
+        put32(&mut bytes, dir_meta_offset, ROMFS_NO_ENTRY);
+        put32(&mut bytes, dir_meta_offset + 4, ROMFS_NO_ENTRY);
+        put32(&mut bytes, dir_meta_offset + 8, ROMFS_NO_ENTRY);
+        put32(&mut bytes, dir_meta_offset + 12, record_offsets[0] as u32);
+        put32(&mut bytes, dir_meta_offset + 16, ROMFS_NO_ENTRY);
+        put32(&mut bytes, dir_meta_offset + 20, 0);
+
+        let mut payload_offset = 0usize;
+        for (index, (name, payload)) in files.iter().enumerate() {
+            let record = file_meta_offset + record_offsets[index];
+            put32(&mut bytes, record, 0);
+            put32(&mut bytes, record + 4, record_offsets.get(index + 1)
+                .map(|offset| *offset as u32).unwrap_or(ROMFS_NO_ENTRY));
+            put64(&mut bytes, record + 8, payload_offset as u64);
+            put64(&mut bytes, record + 16, payload.len() as u64);
+            put32(&mut bytes, record + 24, ROMFS_NO_ENTRY);
+            put32(&mut bytes, record + 28, name.len() as u32);
+            bytes[record + 0x20..record + 0x20 + name.len()]
+                .copy_from_slice(name.as_bytes());
+            bytes[data_offset + payload_offset..data_offset + payload_offset + payload.len()]
+                .copy_from_slice(payload);
+            payload_offset += payload.len();
+        }
+        bytes
+    }
+
     fn make_romfs(file_name: &str, payload: &[u8]) -> Vec<u8> {
         let dir_meta_offset = ROMFS_HEADER_SIZE as usize;
         let dir_hash_offset = dir_meta_offset + 28;
@@ -695,8 +755,14 @@ mod tests {
 
     #[test]
     fn overlay_directory_union_and_update_replacement_are_consistent() {
-        let base_bytes = make_romfs("shared.nacp", b"base");
-        let update_bytes = make_romfs("shared.nacp", b"update");
+        let base_bytes = make_romfs_files(&[
+            ("shared.nacp", b"base"),
+            ("base-only.nacp", b"base"),
+        ]);
+        let update_bytes = make_romfs_files(&[
+            ("shared.nacp", b"update"),
+            ("update-only.nacp", b"new"),
+        ]);
         let base_source = SliceSource::new(&base_bytes);
         let update_source = SliceSource::new(&update_bytes);
         let base = RomFsArchive::parse(&base_source).unwrap();
@@ -706,10 +772,13 @@ mod tests {
         overlay.push_layer(&update).unwrap();
 
         let entries = overlay.read_directory_path("/").unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, "shared.nacp");
-        assert_eq!(entries[0].entry_type, RomFsEntryType::File);
-        assert_eq!(entries[0].file_size, 6);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].name, "base-only.nacp");
+        assert_eq!(entries[1].name, "shared.nacp");
+        assert_eq!(entries[1].entry_type, RomFsEntryType::File);
+        assert_eq!(entries[1].file_size, 6);
+        assert_eq!(entries[2].name, "update-only.nacp");
+        assert_eq!(entries[2].file_size, 3);
         assert_eq!(overlay.read_file("shared.nacp", 32).unwrap(), b"update");
         assert_eq!(base.read_file("shared.nacp", 32).unwrap(), b"base");
     }
