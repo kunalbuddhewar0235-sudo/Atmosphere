@@ -2853,6 +2853,250 @@ mod android {
             TrackedGuestTexturePresent { outcome, texture_leases }
         }
 
+        /// Render one validated B197 PITCH target into an offscreen Vulkan
+        /// color attachment, copy the result into the guest native VkBuffer, and
+        /// blit it to the acquired swapchain image when the surface supports it.
+        /// The caller must keep `target` alive until the actual frame fence retires.
+        pub fn present_graphics_draws_with_native_texture_groups_to_guest_color_target_tracked<'a>(
+            &mut self,
+            clear_color: [f32; 4],
+            executor: &mut VulkanGraphicsDrawExecutor,
+            batch: &StagedGraphicsDrawBatch,
+            native_buffers: &[NativeGpuBufferBinding],
+            native_textures_per_draw: &'a [Vec<NativeGuestTextureBinding<'a>>],
+            target: &'a VulkanGuestColorTarget,
+        ) -> TrackedGuestTexturePresent<'a> {
+            let mut executor_error: Option<VulkanGraphicsExecutorError> = None;
+            let mut texture_leases: Option<RecordedGuestTextureLeases<'a>> = None;
+            let swapchain_info = self.swapchain_info();
+            let blit_supported = if let Some(swapchain) = self.swapchain.as_ref() {
+                if !swapchain.transfer_dst_supported {
+                    false
+                } else {
+                    let target_properties = unsafe {
+                        self.instance.get_physical_device_format_properties(
+                            self.physical_device, target.format(),
+                        )
+                    };
+                    let swapchain_format = swapchain.info.format;
+                    let swapchain_properties = unsafe {
+                        self.instance.get_physical_device_format_properties(
+                            self.physical_device, swapchain_format,
+                        )
+                    };
+                    target_properties.optimal_tiling_features
+                        .contains(vk::FormatFeatureFlags::BLIT_SRC)
+                        && swapchain_properties.optimal_tiling_features
+                            .contains(vk::FormatFeatureFlags::BLIT_DST)
+                }
+            } else {
+                false
+            };
+            let status = self.present_frame_with_recorder_tracked(
+                clear_color,
+                |command_buffer, _swapchain_format, _swapchain_render_pass, swapchain_extent,
+                 swapchain_image, framebuffer, load_render_pass, _transfer_dst_supported| {
+                    // Leave the initial clear-only swapchain pass. All game
+                    // graphics commands execute against the guest's B197 target.
+                    unsafe { self.device.cmd_end_render_pass(command_buffer); }
+                    let target_clear = [vk::ClearValue {
+                        color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
+                    }];
+                    let target_begin = vk::RenderPassBeginInfo::default()
+                        .render_pass(target.render_pass())
+                        .framebuffer(target.framebuffer())
+                        .render_area(vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: target.extent(),
+                        })
+                        .clear_values(&target_clear);
+                    unsafe {
+                        self.device.cmd_begin_render_pass(
+                            command_buffer, &target_begin, vk::SubpassContents::INLINE,
+                        );
+                    }
+                    let record = executor.record_draws_with_native_texture_groups_to_guest_target(
+                        command_buffer,
+                        target.format(),
+                        target.render_pass(),
+                        target.extent(),
+                        batch,
+                        native_buffers,
+                        native_textures_per_draw,
+                        target.descriptor(),
+                    );
+                    unsafe { self.device.cmd_end_render_pass(command_buffer); }
+
+                    // Only write guest memory after a fully recorded guest draw.
+                    if let Ok(leases) = record {
+                        unsafe {
+                            target.record_pitch_writeback(&self.device, command_buffer);
+                        }
+                        texture_leases = Some(leases);
+                    } else if let Err(error) = record {
+                        let vk_error = match &error {
+                            VulkanGraphicsExecutorError::Vulkan(error) => *error,
+                            _ => vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                        };
+                        executor_error = Some(error);
+                    }
+
+                    if executor_error.is_none() && blit_supported {
+                        let to_transfer = [vk::ImageMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .old_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+                            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(swapchain_image)
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })];
+                        unsafe {
+                            self.device.cmd_pipeline_barrier(
+                                command_buffer,
+                                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::DependencyFlags::empty(),
+                                &[],
+                                &[],
+                                &to_transfer,
+                            );
+                        }
+                        let src = target.extent();
+                        let dst = swapchain_extent;
+                        let blit = [vk::ImageBlit::default()
+                            .src_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .src_offsets([
+                                vk::Offset3D { x: 0, y: 0, z: 0 },
+                                vk::Offset3D {
+                                    x: src.width as i32,
+                                    y: src.height as i32,
+                                    z: 1,
+                                },
+                            ])
+                            .dst_subresource(vk::ImageSubresourceLayers {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                mip_level: 0,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })
+                            .dst_offsets([
+                                vk::Offset3D { x: 0, y: 0, z: 0 },
+                                vk::Offset3D {
+                                    x: dst.width as i32,
+                                    y: dst.height as i32,
+                                    z: 1,
+                                },
+                            ])];
+                        unsafe {
+                            self.device.cmd_blit_image(
+                                command_buffer,
+                                target.image(),
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                swapchain_image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                &blit,
+                                vk::Filter::NEAREST,
+                            );
+                        }
+                        let to_color = [vk::ImageMemoryBarrier::default()
+                            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                            .dst_access_mask(
+                                vk::AccessFlags::COLOR_ATTACHMENT_READ
+                                    | vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+                            )
+                            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .image(swapchain_image)
+                            .subresource_range(vk::ImageSubresourceRange {
+                                aspect_mask: vk::ImageAspectFlags::COLOR,
+                                base_mip_level: 0,
+                                level_count: 1,
+                                base_array_layer: 0,
+                                layer_count: 1,
+                            })];
+                        unsafe {
+                            self.device.cmd_pipeline_barrier(
+                                command_buffer,
+                                vk::PipelineStageFlags::TRANSFER,
+                                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                                vk::DependencyFlags::empty(),
+                                &[],
+                                &[],
+                                &to_color,
+                            );
+                        }
+                        let present_begin = vk::RenderPassBeginInfo::default()
+                            .render_pass(load_render_pass)
+                            .framebuffer(framebuffer)
+                            .render_area(vk::Rect2D {
+                                offset: vk::Offset2D { x: 0, y: 0 },
+                                extent: swapchain_extent,
+                            });
+                        unsafe {
+                            self.device.cmd_begin_render_pass(
+                                command_buffer, &present_begin, vk::SubpassContents::INLINE,
+                            );
+                        }
+                    } else {
+                        // On unsupported swapchain blit formats, preserve a
+                        // valid clear-only presentation pass. Guest buffer
+                        // writeback still executes and remains fence tracked.
+                        let fallback_clear = [vk::ClearValue {
+                            color: vk::ClearColorValue { float32: clear_color },
+                        }];
+                        let present_begin = vk::RenderPassBeginInfo::default()
+                            .render_pass(_swapchain_render_pass)
+                            .framebuffer(framebuffer)
+                            .render_area(vk::Rect2D {
+                                offset: vk::Offset2D { x: 0, y: 0 },
+                                extent: swapchain_extent,
+                            })
+                            .clear_values(&fallback_clear);
+                        unsafe {
+                            self.device.cmd_begin_render_pass(
+                                command_buffer, &present_begin, vk::SubpassContents::INLINE,
+                            );
+                        }
+                    }
+                    if let Some(error) = executor_error.as_ref() {
+                        match error {
+                            VulkanGraphicsExecutorError::Vulkan(error) => Err(*error),
+                            _ => Err(vk::Result::ERROR_VALIDATION_FAILED_EXT),
+                        }
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            let outcome = match (status, executor_error) {
+                (Ok(outcome), None) => Ok(outcome),
+                (Err(error), _) => Err(error),
+                (Ok(_), Some(VulkanGraphicsExecutorError::Vulkan(error))) => {
+                    Err(super::SwapchainPresentError { error, submitted: false })
+                }
+                (Ok(_), Some(_)) => Err(super::SwapchainPresentError {
+                    error: vk::Result::ERROR_VALIDATION_FAILED_EXT,
+                    submitted: false,
+                }),
+            };
+            let _ = swapchain_info;
+            TrackedGuestTexturePresent { outcome, texture_leases }
+        }
+
         /// Executes guest draws with an independently validated TIC image-owner
         /// set for every draw. The returned token borrows all image owners until
         /// the caller observes the in-flight frame fence signal.
