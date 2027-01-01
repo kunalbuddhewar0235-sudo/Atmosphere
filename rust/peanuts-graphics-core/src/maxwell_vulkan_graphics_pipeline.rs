@@ -775,6 +775,27 @@ pub fn validate_guest_render_target_binding(
     Ok(())
 }
 
+/// Validate the single-attachment/no-blending Vulkan pipeline contract. The
+/// per-target B197 enable value is a one-bit boolean; any other payload is
+/// malformed, while an enabled target requires blend factors/ops to be
+/// translated into VkPipelineColorBlendAttachmentState before recording.
+pub fn validate_guest_blend_state(
+    snapshot: &MaxwellRenderStateSnapshot,
+) -> Result<(), VulkanGraphicsExecutorError> {
+    for (index, target) in snapshot.blend_targets.iter().enumerate() {
+        if target.enable.valid == 0 {
+            continue;
+        }
+        if target.enable.raw & !1 != 0 {
+            return Err(VulkanGraphicsExecutorError::InvalidGuestBlendState);
+        }
+        if target.enable.raw & 1 != 0 {
+            return Err(VulkanGraphicsExecutorError::GuestBlendStateNotSupported(index as u8));
+        }
+    }
+    Ok(())
+}
+
 /// One compile-time-known bindless TIC reference used by TLD.B.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GuestTextureDescriptorBinding {
@@ -1343,6 +1364,8 @@ pub enum VulkanGraphicsExecutorError {
     InvalidSampledImageDescriptor,
     InvalidGuestRenderTarget,
     GuestRenderTargetNotBound,
+    InvalidGuestBlendState,
+    GuestBlendStateNotSupported(u8),
     InvalidNativeResourceBinding,
     DescriptorSetCacheFull,
     InvalidUniformBufferDescriptor,
@@ -2413,6 +2436,7 @@ impl VulkanGraphicsDrawExecutor {
             // allocate the corresponding guest VkImage, or write the
             // resolved pixels back to Horizon memory.
             validate_guest_render_target_binding(&draw.render_state_snapshot)?;
+            validate_guest_blend_state(&draw.render_state_snapshot)?;
             let draw_native_textures = if let Some(groups) = native_textures_per_draw {
                 Some(groups[draw_index].as_slice())
             } else {
@@ -2786,6 +2810,25 @@ mod tests {
         assert!(matches!(
             validate_guest_render_target_binding(&snapshot),
             Err(VulkanGraphicsExecutorError::InvalidGuestRenderTarget),
+        ));
+    }
+
+    #[test]
+    fn permits_disabled_blend_targets_and_rejects_enabled_or_malformed_state() {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        assert!(validate_guest_blend_state(&snapshot).is_ok());
+
+        let valid = |raw| crate::maxwell_render_state::RawMethodValue { raw, valid: 1 };
+        snapshot.blend_targets[2].enable = valid(1);
+        assert!(matches!(
+            validate_guest_blend_state(&snapshot),
+            Err(VulkanGraphicsExecutorError::GuestBlendStateNotSupported(2)),
+        ));
+
+        snapshot.blend_targets[2].enable = valid(2);
+        assert!(matches!(
+            validate_guest_blend_state(&snapshot),
+            Err(VulkanGraphicsExecutorError::InvalidGuestBlendState),
         ));
     }
 
