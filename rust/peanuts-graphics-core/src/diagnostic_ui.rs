@@ -6,6 +6,7 @@
 
 use ash::vk;
 use std::fmt::Write as _;
+use std::time::Instant;
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::guest_memory_pools::{
     GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
@@ -453,6 +454,7 @@ impl DiagnosticUiModel {
     }
 
     pub fn run_test(&mut self, id: &str) {
+        let started = Instant::now();
         let result = match id {
             "core-self-check" => {
                 if crate::peanuts_rust_core_self_check() == 1 {
@@ -487,12 +489,13 @@ impl DiagnosticUiModel {
             }
             _ => (DiagnosticTestState::Skipped, "UNKNOWN DIAGNOSTIC TEST"),
         };
+        let elapsed_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         if let Some(test) = self.tests.iter_mut().find(|test| test.id == id) {
             test.state = result.0;
             test.detail.clear();
             let _ = test.detail.try_reserve_exact(result.1.len());
             test.detail.push_str(result.1);
-            test.elapsed_micros = 0;
+            test.elapsed_micros = elapsed_micros;
             self.status_message = format!("{}: {}", test.title, result.0.label());
             let level = if result.0 == DiagnosticTestState::Passed {
                 DiagnosticLogLevel::Info
