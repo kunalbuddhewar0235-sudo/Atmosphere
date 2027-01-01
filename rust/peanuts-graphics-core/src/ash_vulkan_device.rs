@@ -1382,7 +1382,37 @@ mod android {
             }
             let logical_width_pixels = descriptor.logical_width_pixels()
                 .map_err(|_| VulkanAndroidBootstrapError::UnsupportedGuestRenderTargetLayout)?;
+            if logical_width_pixels > self.graphics_limits.max_framebuffer_width
+                || descriptor.height > self.graphics_limits.max_framebuffer_height
+            {
+                return Err(VulkanAndroidBootstrapError::UnsupportedGuestRenderTargetLayout);
+            }
             let format = descriptor.format.vk_format;
+            if !matches!(
+                format,
+                vk::Format::R32G32B32A32_SFLOAT
+                    | vk::Format::R16G16B16A16_UNORM
+                    | vk::Format::R16G16B16A16_SNORM
+                    | vk::Format::R16G16B16A16_SFLOAT
+                    | vk::Format::R32G32_SFLOAT
+                    | vk::Format::R16G16_SFLOAT
+                    | vk::Format::R8G8B8A8_UNORM
+                    | vk::Format::R8G8B8A8_SRGB
+                    | vk::Format::R8G8B8A8_SNORM
+                    | vk::Format::R8G8_UNORM
+                    | vk::Format::R8G8_SNORM
+                    | vk::Format::R8_UNORM
+                    | vk::Format::R8_SNORM
+                    | vk::Format::B8G8R8A8_UNORM
+                    | vk::Format::B10G11R11_UFLOAT_PACK32
+                    | vk::Format::R32_SFLOAT
+                    | vk::Format::R16_SFLOAT
+            ) {
+                // The currently translated GM20B fragment outputs are float
+                // vectors. Integer attachment formats require integer output
+                // variables and a separately typed shader interface.
+                return Err(VulkanAndroidBootstrapError::UnsupportedGuestRenderTargetFormat);
+            }
             let properties = unsafe {
                 self.instance.get_physical_device_format_properties(self.physical_device, format)
             };
