@@ -2752,7 +2752,7 @@ mod android {
         pub fn present_frame_with_recorder<F>(
             &mut self,
             clear_color: [f32; 4],
-            record_draws: F,
+            mut record_draws: F,
         ) -> Result<super::SwapchainPresentStatus, vk::Result>
         where
             F: FnMut(
@@ -3059,7 +3059,7 @@ mod android {
                             offset: vk::Offset2D { x: 0, y: 0 },
                             extent: target.extent(),
                         })
-                        .clear_values(&target_clear);
+                        ;
                     unsafe {
                         device.cmd_begin_render_pass(
                             command_buffer, &target_begin, vk::SubpassContents::INLINE,
