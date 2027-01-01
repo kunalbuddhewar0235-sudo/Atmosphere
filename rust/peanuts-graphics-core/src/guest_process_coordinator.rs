@@ -14,6 +14,7 @@ use std::ptr::NonNull;
 use crate::a64_cpu::A64State;
 use crate::guest_handles::GuestHandle;
 use crate::guest_memory::{GuestMemory, MemoryError};
+use crate::guest_memory_pools::PoolReservation;
 use crate::guest_gpu_memory_map::{
     GuestGpuMemoryMap, GuestGpuMemoryMapError, GuestGpuMemoryObjectIdentity,
 };
@@ -182,6 +183,9 @@ fn try_box<T>(build: impl FnOnce() -> T) -> Result<Box<T>, ()> {
 
 struct ManagedGuestProcess {
     process_id: u64,
+    /// Charges the fixed Rust process/IPC/scheduler object to the shared
+    /// Horizon System-core budget for its complete lifetime.
+    _system_core_reservation: Option<PoolReservation>,
     session: GuestProcessSession,
     scheduler: GuestRoundRobinScheduler,
     sync_runtime: GuestSyncRuntime,
@@ -294,6 +298,19 @@ impl GuestProcessSessionCoordinator {
             let _ = self.manager.release_process(&mut token);
             return Err(GuestProcessCoordinatorError::ThreadResources(error));
         }
+        let system_core_reservation = match session.memory_pools() {
+            Some(pools) => match pools.reserve_system_core(
+                core::mem::size_of::<ManagedGuestProcess>() as u64,
+            ) {
+                Ok(reservation) => Some(reservation),
+                Err(_) => {
+                    let _ = self.manager.terminate_process(&token);
+                    let _ = self.manager.release_process(&mut token);
+                    return Err(GuestProcessCoordinatorError::OutOfResource);
+                }
+            },
+            None => None,
+        };
         let ipc_runtime = match session.memory_pools() {
             Some(pools) => GuestIpcRuntime::new_with_memory_pools(pools),
             None => GuestIpcRuntime::new(),
@@ -301,6 +318,7 @@ impl GuestProcessSessionCoordinator {
 
         let record = match try_box(|| ManagedGuestProcess {
             process_id,
+            _system_core_reservation: system_core_reservation,
             session,
             scheduler: GuestRoundRobinScheduler::new(),
             sync_runtime: GuestSyncRuntime::new(),
