@@ -776,13 +776,8 @@ fn prepare_native_gpu_submission(
     // coordinator replaces stale queued batches when the active session changes;
     // cancel the corresponding prepared Vulkan-memory submission before pinning
     // the replacement batch, otherwise the new buffers would not be fenced.
-    if let Some(serial) = active.pending_gpu_memory_submission_serial {
-        if active.pending_gpu_memory_session_handle != Some(session_handle) {
-            manager.cancel_submission(serial)
-                .map_err(|error| format!("stale queued native GPU submission cancellation failed: {error:?}"))?;
-            active.pending_gpu_memory_submission_serial = None;
-            active.pending_gpu_memory_session_handle = None;
-        }
+    if active.pending_gpu_memory_submission_session_is_stale(session_handle) {
+        cancel_prepared_native_gpu_submission(active, manager)?;
     }
 
     active.guest_buffer_upload_cache.retire_other_sessions(session_handle)?;
@@ -804,22 +799,42 @@ fn prepare_native_gpu_submission(
             return Err("guest color target aliases a vertex/index/constant-buffer read resource".to_owned());
         }
     }
+    let resource_capacity = bindings.len().checked_add(usize::from(guest_target_allocation.is_some()))
+        .ok_or_else(|| "GPU resource-ID count overflow".to_owned())?;
+    let mut resource_ids = Vec::new();
+    resource_ids.try_reserve_exact(resource_capacity)
+        .map_err(|_| "GPU resource-ID list allocation failed".to_owned())?;
+    resource_ids.extend(bindings.iter().map(|binding| binding.allocation.resource_id));
+    if let Some(target) = guest_target_allocation {
+        resource_ids.push(target.resource_id);
+    }
+    resource_ids.sort_unstable();
+    resource_ids.dedup();
+
+    let mut gpu_write_resource_ids = Vec::new();
+    if let Some(target) = guest_target_allocation {
+        gpu_write_resource_ids.try_reserve_exact(1)
+            .map_err(|_| "GPU write resource-ID metadata allocation failed".to_owned())?;
+        gpu_write_resource_ids.push(target.resource_id);
+    }
+
+    let mut pending_resource_ids = Vec::new();
+    pending_resource_ids.try_reserve_exact(resource_ids.len())
+        .map_err(|_| "pending GPU resource-set metadata allocation failed".to_owned())?;
+    pending_resource_ids.extend_from_slice(&resource_ids);
+    let mut pending_write_resource_ids = Vec::new();
+    pending_write_resource_ids.try_reserve_exact(gpu_write_resource_ids.len())
+        .map_err(|_| "pending GPU write-set metadata allocation failed".to_owned())?;
+    pending_write_resource_ids.extend_from_slice(&gpu_write_resource_ids);
+
+    let pending_matches = active.pending_gpu_memory_submission_serial.is_some()
+        && active.pending_gpu_memory_session_handle == Some(session_handle)
+        && active.pending_gpu_memory_resource_ids == resource_ids
+        && active.pending_gpu_memory_write_resource_ids == gpu_write_resource_ids;
+    if active.pending_gpu_memory_submission_serial.is_some() && !pending_matches {
+        cancel_prepared_native_gpu_submission(active, manager)?;
+    }
     if active.pending_gpu_memory_submission_serial.is_none() {
-        let mut resource_ids = Vec::new();
-        resource_ids.try_reserve_exact(bindings.len().saturating_add(usize::from(guest_target_allocation.is_some())))
-            .map_err(|_| "GPU resource-ID list allocation failed".to_owned())?;
-        resource_ids.extend(bindings.iter().map(|binding| binding.allocation.resource_id));
-        if let Some(target) = guest_target_allocation {
-            resource_ids.push(target.resource_id);
-        }
-        resource_ids.sort_unstable();
-        resource_ids.dedup();
-        let mut gpu_write_resource_ids = Vec::new();
-        if let Some(target) = guest_target_allocation {
-            gpu_write_resource_ids.try_reserve_exact(1)
-                .map_err(|_| "GPU write resource-ID metadata allocation failed".to_owned())?;
-            gpu_write_resource_ids.push(target.resource_id);
-        }
         let serial = active.next_gpu_memory_submission_serial;
         if serial == 0 {
             return Err("native GPU submission serial space exhausted".to_owned());
@@ -837,6 +852,8 @@ fn prepare_native_gpu_submission(
             .map_err(|error| format!("native GPU resource pin/flush preparation failed: {error:?}"))?;
         active.pending_gpu_memory_submission_serial = Some(serial);
         active.pending_gpu_memory_session_handle = Some(session_handle);
+        active.pending_gpu_memory_resource_ids = pending_resource_ids;
+        active.pending_gpu_memory_write_resource_ids = pending_write_resource_ids;
     }
     Ok(bindings)
 }
