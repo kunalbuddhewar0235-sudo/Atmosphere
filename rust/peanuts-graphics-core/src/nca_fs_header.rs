@@ -447,8 +447,8 @@ impl<'a> NcaVerifiedDataSource<'a> {
             return Err(integrity_verification_error(
                 integrity,
                 metadata,
-                start_sector as u32,
-                end_sector as u32,
+                start_sector,
+                end_sector,
             ));
         }
         if integrity.blocks_verified == 0 {
