@@ -14643,6 +14643,7 @@ mod fsp_ipc_tests {
         ipc.mount_add_on_content_filesystems(application_id, vec![2, 1],
             vec![(application_id + 1, backend)]).unwrap();
         let mut process = process_with_memory();
+        let mut sync_runtime = GuestSyncRuntime::new();
         let mut req = empty_request();
         req.has_pid = true;
         req.process_id = Some(0x1234);
@@ -14650,7 +14651,7 @@ mod fsp_ipc_tests {
         let mut body_len = 0usize;
         let mut handle = None;
         let mut result = RESULT_SUCCESS;
-        ipc.dispatch_aoc_cmif(&mut process, &req, 2, &application_id.to_le_bytes(),
+        ipc.dispatch_aoc_cmif(&mut process, &req, &mut sync_runtime, 2, &application_id.to_le_bytes(),
             &mut body, &mut body_len, &mut handle, &mut result).unwrap();
         assert_eq!(result, RESULT_SUCCESS);
         assert_eq!(read_u32(&body, 0), Some(2));
@@ -14665,7 +14666,7 @@ mod fsp_ipc_tests {
         write_u32(&mut payload, 4, 8);
         write_u64(&mut payload, 8, application_id);
         result = RESULT_SUCCESS;
-        ipc.dispatch_aoc_cmif(&mut process, &list_req, 3, &payload,
+        ipc.dispatch_aoc_cmif(&mut process, &list_req, &mut sync_runtime, 3, &payload,
             &mut body, &mut body_len, &mut handle, &mut result).unwrap();
         assert_eq!(result, RESULT_SUCCESS);
         let list = read_memory(&process, 0x10_100, 8);
@@ -14673,12 +14674,11 @@ mod fsp_ipc_tests {
         assert_eq!(read_u32(&list, 4), Some(2));
 
         result = RESULT_SUCCESS;
-        ipc.dispatch_aoc_cmif(&mut process, &req, 5, &application_id.to_le_bytes(),
+        ipc.dispatch_aoc_cmif(&mut process, &req, &mut sync_runtime, 5, &application_id.to_le_bytes(),
             &mut body, &mut body_len, &mut handle, &mut result).unwrap();
         assert_eq!(read_u64(&body, 0), Some(application_id));
 
         let event_req = empty_request();
-        let mut sync_runtime = GuestSyncRuntime::new();
         let mut first_handle = None;
         result = RESULT_SUCCESS;
         ipc.dispatch_aoc_cmif(
