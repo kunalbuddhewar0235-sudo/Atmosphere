@@ -14536,7 +14536,7 @@ mod fsp_ipc_tests {
 
         // Open and enumerate a directory through a second FSP object. The
         // cursor advances only after the guest output buffer is written.
-        write_memory(&mut process, 0x10_200, b"romfs\\0");
+        write_memory(&mut process, 0x10_200, b"romfs\0");
         let mut open_directory_request = empty_request();
         open_directory_request.pointer_count = 1;
         open_directory_request.pointer_buffers[0] = GuestIpcPointerBuffer {
