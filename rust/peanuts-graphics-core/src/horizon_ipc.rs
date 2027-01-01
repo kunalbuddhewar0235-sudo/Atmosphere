@@ -5768,6 +5768,325 @@ impl GuestIpcRuntime {
         }
     }
 
+    fn read_fsp_path(
+        process: &GuestProcessSession,
+        request: &ParsedHipcMessage,
+    ) -> Result<String, HorizonIpcError> {
+        let (address, size) = if request.pointer_count == 1 && request.send_count == 0 {
+            (request.pointer_buffers[0].address, request.pointer_buffers[0].size)
+        } else if request.pointer_count == 0 && request.send_count == 1 {
+            (request.send_buffers[0].address, request.send_buffers[0].size)
+        } else {
+            return Err(HorizonIpcError::UnsupportedMessage);
+        };
+        let size = usize::try_from(size).map_err(|_| HorizonIpcError::InvalidMessage)?;
+        if address == 0 || size == 0 || size > crate::fsp_srv::HORIZON_DIRECTORY_ENTRY_NAME_SIZE {
+            return Err(HorizonIpcError::InvalidPointer);
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size).map_err(|_| HorizonIpcError::OutOfResource)?;
+        bytes.resize(size, 0);
+        process.address_space().ok_or(HorizonIpcError::InvalidState)?
+            .read(address, &mut bytes).map_err(|_| HorizonIpcError::InvalidPointer)?;
+        decode_fsp_path_buffer(&bytes).map_err(|_| HorizonIpcError::InvalidArgument)
+    }
+
+    fn publish_fsp_object(
+        &mut self,
+        process: &mut GuestProcessSession,
+        session_index: usize,
+        parent_session: IpcSession,
+        domain: bool,
+        service: IpcServiceKind,
+        state: FspObjectState,
+        output_domain_ids: &mut [u32; 1],
+        output_domain_count: &mut usize,
+        output_handle: &mut Option<(u32, bool)>,
+    ) -> Result<(), HorizonIpcError> {
+        self.fsp_objects.try_reserve(1).map_err(|_| HorizonIpcError::OutOfResource)?;
+        if domain {
+            let object_id = self.sessions.get_mut(session_index)
+                .and_then(Option::as_mut)
+                .ok_or(HorizonIpcError::InvalidHandle)?
+                .add_domain_object(service)?;
+            self.fsp_objects.push(FspObjectEntry {
+                session_object_id: parent_session.object_id,
+                domain_object_id: object_id,
+                state,
+            });
+            output_domain_ids[0] = object_id;
+            *output_domain_count = 1;
+        } else {
+            let (object_id, handle) = self.insert_session(process, service)?;
+            self.fsp_objects.push(FspObjectEntry {
+                session_object_id: object_id,
+                domain_object_id: 0,
+                state,
+            });
+            *output_handle = Some((handle, false));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_fsp_cmif(
+        &mut self,
+        process: &mut GuestProcessSession,
+        session_index: usize,
+        session: IpcSession,
+        service: IpcServiceKind,
+        domain: bool,
+        domain_object_id: u32,
+        request: &ParsedHipcMessage,
+        command_id: u32,
+        payload: &[u8],
+        body: &mut [u8; 24],
+        body_len: &mut usize,
+        output_domain_ids: &mut [u32; 1],
+        output_domain_count: &mut usize,
+        output_handle: &mut Option<(u32, bool)>,
+        result: &mut u64,
+    ) -> Result<(), HorizonIpcError> {
+        *body_len = 0;
+        *output_handle = None;
+        let object_key = if domain { domain_object_id } else { 0 };
+        match service {
+            IpcServiceKind::FspProxy => {
+                // IFileSystemProxy::OpenDataFileSystemByCurrentProcess.
+                if command_id != 2 || !payload.is_empty()
+                    || request.pointer_count != 0 || request.send_count != 0
+                    || request.receive_count != 0 || request.exchange_count != 0
+                    || request.receive_static_count != 0
+                {
+                    *result = RESULT_NOT_SUPPORTED;
+                    return Ok(());
+                }
+                if self.fsp_backend.is_none() {
+                    *result = RESULT_NOT_SUPPORTED;
+                    return Ok(());
+                }
+                if domain {
+                    let object_id = self.sessions.get_mut(session_index)
+                        .and_then(Option::as_mut)
+                        .ok_or(HorizonIpcError::InvalidHandle)?
+                        .add_domain_object(IpcServiceKind::FspFileSystem)?;
+                    output_domain_ids[0] = object_id;
+                    *output_domain_count = 1;
+                } else {
+                    let (_, handle) = self.insert_session(process, IpcServiceKind::FspFileSystem)?;
+                    *output_handle = Some((handle, false));
+                }
+            }
+            IpcServiceKind::FspFileSystem => {
+                let Some(backend) = self.fsp_backend.as_ref().cloned() else {
+                    *result = RESULT_NOT_SUPPORTED;
+                    return Ok(());
+                };
+                match command_id {
+                    // IFileSystem::GetEntryType(out EntryType, path).
+                    7 => {
+                        if !payload.is_empty() || request.receive_count != 0
+                            || request.exchange_count != 0
+                        {
+                            return Err(HorizonIpcError::InvalidMessage);
+                        }
+                        let path = Self::read_fsp_path(process, request)?;
+                        match backend.entry_type(&path) {
+                            Ok(entry_type) => {
+                                write_u32(body, 0, entry_type.entry_type_wire_value());
+                                *body_len = 4;
+                            }
+                            Err(_) => *result = RESULT_NOT_SUPPORTED,
+                        }
+                    }
+                    // IFileSystem::OpenFile(out IFile, path, ReadOnly).
+                    8 => {
+                        if payload.len() != 4 || request.receive_count != 0
+                            || request.exchange_count != 0
+                        {
+                            return Err(HorizonIpcError::InvalidMessage);
+                        }
+                        let mode = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                        if mode != 1 {
+                            *result = RESULT_NOT_SUPPORTED;
+                            return Ok(());
+                        }
+                        let path = Self::read_fsp_path(process, request)?;
+                        match backend.read_file(&path, MAX_FSP_OPEN_FILE_BYTES) {
+                            Ok(bytes) => self.publish_fsp_object(
+                                process, session_index, session, domain,
+                                IpcServiceKind::FspFile, FspObjectState::File(bytes),
+                                output_domain_ids, output_domain_count, output_handle,
+                            )?,
+                            Err(_) => *result = RESULT_NOT_SUPPORTED,
+                        }
+                    }
+                    // IFileSystem::OpenDirectory(out IDirectory, path, mode).
+                    9 => {
+                        if payload.len() != 4 || request.receive_count != 0
+                            || request.exchange_count != 0
+                        {
+                            return Err(HorizonIpcError::InvalidMessage);
+                        }
+                        let mode = read_u32(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                        if mode == 0 || mode & !0x3 != 0 {
+                            *result = RESULT_NOT_SUPPORTED;
+                            return Ok(());
+                        }
+                        let path = Self::read_fsp_path(process, request)?;
+                        match backend.read_directory(&path) {
+                            Ok(entries) => self.publish_fsp_object(
+                                process, session_index, session, domain,
+                                IpcServiceKind::FspDirectory,
+                                FspObjectState::Directory { entries, cursor: 0 },
+                                output_domain_ids, output_domain_count, output_handle,
+                            )?,
+                            Err(_) => *result = RESULT_NOT_SUPPORTED,
+                        }
+                    }
+                    // Commit is a no-op for immutable RomFS.
+                    10 if payload.is_empty() => {}
+                    _ => *result = RESULT_NOT_SUPPORTED,
+                }
+            }
+            IpcServiceKind::FspFile => {
+                let state = self.fsp_objects.iter().find(|object| {
+                    object.session_object_id == session.object_id
+                        && object.domain_object_id == object_key
+                }).map(|object| object.state.clone());
+                let Some(FspObjectState::File(bytes)) = state else {
+                    return Err(HorizonIpcError::InvalidHandle);
+                };
+                match command_id {
+                    // IFile::Read(out bytes_read, offset, size, option).
+                    0 => {
+                        if payload.len() != 20 || request.pointer_count != 0
+                            || request.send_count != 0 || request.receive_count != 1
+                            || request.exchange_count != 0 || request.receive_static_count != 0
+                        {
+                            return Err(HorizonIpcError::InvalidMessage);
+                        }
+                        let offset = read_u64(payload, 0).ok_or(HorizonIpcError::InvalidMessage)?;
+                        let requested = read_u64(payload, 8).ok_or(HorizonIpcError::InvalidMessage)?;
+                        let option = read_u32(payload, 16).ok_or(HorizonIpcError::InvalidMessage)?;
+                        let output = request.receive_buffers[0];
+                        let requested = usize::try_from(requested)
+                            .map_err(|_| HorizonIpcError::InvalidMessage)?;
+                        if option != 0 || requested > MAX_FSP_READ_BYTES
+                            || requested as u64 > output.size
+                        {
+                            *result = RESULT_NOT_SUPPORTED;
+                            return Ok(());
+                        }
+                        let offset = usize::try_from(offset)
+                            .map_err(|_| HorizonIpcError::InvalidMessage)?;
+                        if offset > bytes.len() {
+                            *result = RESULT_NOT_SUPPORTED;
+                            return Ok(());
+                        }
+                        let count = requested.min(bytes.len() - offset);
+                        let end = offset.checked_add(count).ok_or(HorizonIpcError::InvalidMessage)?;
+                        if count != 0 {
+                            if output.address == 0 {
+                                return Err(HorizonIpcError::InvalidPointer);
+                            }
+                            process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?
+                                .write(output.address, &bytes[offset..end])
+                                .map_err(|_| HorizonIpcError::InvalidPointer)?;
+                        }
+                        write_u64(body, 0, count as u64);
+                        *body_len = 8;
+                    }
+                    // Flush is a no-op for immutable content.
+                    2 if payload.is_empty() => {}
+                    // IFile::GetSize(out s64).
+                    4 if payload.is_empty() => {
+                        write_u64(body, 0, bytes.len() as u64);
+                        *body_len = 8;
+                    }
+                    _ => *result = RESULT_NOT_SUPPORTED,
+                }
+            }
+            IpcServiceKind::FspDirectory => match command_id {
+                // I_Directory::Read(out count, out DirectoryEntry[]).
+                0 => {
+                    if !payload.is_empty() || request.pointer_count != 0
+                        || request.send_count != 0 || request.receive_count != 1
+                        || request.exchange_count != 0 || request.receive_static_count != 0
+                    {
+                        return Err(HorizonIpcError::InvalidMessage);
+                    }
+                    let output = request.receive_buffers[0];
+                    let output_size = usize::try_from(output.size)
+                        .map_err(|_| HorizonIpcError::InvalidMessage)?;
+                    if output_size > MAX_FSP_READ_BYTES
+                        || output_size % HORIZON_DIRECTORY_ENTRY_SIZE != 0
+                    {
+                        return Err(HorizonIpcError::InvalidPointer);
+                    }
+                    let capacity = output_size / HORIZON_DIRECTORY_ENTRY_SIZE;
+                    let (encoded, count, next_cursor) = {
+                        let object = self.fsp_objects.iter().find(|object| {
+                            object.session_object_id == session.object_id
+                                && object.domain_object_id == object_key
+                        }).ok_or(HorizonIpcError::InvalidHandle)?;
+                        let FspObjectState::Directory { entries, cursor } = &object.state else {
+                            return Err(HorizonIpcError::InvalidHandle);
+                        };
+                        let count = capacity.min(entries.len().saturating_sub(*cursor));
+                        let byte_count = count.checked_mul(HORIZON_DIRECTORY_ENTRY_SIZE)
+                            .ok_or(HorizonIpcError::OutOfResource)?;
+                        let mut encoded = Vec::new();
+                        encoded.try_reserve_exact(byte_count)
+                            .map_err(|_| HorizonIpcError::OutOfResource)?;
+                        encoded.resize(byte_count, 0);
+                        for (index, entry) in entries[*cursor..*cursor + count].iter().enumerate() {
+                            let start = index * HORIZON_DIRECTORY_ENTRY_SIZE;
+                            encode_directory_entry(
+                                entry,
+                                &mut encoded[start..start + HORIZON_DIRECTORY_ENTRY_SIZE],
+                            ).map_err(|_| HorizonIpcError::InvalidState)?;
+                        }
+                        (encoded, count, cursor + count)
+                    };
+                    if !encoded.is_empty() {
+                        if output.address == 0 {
+                            return Err(HorizonIpcError::InvalidPointer);
+                        }
+                        process.address_space_mut().ok_or(HorizonIpcError::InvalidState)?
+                            .write(output.address, &encoded)
+                            .map_err(|_| HorizonIpcError::InvalidPointer)?;
+                    }
+                    if let Some(object) = self.fsp_objects.iter_mut().find(|object| {
+                        object.session_object_id == session.object_id
+                            && object.domain_object_id == object_key
+                    }) {
+                        if let FspObjectState::Directory { cursor, .. } = &mut object.state {
+                            *cursor = next_cursor;
+                        }
+                    }
+                    write_u64(body, 0, count as u64);
+                    *body_len = 8;
+                }
+                // I_Directory::GetEntryCount(out s64).
+                1 if payload.is_empty() => {
+                    let object = self.fsp_objects.iter().find(|object| {
+                        object.session_object_id == session.object_id
+                            && object.domain_object_id == object_key
+                    }).ok_or(HorizonIpcError::InvalidHandle)?;
+                    let FspObjectState::Directory { entries, .. } = &object.state else {
+                        return Err(HorizonIpcError::InvalidHandle);
+                    };
+                    write_u64(body, 0, entries.len() as u64);
+                    *body_len = 8;
+                }
+                _ => *result = RESULT_NOT_SUPPORTED,
+            },
+            _ => *result = RESULT_NOT_SUPPORTED,
+        }
+        Ok(())
+    }
+
     fn dispatch_nvdrv_cmif(
         &mut self,
         process: &mut GuestProcessSession,
