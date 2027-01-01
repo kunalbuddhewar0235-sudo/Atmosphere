@@ -49,6 +49,9 @@ pub(crate) struct GuestMemorySharedRegion {
     size: usize,
     pages: Vec<GuestBackingSlot>,
     memory_attributes: Vec<u8>,
+    /// When present, pages committed by kernel-side writes are charged to the
+    /// System-core pool instead of becoming unaccounted host allocations.
+    system_core_pool: Option<GuestMemoryPools>,
 }
 
 impl GuestMemorySharedRegion {
@@ -72,7 +75,20 @@ impl GuestMemorySharedRegion {
         memory_attributes.try_reserve_exact(page_count)
             .map_err(|_| MemoryError::AllocationFailure)?;
         memory_attributes.resize(page_count, 0);
-        Ok(Self { size, pages, memory_attributes })
+        Ok(Self { size, pages, memory_attributes, system_core_pool: None })
+    }
+
+    pub(crate) fn try_zeroed_with_system_core_pool(
+        size: usize,
+        memory_pools: GuestMemoryPools,
+    ) -> Result<Self, MemoryError> {
+        let mut region = Self::try_zeroed(size)?;
+        region.system_core_pool = Some(memory_pools);
+        Ok(region)
+    }
+
+    pub(crate) fn use_system_core_pool(&mut self, memory_pools: GuestMemoryPools) {
+        self.system_core_pool = Some(memory_pools);
     }
 
     pub(crate) fn try_from_bytes(bytes: &[u8]) -> Result<Self, MemoryError> {
@@ -95,7 +111,19 @@ impl GuestMemorySharedRegion {
         memory_attributes.try_reserve_exact(page_count)
             .map_err(|_| MemoryError::AllocationFailure)?;
         memory_attributes.resize(page_count, 0);
-        Ok(Self { size: bytes.len(), pages, memory_attributes })
+        Ok(Self { size: bytes.len(), pages, memory_attributes, system_core_pool: None })
+    }
+
+    pub(crate) fn try_from_bytes_with_system_core_pool(
+        bytes: &[u8],
+        memory_pools: GuestMemoryPools,
+    ) -> Result<Self, MemoryError> {
+        if bytes.is_empty() || bytes.len() % PAGE_SIZE != 0 {
+            return Err(MemoryError::InvalidInput);
+        }
+        let region = Self::try_zeroed_with_system_core_pool(bytes.len(), memory_pools)?;
+        region.write_all(bytes)?;
+        Ok(region)
     }
 
     pub(crate) fn size(&self) -> usize { self.size }
@@ -118,7 +146,14 @@ impl GuestMemorySharedRegion {
             if page.is_none() {
                 let page_bytes = <&[u8; PAGE_SIZE]>::try_from(chunk)
                     .map_err(|_| MemoryError::InvalidInput)?;
-                *page = Some(try_copy_page_bytes(page_bytes)?);
+                let backing = if let Some(memory_pools) = &self.system_core_pool {
+                    let reservation = memory_pools.reserve_system_core(PAGE_SIZE as u64)
+                        .map_err(map_pool_error)?;
+                    try_copy_page_bytes_with_reservation(page_bytes, reservation)?
+                } else {
+                    try_copy_page_bytes(page_bytes)?
+                };
+                *page = Some(backing);
             } else if let Some(page) = page.as_mut() {
                 page.copy_from_slice(chunk);
             }
@@ -410,6 +445,13 @@ fn try_copy_page_bytes(source: &[u8; PAGE_SIZE]) -> Result<GuestBackingPage, Mem
     try_clone_backing_page_with(source, None, |layout| unsafe { alloc(layout) })
 }
 
+fn try_copy_page_bytes_with_reservation(
+    source: &[u8; PAGE_SIZE],
+    reservation: PoolReservation,
+) -> Result<GuestBackingPage, MemoryError> {
+    try_clone_backing_page_with(source, Some(reservation), |layout| unsafe { alloc(layout) })
+}
+
 
 impl GuestMemory {
     /// Create an independent snapshot. All fallible Vec/HashMap/page-copy
@@ -527,6 +569,10 @@ impl GuestMemory {
 
     pub fn budget_bytes(&self) -> u64 { self.budget_bytes }
     pub fn backing_budget_bytes(&self) -> u64 { self.backing_budget_bytes }
+
+    pub(crate) fn memory_pools(&self) -> Option<GuestMemoryPools> {
+        self.memory_pools.clone()
+    }
 
     /// Recompute the maximum additional guest backing allowed by the latest
     /// Android memory sample. Never set the ceiling below pages already in use;
