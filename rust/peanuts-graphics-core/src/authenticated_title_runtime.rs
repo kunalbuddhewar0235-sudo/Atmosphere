@@ -72,9 +72,10 @@ use crate::nca_filesystem::{
     read_authenticated_nca_romfs_directory, read_authenticated_nca_romfs_entry_type,
     with_authenticated_nca_filesystem_auto,
     with_authenticated_nca_filesystem_auto_with_title_keys,
+    open_authenticated_nca_romfs_backing, AuthenticatedNcaRomFsBacking,
     NcaFilesystemOpenError,
 };
-use crate::romfs::{RomFsDirectoryEntry, RomFsEntryType, RomFsError};
+use crate::romfs::{RomFsArchive, RomFsDirectoryEntry, RomFsEntryType, RomFsError};
 use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES};
 use crate::package::{
     pfs0::{Pfs0Archive, Pfs0Error},
@@ -759,6 +760,200 @@ fn merge_romfs_directory_entries(
     Ok(lower_priority)
 }
 
+
+/// Random-access NCA entry that owns its PFS0 package descriptor. The wrapper
+/// exposes only the CNMT-selected entry and preserves FileSource fingerprint
+/// checks for every read.
+struct SharedPfs0NcaEntrySource {
+    package: std::sync::Arc<FileSource>,
+    package_len: u64,
+    absolute_offset: u64,
+    entry_size: u64,
+}
+
+impl ReadAt for SharedPfs0NcaEntrySource {
+    fn len(&self) -> u64 {
+        if self.is_stable() { self.entry_size } else { 0 }
+    }
+
+    fn is_stable(&self) -> bool {
+        self.package.is_stable() && self.package.len() == self.package_len
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), crate::package::SourceReadError> {
+        <Self as ReadAt>::read_exact_at(self, offset, output, self.entry_size)
+    }
+
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), crate::package::SourceReadError> {
+        if expected_source_len != self.entry_size || !self.is_stable() {
+            return Err(crate::package::SourceReadError::SourceChanged);
+        }
+        let requested = u64::try_from(output.len())
+            .map_err(|_| crate::package::SourceReadError::OutOfBounds)?;
+        if offset > self.entry_size || requested > self.entry_size - offset {
+            return Err(crate::package::SourceReadError::OutOfBounds);
+        }
+        let absolute = self.absolute_offset.checked_add(offset)
+            .ok_or(crate::package::SourceReadError::OutOfBounds)?;
+        self.package.read_exact_at(absolute, output, self.package_len)
+    }
+}
+
+struct AuthenticatedRomFsFileHandle {
+    backing: std::sync::Arc<AuthenticatedNcaRomFsBacking>,
+    file_offset: u64,
+    file_size: u64,
+}
+
+impl crate::fsp_srv::FspReadOnlyFile for AuthenticatedRomFsFileHandle {
+    fn file_size(&self) -> u64 { self.file_size }
+
+    fn read_file_range(
+        &self,
+        offset: u64,
+        maximum_bytes: u64,
+    ) -> Result<Vec<u8>, crate::fsp_srv::FspError> {
+        use crate::fsp_srv::FspError;
+        if offset > self.file_size {
+            return Err(FspError::InvalidOffset);
+        }
+        let count = usize::try_from(maximum_bytes.min(self.file_size - offset))
+            .map_err(|_| FspError::FileTooLarge)?;
+        let mut output = Vec::new();
+        output.try_reserve_exact(count).map_err(|_| FspError::AllocationFailure)?;
+        output.resize(count, 0);
+        if count != 0 {
+            let data_offset = self.file_offset.checked_add(offset)
+                .ok_or(FspError::InvalidOffset)?;
+            self.backing.read_at(data_offset, &mut output).map_err(|error| match error {
+                crate::package::SourceReadError::SourceChanged => FspError::SourceChanged,
+                crate::package::SourceReadError::OutOfBounds => FspError::InvalidOffset,
+                crate::package::SourceReadError::ReadFailed => FspError::BackendFailure,
+            })?;
+        }
+        Ok(output)
+    }
+}
+
+fn open_authenticated_romfs_file_from_pfs0(
+    package_source: &std::sync::Arc<FileSource>,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+) -> Result<std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyFile>, AuthenticatedTitleRuntimeError> {
+    if !package_source.is_stable() || package_source.len() < 4 {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+    let package_len = package_source.len();
+    let mut magic = [0u8; 4];
+    package_source.read_exact_at(0, &mut magic, package_len)
+        .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if &magic != b"PFS0" {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+
+    let cnmt = discover_verified_cnmt_from_pfs0_package(
+        package_source.as_ref(), prod_keys_contents, title_keys_contents, filesystem_index,
+    ).map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+    let package = Pfs0Archive::parse(package_source.as_ref())
+        .map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+    let catalog = reconcile_verified_cnmt_with_pfs0(&package, &cnmt)
+        .map_err(AuthenticatedTitleRuntimeError::Catalog)?;
+    let matched = catalog.verify_nca_content_hash_default(&package, content_id)
+        .map_err(AuthenticatedTitleRuntimeError::NcaContentHash)?;
+    if matched.content_id() != content_id {
+        return Err(AuthenticatedTitleRuntimeError::NcaContentHash(
+            NcaContentHashError::Catalog(CatalogValidationError::PackageEntryChanged),
+        ));
+    }
+    let content = catalog.find_content(content_id)
+        .ok_or(AuthenticatedTitleRuntimeError::NcaContentHash(
+            NcaContentHashError::Catalog(CatalogValidationError::PackageEntryChanged),
+        ))?;
+    let package_entry = package.entries().get(content.package_entry_index)
+        .ok_or(AuthenticatedTitleRuntimeError::NcaContentHash(
+            NcaContentHashError::Catalog(CatalogValidationError::PackageEntryChanged),
+        ))?;
+    if package_entry.size != matched.size() {
+        return Err(AuthenticatedTitleRuntimeError::NcaContentHash(
+            NcaContentHashError::Catalog(CatalogValidationError::PackageEntryChanged),
+        ));
+    }
+    let absolute_offset = package.data_region_offset()
+        .checked_add(package_entry.offset)
+        .ok_or(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+    if absolute_offset > package_len || matched.size() > package_len - absolute_offset {
+        return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+    }
+
+    let nca_entry: std::sync::Arc<dyn ReadAt + Send + Sync> =
+        std::sync::Arc::new(SharedPfs0NcaEntrySource {
+            package: std::sync::Arc::clone(package_source),
+            package_len,
+            absolute_offset,
+            entry_size: matched.size(),
+        });
+    let backing = std::sync::Arc::new(open_authenticated_nca_romfs_backing(
+        nca_entry, prod_keys_contents, title_keys_contents, filesystem_index,
+    ).map_err(AuthenticatedTitleRuntimeError::NcaFilesystem)?);
+
+    let prefixes = romfs_path_prefixes(path)?;
+    if prefixes.is_empty() {
+        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::ExpectedFile),
+        ));
+    }
+    let archive = RomFsArchive::parse(backing.as_ref())
+        .map_err(|error| AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(error),
+        ))?;
+    let mut found_file = false;
+    for (index, prefix) in prefixes.iter().enumerate() {
+        match archive.entry_type(prefix) {
+            Ok(RomFsEntryType::File) if index + 1 < prefixes.len() => {
+                return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                    NcaFilesystemOpenError::RomFs(RomFsError::ExpectedDirectory),
+                ));
+            }
+            Ok(RomFsEntryType::File) => {
+                found_file = true;
+                break;
+            }
+            Ok(RomFsEntryType::Directory) if index + 1 == prefixes.len() => {
+                return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                    NcaFilesystemOpenError::RomFs(RomFsError::ExpectedFile),
+                ));
+            }
+            Ok(RomFsEntryType::Directory) => {}
+            Err(RomFsError::FileNotFound | RomFsError::DirectoryNotFound) => {}
+            Err(error) => return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                NcaFilesystemOpenError::RomFs(error),
+            )),
+        }
+    }
+    if !found_file {
+        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::FileNotFound),
+        ));
+    }
+    let file = archive.open_file(path)
+        .map_err(|error| AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(error),
+        ))?;
+    Ok(std::sync::Arc::new(AuthenticatedRomFsFileHandle {
+        backing,
+        file_offset: file.data_offset(),
+        file_size: file.file_size(),
+    }))
+}
+
 struct RetainedFspKeyBytes(Vec<u8>);
 
 impl Drop for RetainedFspKeyBytes {
@@ -951,6 +1146,33 @@ impl AuthenticatedTitleRomFsBackend {
         )
     }
 
+    fn open_file_handle_inner(
+        &self,
+        path: &str,
+    ) -> Result<Option<std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyFile>>, AuthenticatedTitleRuntimeError> {
+        if let (Some(update_source), Some(update_content_id)) =
+            (self.update_source.as_ref(), self.update_content_id.as_ref())
+        {
+            match open_authenticated_romfs_file_from_pfs0(
+                update_source, update_content_id, self.prod_keys_contents(),
+                self.title_keys_contents(), self.filesystem_index, path,
+            ) {
+                Ok(handle) => return Ok(Some(handle)),
+                Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat) => return Ok(None),
+                Err(error) if is_missing_romfs_entry(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        match open_authenticated_romfs_file_from_pfs0(
+            &self.base_source, &self.base_content_id, self.prod_keys_contents(),
+            self.title_keys_contents(), self.filesystem_index, path,
+        ) {
+            Ok(handle) => Ok(Some(handle)),
+            Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn read_directory_inner(
         &self,
         path: &str,
@@ -1016,6 +1238,16 @@ impl AuthenticatedTitleRomFsBackend {
 }
 
 impl crate::fsp_srv::FspReadOnlyBackend for AuthenticatedTitleRomFsBackend {
+    fn open_file_handle(
+        &self,
+        path: &str,
+    ) -> Result<Option<std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyFile>>, crate::fsp_srv::FspError> {
+        let path = crate::fsp_srv::normalize_fsp_path(path)
+            .map_err(|_| crate::fsp_srv::FspError::InvalidPath)?;
+        self.open_file_handle_inner(&path)
+            .map_err(|error| map_authenticated_romfs_error_to_fsp(&error))
+    }
+
     fn entry_type(
         &self,
         path: &str,

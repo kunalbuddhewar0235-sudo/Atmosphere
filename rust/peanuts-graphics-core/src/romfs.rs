@@ -444,6 +444,8 @@ pub struct RomFsFileSource<'a> {
 
 impl RomFsFileSource<'_> {
     pub fn file_size(&self) -> u64 { self.file_size }
+    /// Byte offset of this file within the RomFS data view.
+    pub fn data_offset(&self) -> u64 { self.absolute_offset }
 }
 
 impl ReadAt for RomFsFileSource<'_> {

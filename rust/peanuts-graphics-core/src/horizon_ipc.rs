@@ -171,6 +171,7 @@ enum FspObjectState {
     FileSystem(Arc<dyn FspReadOnlyBackend>),
     File {
         backend: Arc<dyn FspReadOnlyBackend>,
+        file_handle: Option<Arc<dyn crate::fsp_srv::FspReadOnlyFile>>,
         path: String,
         file_size: u64,
     },
@@ -6154,17 +6155,30 @@ impl GuestIpcRuntime {
                             return Ok(());
                         }
                         let path = Self::read_fsp_path(process, request)?;
-                        match backend.file_size(&path) {
-                            Ok(file_size) => self.publish_fsp_object(
-                                process, session_index, session, domain,
-                                IpcServiceKind::FspFile,
-                                FspObjectState::File {
-                                    backend: Arc::clone(&backend),
-                                    path,
-                                    file_size,
-                                },
-                                output_domain_ids, output_domain_count, output_handle,
-                            )?,
+                        match backend.open_file_handle(&path) {
+                            Ok(file_handle) => {
+                                let file_size = match file_handle.as_ref() {
+                                    Some(handle) => handle.file_size(),
+                                    None => match backend.file_size(&path) {
+                                        Ok(size) => size,
+                                        Err(_) => {
+                                            *result = RESULT_NOT_SUPPORTED;
+                                            return Ok(());
+                                        }
+                                    },
+                                };
+                                self.publish_fsp_object(
+                                    process, session_index, session, domain,
+                                    IpcServiceKind::FspFile,
+                                    FspObjectState::File {
+                                        backend: Arc::clone(&backend),
+                                        file_handle,
+                                        path,
+                                        file_size,
+                                    },
+                                    output_domain_ids, output_domain_count, output_handle,
+                                )?;
+                            }
                             Err(_) => *result = RESULT_NOT_SUPPORTED,
                         }
                     }
@@ -6204,7 +6218,7 @@ impl GuestIpcRuntime {
                     object.session_object_id == session.object_id
                         && object.domain_object_id == object_key
                 }).map(|object| object.state.clone());
-                let Some(FspObjectState::File { backend, path, file_size }) = state else {
+                let Some(FspObjectState::File { backend, file_handle, path, file_size }) = state else {
                     return Err(HorizonIpcError::InvalidHandle);
                 };
                 match command_id {
@@ -6234,7 +6248,11 @@ impl GuestIpcRuntime {
                         }
                         let count = usize::try_from(requested.min(file_size - offset))
                             .map_err(|_| HorizonIpcError::InvalidMessage)?;
-                        let bytes = match backend.read_file_range(&path, offset, count as u64) {
+                        let bytes = match file_handle.as_ref() {
+                            Some(handle) => handle.read_file_range(offset, count as u64),
+                            None => backend.read_file_range(&path, offset, count as u64),
+                        };
+                        let bytes = match bytes {
                             Ok(bytes) if bytes.len() == count => bytes,
                             _ => {
                                 *result = RESULT_NOT_SUPPORTED;
@@ -15220,6 +15238,7 @@ mod fsp_ipc_tests {
             domain_object_id: 2,
             state: FspObjectState::File {
                 backend: Arc::new(FspMemoryBackend::new()),
+                file_handle: None,
                 path: "asset.bin".to_owned(),
                 file_size: 1,
             },

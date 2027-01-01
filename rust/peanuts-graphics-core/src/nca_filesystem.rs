@@ -15,7 +15,8 @@ use crate::romfs::RomFsError;
 use crate::{
     cnmt_catalog::CnmtHashMatchedNcaEntry,
     nca_crypto::{
-        decrypt_aes_ctr_key, decrypt_nca_header_region, DecryptedNcaHeader, NcaCryptoError,
+        decrypt_aes_ctr_at_offset, decrypt_aes_ctr_key, decrypt_nca_header_region,
+        DecryptedNcaHeader, NcaCryptoError, SecretKey16,
         NCA_HEADER_REGION_SIZE, SECTION_HEADER_OFFSET, SECTION_HEADER_SIZE,
     },
     nca_ctr_reader::{NcaCtrReaderError, NcaCtrSectionSource},
@@ -1004,6 +1005,187 @@ pub fn with_authenticated_nca_filesystem_with_ticket<R>(
             consume(verified, metadata, fs_metadata)
         },
     )
+}
+
+
+/// Owned, authenticated RomFS data backing for a single NCA entry.
+///
+/// Construction requires a production NCA Sign1 check and a complete IVFC
+/// verification. The backing retains the exact immutable NCA source and
+/// zeroizing section key, allowing subsequent FSP reads to decrypt only their
+/// requested byte ranges without repeating the full integrity walk.
+pub(crate) struct AuthenticatedNcaRomFsBacking {
+    entry: std::sync::Arc<dyn ReadAt + Send + Sync>,
+    entry_len: u64,
+    section_offset: u64,
+    data_offset: u64,
+    data_size: u64,
+    section_key: Option<SecretKey16>,
+    upper_iv: u64,
+}
+
+pub(crate) fn open_authenticated_nca_romfs_backing(
+    entry: std::sync::Arc<dyn ReadAt + Send + Sync>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+) -> Result<AuthenticatedNcaRomFsBacking, NcaFilesystemOpenError> {
+    if !entry.is_stable() {
+        return Err(NcaFilesystemOpenError::SourceChanged);
+    }
+    let entry_len = entry.len();
+    let decrypted = read_and_decrypt_nca_header(entry.as_ref(), prod_keys_contents)?;
+    let _authenticated_sign1 =
+        crate::nca_header_signature::verify_production_nca_header_sign1(
+            &decrypted.plaintext[..0x400],
+        ).map_err(NcaFilesystemOpenError::HeaderSign1)?;
+    let metadata = decrypted.metadata;
+    let fs_info = *metadata.file_systems.get(filesystem_index)
+        .ok_or(NcaFilesystemOpenError::FileSystemIndexOutOfRange)?;
+    if fs_info.start_sector == 0 || fs_info.end_sector <= fs_info.start_sector {
+        return Err(NcaFilesystemOpenError::FileSystemMissing);
+    }
+    let header_start = SECTION_HEADER_OFFSET.checked_add(
+        filesystem_index.checked_mul(SECTION_HEADER_SIZE)
+            .ok_or(NcaFilesystemOpenError::FileSystemIndexOutOfRange)?
+    ).ok_or(NcaFilesystemOpenError::FileSystemIndexOutOfRange)?;
+    let header_end = header_start.checked_add(SECTION_HEADER_SIZE)
+        .ok_or(NcaFilesystemOpenError::FileSystemIndexOutOfRange)?;
+    let fs_header = decrypted.plaintext.get(header_start..header_end)
+        .ok_or(NcaFilesystemOpenError::FileSystemIndexOutOfRange)?;
+    let fs_metadata = parse_nca_fs_header(fs_header)
+        .map_err(NcaFilesystemOpenError::FileSystemHeader)?;
+    if fs_metadata.fs_type != NcaFsType::RomFs {
+        return Err(NcaFilesystemOpenError::UnexpectedFileSystemType {
+            expected: NcaFsType::RomFs,
+            actual: fs_metadata.fs_type,
+        });
+    }
+    fs_metadata.validate_contiguous_hashed_romfs()
+        .map_err(NcaFilesystemOpenError::FileSystemHeader)?;
+
+    let section_offset = u64::from(fs_info.start_sector)
+        .checked_mul(0x200)
+        .ok_or(NcaFilesystemOpenError::SectionRangeInvalid)?;
+    let section_size = u64::from(fs_info.end_sector - fs_info.start_sector)
+        .checked_mul(0x200)
+        .ok_or(NcaFilesystemOpenError::SectionRangeInvalid)?;
+    let section_end = section_offset.checked_add(section_size)
+        .ok_or(NcaFilesystemOpenError::SectionRangeInvalid)?;
+    if section_size == 0 || section_end > entry_len {
+        return Err(NcaFilesystemOpenError::SectionRangeInvalid);
+    }
+    let file_system_info = NcaFileSystemInfoFfi {
+        start_sector: fs_info.start_sector,
+        end_sector: fs_info.end_sector,
+        hash_sectors: fs_info.hash_sectors,
+        reserved: fs_info.reserved,
+    };
+
+    let mut section_key = None;
+    let mut upper_iv = 0u64;
+    let verification = match fs_metadata.encryption_type {
+        NcaEncryptionType::None => {
+            let section = PlainNcaSectionSource::new(entry.as_ref(), file_system_info)?;
+            crate::nca_ivfc::verify_nca_romfs_ivfc(fs_header, &section)
+                .map_err(NcaFilesystemOpenError::Ivfc)?
+        }
+        NcaEncryptionType::AesCtr => {
+            let key = if metadata.has_rights_id != 0 {
+                let title_keys = title_keys_contents
+                    .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
+                resolve_title_key(title_keys, &metadata.rights_id)
+                    .map_err(NcaFilesystemOpenError::TitleKeyLookup)?
+            } else {
+                let access_key = parse_key_area_access_key_safe(
+                    prod_keys_contents, metadata.key_index, metadata.proper_key_generation,
+                ).map_err(NcaFilesystemOpenError::KeyAreaAccessKeyParse)?;
+                let encrypted_key_area = decrypted.plaintext.get(0x300..0x400)
+                    .ok_or(NcaFilesystemOpenError::SectionRangeInvalid)?;
+                decrypt_aes_ctr_key(encrypted_key_area, access_key.as_bytes())
+                    .map_err(NcaFilesystemOpenError::KeyAreaUnwrap)?
+            };
+            upper_iv = crate::nca_ctr_reader::parse_nca_aes_ctr_upper_iv(fs_header)
+                .map_err(NcaFilesystemOpenError::CtrReader)?;
+            let section = NcaCtrSectionSource::from_file_system(
+                entry.as_ref(), &key, &metadata, fs_header, filesystem_index,
+            ).map_err(NcaFilesystemOpenError::CtrReader)?;
+            let verified = crate::nca_ivfc::verify_nca_romfs_ivfc(fs_header, &section)
+                .map_err(NcaFilesystemOpenError::Ivfc)?;
+            section_key = Some(key);
+            verified
+        }
+        other => return Err(NcaFilesystemOpenError::UnsupportedEncryption(other as u8)),
+    };
+
+    if !entry.is_stable() || entry.len() != entry_len {
+        return Err(NcaFilesystemOpenError::SourceChanged);
+    }
+    let leaf = verification.leaf;
+    if leaf.size() == 0 || leaf.offset().checked_add(leaf.size())
+        .filter(|end| *end <= section_size).is_none()
+    {
+        return Err(NcaFilesystemOpenError::SectionRangeInvalid);
+    }
+
+    Ok(AuthenticatedNcaRomFsBacking {
+        entry,
+        entry_len,
+        section_offset,
+        data_offset: leaf.offset(),
+        data_size: leaf.size(),
+        section_key,
+        upper_iv,
+    })
+}
+
+impl ReadAt for AuthenticatedNcaRomFsBacking {
+    fn len(&self) -> u64 {
+        if self.is_stable() { self.data_size } else { 0 }
+    }
+
+    fn is_stable(&self) -> bool {
+        self.entry.is_stable() && self.entry.len() == self.entry_len
+    }
+
+    fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
+        if !self.is_stable() {
+            return Err(SourceReadError::SourceChanged);
+        }
+        let requested = u64::try_from(output.len()).map_err(|_| SourceReadError::OutOfBounds)?;
+        if offset > self.data_size || requested > self.data_size - offset {
+            return Err(SourceReadError::OutOfBounds);
+        }
+        let relative = self.data_offset.checked_add(offset)
+            .ok_or(SourceReadError::OutOfBounds)?;
+        let absolute = self.section_offset.checked_add(relative)
+            .ok_or(SourceReadError::OutOfBounds)?;
+        if let Err(error) = self.entry.read_exact_at(absolute, output, self.entry_len) {
+            output.zeroize();
+            return Err(error);
+        }
+        if let Some(key) = self.section_key.as_ref() {
+            if decrypt_aes_ctr_at_offset(
+                output, key.as_bytes(), self.upper_iv, absolute,
+            ).is_err() {
+                output.zeroize();
+                return Err(SourceReadError::OutOfBounds);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_exact_at(
+        &self,
+        offset: u64,
+        output: &mut [u8],
+        expected_source_len: u64,
+    ) -> Result<(), SourceReadError> {
+        if expected_source_len != self.data_size {
+            return Err(SourceReadError::SourceChanged);
+        }
+        self.read_at(offset, output)
+    }
 }
 
 pub fn abi_self_check() -> bool {

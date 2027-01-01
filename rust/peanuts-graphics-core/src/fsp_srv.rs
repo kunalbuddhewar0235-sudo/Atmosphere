@@ -58,9 +58,22 @@ pub enum FspError {
     BackendFailure,
 }
 
+/// A retained, read-only file object. Implementations can pin a validated
+/// backing so FSP reads do not reopen or reauthenticate it.
+pub trait FspReadOnlyFile: Send + Sync {
+    fn file_size(&self) -> u64;
+    fn read_file_range(&self, offset: u64, maximum_bytes: u64) -> Result<Vec<u8>, FspError>;
+}
+
 /// Immutable filesystem view exposed through FSP-SRV. Open files retain path
 /// metadata and read only the requested ranges from authenticated storage.
 pub trait FspReadOnlyBackend: Send + Sync {
+    fn open_file_handle(
+        &self,
+        _path: &str,
+    ) -> Result<Option<Arc<dyn FspReadOnlyFile>>, FspError> {
+        Ok(None)
+    }
     fn entry_type(&self, path: &str) -> Result<FspEntryType, FspError>;
     fn read_file(&self, path: &str, maximum_bytes: u64) -> Result<Arc<[u8]>, FspError>;
     fn read_directory(&self, path: &str) -> Result<Vec<FspDirectoryEntry>, FspError>;
