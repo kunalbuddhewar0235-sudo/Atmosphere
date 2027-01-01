@@ -656,6 +656,28 @@ fn read_romfs_entry_type_from_package_source(
     )
 }
 
+/// Validate the root directory of a selected Data NCA before publishing it
+/// through AOC/FSP. A CNMT Data record alone does not prove that the NCA
+/// contains a valid RomFS; this forces package hash, NCA signature and IVFC
+/// validation before the title advertises the filesystem as mountable.
+fn validate_authenticated_romfs_root(
+    source: &dyn ReadAt,
+    content_id: &[u8; 16],
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+) -> Result<(), AuthenticatedTitleRuntimeError> {
+    match read_romfs_entry_type_from_package_source(
+        source, content_id, prod_keys_contents, title_keys_contents,
+        filesystem_index, "",
+    )? {
+        RomFsEntryType::Directory => Ok(()),
+        RomFsEntryType::File => Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+            NcaFilesystemOpenError::RomFs(RomFsError::ExpectedDirectory),
+        )),
+    }
+}
+
 fn romfs_path_prefixes(path: &str) -> Result<Vec<String>, AuthenticatedTitleRuntimeError> {
     let invalid = || AuthenticatedTitleRuntimeError::NcaFilesystem(
         NcaFilesystemOpenError::RomFs(RomFsError::InvalidPath),
@@ -1464,6 +1486,10 @@ impl AuthenticatedTitleRuntime {
         };
 
         if let Some(base_content_id) = base_romfs_content_id {
+            validate_authenticated_romfs_root(
+                retained_base.as_ref(), &base_content_id, prod_keys_contents,
+                title_keys_contents, filesystem_index,
+            )?;
             let (update_source, update_content_id) = match selected_update {
                 Some((index, content_id)) => (
                     Some(retained_updates.get(index)
@@ -1472,6 +1498,14 @@ impl AuthenticatedTitleRuntime {
                 ),
                 None => (None, None),
             };
+            if let (Some(update_source), Some(update_content_id)) =
+                (update_source.as_ref(), update_content_id.as_ref())
+            {
+                validate_authenticated_romfs_root(
+                    update_source.as_ref(), update_content_id, prod_keys_contents,
+                    title_keys_contents, filesystem_index,
+                )?;
+            }
             let prod_keys = retained_prod_keys.as_ref()
                 .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?.clone();
             let backend: std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend> =
@@ -1505,6 +1539,10 @@ impl AuthenticatedTitleRuntime {
                 title_keys_contents, filesystem_index,
             )?;
             if let Some(content_id) = add_on_content_id {
+                validate_authenticated_romfs_root(
+                    add_on_source.as_ref(), &content_id, prod_keys_contents,
+                    title_keys_contents, filesystem_index,
+                )?;
                 let prod_keys = retained_prod_keys.as_ref()
                     .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?.clone();
                 let backend: std::sync::Arc<dyn crate::fsp_srv::FspReadOnlyBackend> =
