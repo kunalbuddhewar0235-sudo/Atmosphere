@@ -225,9 +225,11 @@ mod android {
         VulkanGraphicsDrawExecutor, VulkanGraphicsExecutorError,
     };
     use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
+    use crate::maxwell_render_target_state::MaxwellColorTargetDescriptor;
     use crate::maxwell_vulkan_draw_description::GuestGpuMemoryReader;
     use crate::maxwell_render_state::MaxwellRenderStateSnapshot;
     use crate::tegra_gpu_memory::TegraGpuMemoryManager;
+    use crate::parallel_runtime_contracts::{GpuAllocationIdentity, ResourceAccess};
     use crate::maxwell_texture_state::{
         MaxwellTextureHeader, MaxwellTextureSampler, DeswizzledTexturePayload,
     };
@@ -236,6 +238,7 @@ mod android {
         GuestSurfaceLayout, GuestSurfaceRequest, HostSurfaceRepresentation, SurfaceLayoutError,
     };
     use ash::{vk, Device, Entry, Instance};
+    use ash::vk::Handle;
     use core::ffi::c_void;
     use std::ffi::CStr;
     use std::marker::PhantomData;
@@ -275,6 +278,9 @@ mod android {
         UnsupportedGuestTextureSampler,
         NoHostVisibleTextureMemoryType,
         TextureUploadAlreadyPending,
+        UnsupportedGuestRenderTargetLayout,
+        InvalidGuestRenderTargetRange,
+        UnsupportedGuestRenderTargetFormat,
     }
 
     impl From<vk::Result> for VulkanAndroidBootstrapError {
@@ -740,6 +746,119 @@ mod android {
     }
 
 
+    /// One B197 PITCH color target backed by a guest VkBuffer allocation.
+    /// The target image is copied back in the guest's linear pitch layout.
+    /// Block-linear, array and depth surfaces are rejected by the descriptor gate.
+    pub struct VulkanGuestColorTarget {
+        device: Arc<Device>,
+        accounting_charge: Option<VramChargeLease>,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        image_view: vk::ImageView,
+        render_pass: vk::RenderPass,
+        framebuffer: vk::Framebuffer,
+        descriptor: MaxwellColorTargetDescriptor,
+        allocation: GpuAllocationIdentity,
+        guest_buffer: vk::Buffer,
+        guest_buffer_offset: u64,
+        writeback_byte_len: u64,
+    }
+
+    impl VulkanGuestColorTarget {
+        pub fn descriptor(&self) -> MaxwellColorTargetDescriptor { self.descriptor }
+        pub fn allocation(&self) -> GpuAllocationIdentity { self.allocation }
+        pub fn image(&self) -> vk::Image { self.image }
+        pub fn image_view(&self) -> vk::ImageView { self.image_view }
+        pub fn render_pass(&self) -> vk::RenderPass { self.render_pass }
+        pub fn framebuffer(&self) -> vk::Framebuffer { self.framebuffer }
+        pub fn format(&self) -> vk::Format { self.descriptor.format.vk_format }
+        pub fn extent(&self) -> vk::Extent2D {
+            vk::Extent2D { width: self.descriptor.width, height: self.descriptor.height }
+        }
+
+        /// Record image-to-guest-buffer writeback after ending this target's
+        /// render pass. The caller must include allocation.resource_id in the
+        /// prepared submission's GPU-write resource set.
+        pub unsafe fn record_pitch_writeback(
+            &self,
+            device: &Device,
+            command_buffer: vk::CommandBuffer,
+        ) {
+            let regions = [vk::BufferImageCopy::default()
+                .buffer_offset(self.guest_buffer_offset)
+                .buffer_row_length(0)
+                .buffer_image_height(0)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_offset(vk::Offset3D { x: 0, y: 0, z: 0 })
+                .image_extent(vk::Extent3D {
+                    width: self.descriptor.width,
+                    height: self.descriptor.height,
+                    depth: 1,
+                })];
+            unsafe {
+                device.cmd_copy_image_to_buffer(
+                    command_buffer,
+                    self.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    self.guest_buffer,
+                    &regions,
+                );
+                let barriers = [vk::BufferMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(
+                        vk::AccessFlags::SHADER_READ
+                            | vk::AccessFlags::TRANSFER_READ
+                            | vk::AccessFlags::VERTEX_ATTRIBUTE_READ
+                            | vk::AccessFlags::INDEX_READ
+                            | vk::AccessFlags::UNIFORM_READ,
+                    )
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(self.guest_buffer)
+                    .offset(self.guest_buffer_offset)
+                    .size(self.writeback_byte_len)];
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::ALL_COMMANDS,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &barriers,
+                    &[],
+                );
+            }
+        }
+    }
+
+    impl Drop for VulkanGuestColorTarget {
+        fn drop(&mut self) {
+            unsafe {
+                if self.framebuffer != vk::Framebuffer::null() {
+                    self.device.destroy_framebuffer(self.framebuffer, None);
+                }
+                if self.render_pass != vk::RenderPass::null() {
+                    self.device.destroy_render_pass(self.render_pass, None);
+                }
+                if self.image_view != vk::ImageView::null() {
+                    self.device.destroy_image_view(self.image_view, None);
+                }
+                if self.image != vk::Image::null() {
+                    self.device.destroy_image(self.image, None);
+                }
+                if self.memory != vk::DeviceMemory::null() {
+                    self.device.free_memory(self.memory, None);
+                }
+            }
+            drop(self.accounting_charge.take());
+        }
+    }
+
+
     /// Device-owned Vulkan sampler. Destroy this after all descriptors and
     /// submitted draws referencing it have retired.
     pub struct VulkanGuestTextureSampler {
@@ -1116,6 +1235,194 @@ mod android {
                 pending_upload: None,
                 source_identity: None,
                 source_revision: None,
+            })
+        }
+
+
+        /// Create a Vulkan attachment for a B197 PITCH target and bind its
+        /// output to the exact guest native VkBuffer range. Only single-layer
+        /// PITCH targets are accepted until block-linear writeback is available.
+        pub fn create_guest_color_target(
+            &self,
+            memory_manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
+            descriptor: MaxwellColorTargetDescriptor,
+        ) -> Result<VulkanGuestColorTarget, VulkanAndroidBootstrapError> {
+            let writeback_byte_len = descriptor.pitch_writeback_byte_len()
+                .map_err(|_| VulkanAndroidBootstrapError::UnsupportedGuestRenderTargetLayout)?;
+            let resolved = memory_manager.resolve_native_gpu_address(
+                descriptor.gpu_address,
+                writeback_byte_len,
+                ResourceAccess::WriteOnly,
+            ).map_err(|_| VulkanAndroidBootstrapError::InvalidGuestRenderTargetRange)?;
+            let alignment = u64::from(descriptor.format.bytes_per_pixel).max(4);
+            if resolved.allocation_offset % alignment != 0
+                || resolved.requested_bytes != writeback_byte_len
+                || resolved.contiguous_bytes < writeback_byte_len
+            {
+                return Err(VulkanAndroidBootstrapError::InvalidGuestRenderTargetRange);
+            }
+            let guest_buffer = vk::Buffer::from_raw(resolved.native_handle);
+            if guest_buffer == vk::Buffer::null() {
+                return Err(VulkanAndroidBootstrapError::InvalidGuestRenderTargetRange);
+            }
+            let format = descriptor.format.vk_format;
+            let properties = unsafe {
+                self.instance.get_physical_device_format_properties(self.physical_device, format)
+            };
+            let required = vk::FormatFeatureFlags::COLOR_ATTACHMENT
+                | vk::FormatFeatureFlags::TRANSFER_SRC;
+            if !properties.optimal_tiling_features.contains(required) {
+                return Err(VulkanAndroidBootstrapError::UnsupportedGuestRenderTargetFormat);
+            }
+            let image_info = vk::ImageCreateInfo::default()
+                .image_type(vk::ImageType::TYPE_2D)
+                .format(format)
+                .extent(vk::Extent3D {
+                    width: descriptor.width,
+                    height: descriptor.height,
+                    depth: 1,
+                })
+                .mip_levels(1)
+                .array_layers(1)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .tiling(vk::ImageTiling::OPTIMAL)
+                .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED);
+            let image = unsafe { self.device.create_image(&image_info, None)? };
+            let requirements = unsafe { self.device.get_image_memory_requirements(image) };
+            let memory_type_index = (0..self.memory_properties.memory_type_count)
+                .filter(|index| requirements.memory_type_bits & (1u32 << index) != 0)
+                .find(|index| self.memory_properties.memory_types[*index as usize]
+                    .property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL))
+                .or_else(|| (0..self.memory_properties.memory_type_count)
+                    .find(|index| requirements.memory_type_bits & (1u32 << index) != 0));
+            let Some(memory_type_index) = memory_type_index else {
+                unsafe { self.device.destroy_image(image, None); }
+                return Err(VulkanAndroidBootstrapError::NoCompatibleImageMemoryType);
+            };
+            let accounting_charge = match memory_manager.charge_external_backing_lease(requirements.size) {
+                Ok(charge) => charge,
+                Err(_) => {
+                    unsafe { self.device.destroy_image(image, None); }
+                    return Err(VulkanAndroidBootstrapError::GuestGpuMemoryBudgetExceeded);
+                }
+            };
+            let allocation_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(requirements.size)
+                .memory_type_index(memory_type_index);
+            let memory = match unsafe { self.device.allocate_memory(&allocation_info, None) } {
+                Ok(memory) => memory,
+                Err(error) => {
+                    unsafe { self.device.destroy_image(image, None); }
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            };
+            if let Err(error) = unsafe { self.device.bind_image_memory(image, memory, 0) } {
+                unsafe {
+                    self.device.free_memory(memory, None);
+                    self.device.destroy_image(image, None);
+                }
+                return Err(VulkanAndroidBootstrapError::Vulkan(error));
+            }
+            let view_info = vk::ImageViewCreateInfo::default()
+                .image(image)
+                .view_type(vk::ImageViewType::TYPE_2D)
+                .format(format)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                });
+            let image_view = match unsafe { self.device.create_image_view(&view_info, None) } {
+                Ok(view) => view,
+                Err(error) => {
+                    unsafe {
+                        self.device.destroy_image(image, None);
+                        self.device.free_memory(memory, None);
+                    }
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            };
+            let attachments = [vk::AttachmentDescription::default()
+                .format(format)
+                .samples(vk::SampleCountFlags::TYPE_1)
+                .load_op(vk::AttachmentLoadOp::CLEAR)
+                .store_op(vk::AttachmentStoreOp::STORE)
+                .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .initial_layout(vk::ImageLayout::UNDEFINED)
+                .final_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)];
+            let color_reference = vk::AttachmentReference::default()
+                .attachment(0)
+                .layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            let subpass = vk::SubpassDescription::default()
+                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                .color_attachments(std::slice::from_ref(&color_reference));
+            let dependencies = [
+                vk::SubpassDependency::default()
+                    .src_subpass(vk::SUBPASS_EXTERNAL)
+                    .dst_subpass(0)
+                    .src_stage_mask(vk::PipelineStageFlags::TOP_OF_PIPE)
+                    .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE),
+                vk::SubpassDependency::default()
+                    .src_subpass(0)
+                    .dst_subpass(vk::SUBPASS_EXTERNAL)
+                    .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                    .dst_stage_mask(vk::PipelineStageFlags::TRANSFER)
+                    .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+            ];
+            let render_pass_info = vk::RenderPassCreateInfo::default()
+                .attachments(&attachments)
+                .subpasses(std::slice::from_ref(&subpass))
+                .dependencies(&dependencies);
+            let render_pass = match unsafe { self.device.create_render_pass(&render_pass_info, None) } {
+                Ok(render_pass) => render_pass,
+                Err(error) => {
+                    unsafe {
+                        self.device.destroy_image_view(image_view, None);
+                        self.device.destroy_image(image, None);
+                        self.device.free_memory(memory, None);
+                    }
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            };
+            let framebuffer_attachments = [image_view];
+            let framebuffer_info = vk::FramebufferCreateInfo::default()
+                .render_pass(render_pass)
+                .attachments(&framebuffer_attachments)
+                .width(descriptor.width)
+                .height(descriptor.height)
+                .layers(1);
+            let framebuffer = match unsafe { self.device.create_framebuffer(&framebuffer_info, None) } {
+                Ok(framebuffer) => framebuffer,
+                Err(error) => {
+                    unsafe {
+                        self.device.destroy_render_pass(render_pass, None);
+                        self.device.destroy_image_view(image_view, None);
+                        self.device.destroy_image(image, None);
+                        self.device.free_memory(memory, None);
+                    }
+                    return Err(VulkanAndroidBootstrapError::Vulkan(error));
+                }
+            };
+            Ok(VulkanGuestColorTarget {
+                device: Arc::clone(&self.device),
+                accounting_charge: Some(accounting_charge),
+                image,
+                memory,
+                image_view,
+                render_pass,
+                framebuffer,
+                descriptor,
+                allocation: resolved.allocation,
+                guest_buffer,
+                guest_buffer_offset: resolved.allocation_offset,
+                writeback_byte_len,
             })
         }
 
@@ -2607,7 +2914,11 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{TrackedGuestTexturePresent, VulkanAndroidBootstrapError, VulkanAndroidDevice, VulkanAndroidGpuMemoryManager, VulkanGuestSurfaceImage, VulkanGuestTextureSampler, VulkanGuestTextureResource};
+pub use android::{
+    TrackedGuestTexturePresent, VulkanAndroidBootstrapError, VulkanAndroidDevice,
+    VulkanAndroidGpuMemoryManager, VulkanGuestColorTarget, VulkanGuestSurfaceImage,
+    VulkanGuestTextureSampler, VulkanGuestTextureResource,
+};
 
 #[cfg(test)]
 mod tests {
