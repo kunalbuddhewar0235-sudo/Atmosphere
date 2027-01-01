@@ -650,6 +650,30 @@ pub struct CompiledGuestGraphicsShaderPair {
 }
 
 impl CompiledGuestGraphicsShaderPair {
+    /// Upper bound on the owned heap storage retained by this compiled pair.
+    ///
+    /// This includes the backing capacities of both SPIR-V word buffers and
+    /// conservative bucket/control-byte storage for the descriptor maps. The
+    /// returned value is suitable for a persistent System-core pool lease.
+    pub fn resident_memory_bytes(&self) -> Option<u64> {
+        let vertex_words = self.vertex_spirv.words.capacity()
+            .checked_mul(core::mem::size_of::<u32>())?;
+        let fragment_words = self.fragment_spirv.words.capacity()
+            .checked_mul(core::mem::size_of::<u32>())?;
+        let vertex_input_buckets = self.vertex_inputs.capacity().checked_mul(2)?;
+        let constant_buffer_buckets = self.constant_buffers.capacity().checked_mul(2)?;
+        let vertex_input_bytes = vertex_input_buckets
+            .checked_mul(core::mem::size_of::<(u8, [bool; 4])>() + 1)?;
+        let constant_buffer_bytes = constant_buffer_buckets
+            .checked_mul(core::mem::size_of::<(u32, u64)>() + 1)?;
+        let total = core::mem::size_of::<Self>()
+            .checked_add(vertex_words)?
+            .checked_add(fragment_words)?
+            .checked_add(vertex_input_bytes)?
+            .checked_add(constant_buffer_bytes)?;
+        u64::try_from(total).ok()
+    }
+
     /// Decodes, validates linkage, and emits SPIR-V 1.3 for a raw GM20B VS/FS pair.
     /// Fails closed on any unsupported SPH field, opcode, linkage gap, or invalid SPIR-V.
     pub fn from_gm20b_programs(
