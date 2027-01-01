@@ -908,6 +908,8 @@ fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
         AuthenticatedTitleRuntimeError::Catalog(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ContentSetResolution(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::NcaContentHash(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::NcaFilesystem(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::NcaContentTypeMismatch { .. } => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::MetadataNcaDiscovery(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Pfs0(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::XciPackageSource(_) => TITLE_SESSION_LOAD_FAILED,
