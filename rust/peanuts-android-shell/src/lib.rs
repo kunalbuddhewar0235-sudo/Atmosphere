@@ -1158,6 +1158,8 @@ pub fn android_main(app: AndroidApp) {
     app.enable_motion_axis(Axis::Ltrigger);
     app.enable_motion_axis(Axis::Rtrigger);
 
+    let mut diagnostic_ui = DiagnosticUiModel::default();
+    diagnostic_ui.push_log(DiagnosticLogLevel::Info, "RUST NATIVE DIAGNOSTIC UI STARTED");
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
@@ -1165,6 +1167,8 @@ pub fn android_main(app: AndroidApp) {
     let mut frame_pacer = FramePacer::default();
     let mut last_memory_policy_update: Option<Instant> = None;
     let memory_policy_interval = Duration::from_secs(5);
+    let mut last_diagnostic_environment_update: Option<Instant> = None;
+    let diagnostic_environment_interval = Duration::from_secs(1);
 
     while !destroy_requested {
         let event_wait = frame_pacer.wait_duration(
@@ -1254,6 +1258,29 @@ pub fn android_main(app: AndroidApp) {
                                     }
                                 }
                                 let graphics_limits = gpu.graphics_device_limits();
+                                diagnostic_ui.update_environment(collect_diagnostic_environment(
+                                    &gpu,
+                                    active_title_session_handle().is_some(),
+                                ));
+                                diagnostic_ui.push_log(
+                                    DiagnosticLogLevel::Info,
+                                    &format!(
+                                        "VULKAN READY: {} / SWAPCHAIN {}X{}",
+                                        gpu.physical_device_name(),
+                                        gpu.swapchain_info().map_or(0, |info| info.extent.width),
+                                        gpu.swapchain_info().map_or(0, |info| info.extent.height),
+                                    ),
+                                );
+                                let diagnostic_ui_batch = match diagnostic_ui.build_draw_batch() {
+                                    Ok(batch) => Some(batch),
+                                    Err(error) => {
+                                        diagnostic_ui.push_log(
+                                            DiagnosticLogLevel::Error,
+                                            &format!("DIAGNOSTICS UI BUILD FAILED: {error:?}"),
+                                        );
+                                        None
+                                    }
+                                };
                                 #[cfg(feature = "bringup-diagnostics")]
                                 let bringup_batch = {
                                     let result = MaxwellBringupTriangleFixture::try_new()
@@ -1272,9 +1299,11 @@ pub fn android_main(app: AndroidApp) {
                                 };
                                 #[cfg(not(feature = "bringup-diagnostics"))]
                                 let bringup_batch: Option<StagedGraphicsDrawBatch> = None;
-                                let initial_upload = bringup_batch
+                                let initial_upload = diagnostic_ui_batch
                                     .as_ref()
-                                    .map_or(4096, |batch| batch.staging_bytes.len() as u64);
+                                    .map_or(4096, |batch| batch.staging_bytes.len() as u64)
+                                    .max(bringup_batch.as_ref()
+                                        .map_or(4096, |batch| batch.staging_bytes.len() as u64));
                                 let graphics_executor = match gpu.create_graphics_draw_executor(initial_upload) {
                                     Ok(executor) => Some(executor),
                                     Err(error) => {
@@ -1288,6 +1317,8 @@ pub fn android_main(app: AndroidApp) {
                                     frame_coordinator: LiveTitleFrameCoordinator::new(),
                                     graphics_executor,
                                     bringup_batch,
+                                    diagnostic_ui_batch,
+                                    diagnostic_ui_revision: diagnostic_ui.revision(),
                                     guest_buffer_upload_cache: GuestGpuUploadCache::default(),
                                     next_gpu_memory_submission_serial: 1,
                                     pending_gpu_memory_submission_serial: None,
@@ -1356,6 +1387,16 @@ pub fn android_main(app: AndroidApp) {
                     if let Ok(mut input_events) = app.input_events_iter() {
                         while input_events.next(|input| {
                             input_events_seen = input_events_seen.saturating_add(1);
+                            let ui_status = handle_diagnostic_ui_input(
+                                input,
+                                &app,
+                                &mut diagnostic_ui,
+                                touch_width,
+                                touch_height,
+                            );
+                            if ui_status == InputStatus::Handled {
+                                return ui_status;
+                            }
                             handle_android_input_event(
                                 input,
                                 input_session,
@@ -1384,6 +1425,19 @@ pub fn android_main(app: AndroidApp) {
 
         if destroy_requested {
             break;
+        }
+
+        let environment_now = Instant::now();
+        if last_diagnostic_environment_update.is_none_or(|last| {
+            environment_now.saturating_duration_since(last) >= diagnostic_environment_interval
+        }) {
+            if let Some(active) = active_vulkan_window.as_ref() {
+                diagnostic_ui.update_environment(collect_diagnostic_environment(
+                    &active._gpu,
+                    active_title_session_handle().is_some(),
+                ));
+            }
+            last_diagnostic_environment_update = Some(environment_now);
         }
 
         // Refresh the process-owned guest backing ceiling after memory pressure
@@ -1458,6 +1512,22 @@ pub fn android_main(app: AndroidApp) {
         // avoids the previous ~120 FPS render loop while preserving FIFO vsync.
         if let Some(active) = active_vulkan_window.as_mut() {
             if active._gpu.swapchain_info().is_some() {
+                if active.diagnostic_ui_revision != diagnostic_ui.revision() {
+                    match diagnostic_ui.build_draw_batch() {
+                        Ok(batch) => {
+                            active.diagnostic_ui_batch = Some(batch);
+                            active.diagnostic_ui_revision = diagnostic_ui.revision();
+                        }
+                        Err(error) => {
+                            diagnostic_ui.push_log(
+                                DiagnosticLogLevel::Error,
+                                &format!("DIAGNOSTICS UI FRAME BUILD FAILED: {error:?}"),
+                            );
+                            active.diagnostic_ui_batch = None;
+                            active.diagnostic_ui_revision = diagnostic_ui.revision();
+                        }
+                    }
+                }
                 let clear = [0.012, 0.020, 0.035, 1.0];
                 let mut backend = AndroidTitleSessionDrawBackend;
                         log_retire_outcome(retire_active_frame(active, &mut backend));
@@ -1561,7 +1631,7 @@ pub fn android_main(app: AndroidApp) {
                     // Never draw it over a live guest batch that failed staging.
                     let present_result = match (
                         active.graphics_executor.as_mut(),
-                        active.bringup_batch.as_ref(),
+                        active.diagnostic_ui_batch.as_ref(),
                     ) {
                         (Some(executor), Some(batch)) => {
                             active._gpu.present_graphics_draws(clear, executor, batch)
