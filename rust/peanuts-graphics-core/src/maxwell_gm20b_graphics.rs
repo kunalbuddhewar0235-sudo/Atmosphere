@@ -31,10 +31,12 @@ use crate::maxwell_shader_instruction::MaxwellShaderInstructionWord;
 use crate::maxwell_shader_ir::ShaderStage;
 use crate::maxwell_shader_program::{
     MaxwellShaderProgramView, ShaderProgramReadError, ShaderProgramWordKind,
+    GRAPHICS_SHADER_HEADER_BYTES, MAX_SHADER_PROGRAM_CODE_BYTES,
 };
 use crate::maxwell_sm53_fadd::{decode_sm53_fadd, MaxwellSm53FAddSource2, SM53_CBUF_WORDS};
 use crate::maxwell_sph::{
-    parse_maxwell_sph_v3_for_stage, MaxwellSphHeader, SphError, SphInterpMode, SphStageIo,
+    parse_maxwell_sph_v3_for_stage, MaxwellSphHeader, SphError, SphInterpMode,
+    SphShaderType, SphStageIo,
     ATTR_OFFSET_GENERIC_BASE, ATTR_OFFSET_GENERIC_END, ATTR_OFFSET_POSITION_BASE,
     MAXWELL_COLOR_TARGET_COUNT,
 };
