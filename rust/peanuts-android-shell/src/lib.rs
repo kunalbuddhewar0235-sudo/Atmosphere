@@ -1511,7 +1511,8 @@ struct LauncherState {
     browser_scroll_offset: usize,
     browser_truncated: bool,
     browser_touch: Option<BrowserTouchState>,
-    storage_access: bool,
+    content_selected_index: usize,
+    shared_root_accessible: bool,
     registry_dir: PathBuf,
     settings_file: PathBuf,
     #[cfg(feature = "graphics-diagnostics")]
@@ -1541,8 +1542,8 @@ impl LauncherState {
         let _ = std::fs::create_dir_all(&settings_dir);
         let _ = std::fs::create_dir_all(&games_dir);
         let _ = std::fs::create_dir_all(&keys_dir);
-        let storage_access = storage::shared_storage_is_accessible();
-        let browser_dir = if storage_access { storage::shared_storage_root() } else { games_dir.clone() };
+        let shared_root_accessible = storage::shared_storage_root_is_accessible();
+        let browser_dir = if shared_root_accessible { storage::shared_storage_root() } else { games_dir.clone() };
         let mut state = Self {
             games_dir, keys_dir, entries: Vec::new(), selected_index: 0,
             target_fps: 60,
@@ -1551,7 +1552,8 @@ impl LauncherState {
             screen: LauncherScreen::Library, browser_mode: None, browser_dir,
             browser_entries: Vec::new(), browser_selected_index: 0,
             browser_scroll_offset: 0, browser_truncated: false, browser_touch: None,
-            storage_access, registry_dir, settings_file,
+            content_selected_index: 0,
+            shared_root_accessible, registry_dir, settings_file,
             #[cfg(feature = "graphics-diagnostics")]
             diagnostics_open: false,
             #[cfg(feature = "graphics-diagnostics")]
@@ -1770,8 +1772,12 @@ impl LauncherState {
             if (155.0..285.0).contains(&logical_x) { self.open_browser(storage::BrowserMode::GameFolder); return true; }
             if (292.0..387.0).contains(&logical_x) { self.screen = LauncherScreen::KeyManager; return true; }
             if (394.0..540.0).contains(&logical_x) {
-                if self.entries.get(self.selected_index).is_some() { self.screen = LauncherScreen::ContentManager; }
-                else { self.status = String::from("SELECT A BASE GAME FIRST"); }
+                if self.entries.get(self.selected_index).is_some() {
+                    self.content_selected_index = 0;
+                    self.screen = LauncherScreen::ContentManager;
+                } else {
+                    self.status = String::from("SELECT A BASE GAME FIRST");
+                }
                 return true;
             }
         }
@@ -1785,7 +1791,7 @@ impl LauncherState {
         self.browser_scroll_offset = 0;
         self.browser_truncated = false;
         self.browser_touch = None;
-        self.browser_dir = if self.storage_access { storage::shared_storage_root() } else { self.games_dir.clone() };
+        self.browser_dir = if self.shared_root_accessible { storage::shared_storage_root() } else { self.games_dir.clone() };
         self.refresh_browser();
     }
 
@@ -1988,11 +1994,15 @@ impl LauncherState {
                 };
                 let kind = if mode == storage::BrowserMode::UpdatePackage { storage::ContentKind::Update } else { storage::ContentKind::Dlc };
                 match storage::register_content_package(&self.registry_dir, &base.path, &entry.path, kind) {
-                    Ok(()) => self.status = String::from("PACKAGE REGISTERED; NOT MOUNTED YET"),
+                    Ok(()) => self.status = String::from("REGISTERED; CNMT/NCA AUTHENTICATION AND AVAILABLE CONTENT MOUNTS OCCUR AT TITLE LAUNCH"),
                     Err(error) => self.status = error,
                 }
                 self.screen = LauncherScreen::ContentManager;
                 self.browser_mode = None;
+                self.content_selected_index = storage::read_content_packages(
+                    &self.registry_dir,
+                    &self.entries[self.selected_index].path,
+                ).len().saturating_sub(1);
             }
         }
     }
@@ -2069,17 +2079,12 @@ impl LauncherState {
                 canvas.text("SWIPE UP/DOWN TO SCROLL", 728.0, 174.0, 0.85, white, 32);
                 canvas.text("TAP A FOLDER TO OPEN", 728.0, 202.0, 0.85, muted, 30);
                 canvas.text("USE CURRENT FOLDER", 728.0, 230.0, 0.85, muted, 30);
-                canvas.text(if self.storage_access { "SHARED STORAGE ACCESS OK" } else { "ALL-FILES ACCESS OFF" }, 728.0, 270.0, 0.82, warning, 32);
-                if !self.storage_access {
-                    canvas.text("SETTINGS > APPS > SPECIAL APP", 728.0, 305.0, 0.72, muted, 34);
-                    canvas.text("ACCESS > ALL FILES ACCESS", 728.0, 330.0, 0.72, muted, 34);
-                    canvas.text("ALLOW PEANUTS ATMOSPHERE", 728.0, 355.0, 0.72, muted, 34);
-                    canvas.text("RETURN AND TAP RECHECK", 728.0, 380.0, 0.72, warning, 34);
-                } else {
-                    canvas.text("ANDROID/DATA AND ANDROID/OBB", 728.0, 305.0, 0.65, muted, 34);
-                    canvas.text("ARE RESTRICTED BY ANDROID", 728.0, 330.0, 0.65, muted, 34);
-                    canvas.text("ON RECENT RELEASES", 728.0, 355.0, 0.65, muted, 34);
-                }
+                canvas.text(if self.shared_root_accessible { "SHARED STORAGE ROOT REACHABLE" } else { "SHARED STORAGE ROOT BLOCKED" }, 728.0, 270.0, 0.72, warning, 36);
+                canvas.text("SETTINGS > APPS > SPECIAL ACCESS", 728.0, 305.0, 0.60, muted, 38);
+                canvas.text("ALL FILES ACCESS > PEANUTS", 728.0, 330.0, 0.60, muted, 38);
+                canvas.text("ENABLE, THEN REOPEN THIS BROWSER.", 728.0, 355.0, 0.56, warning, 40);
+                canvas.text("FOLDERS ARE CHECKED WHEN OPENED.", 728.0, 385.0, 0.56, muted, 40);
+                canvas.text("ANDROID/DATA AND ANDROID/OBB", 728.0, 410.0, 0.58, warning, 38);
                 if matches!(mode, storage::BrowserMode::ProdKeys | storage::BrowserMode::TitleKeys) {
                     canvas.text("KEYS COPIED TO PRIVATE", 728.0, 410.0, 0.72, muted, 30);
                     canvas.text("APP STORAGE AFTER IMPORT", 728.0, 431.0, 0.72, muted, 30);
@@ -2089,11 +2094,11 @@ impl LauncherState {
                 }
                 canvas.rect(28.0, 455.0, 120.0, 36.0, button);
                 canvas.rect(165.0, 455.0, 220.0, 36.0, button);
-                canvas.rect(475.0, 455.0, 170.0, 36.0, if self.storage_access { row } else { button });
+                canvas.rect(475.0, 455.0, 170.0, 36.0, button);
                 canvas.rect(800.0, 455.0, 120.0, 36.0, button);
                 canvas.text("UP", 70.0, 466.0, 1.1, white, 8);
                 canvas.text(if mode == storage::BrowserMode::GameFolder { "USE THIS FOLDER" } else { "OPEN SELECTED" }, 190.0, 466.0, 1.0, white, 22);
-                canvas.text(if self.storage_access { "REFRESH" } else { "HOW TO GRANT" }, 486.0, 466.0, 0.85, white, 26);
+                canvas.text("RECHECK ACCESS", 486.0, 466.0, 0.78, white, 26);
                 canvas.text("CANCEL", 825.0, 466.0, 1.0, white, 12);
             }
             LauncherScreen::KeyManager => {
@@ -2117,22 +2122,41 @@ impl LauncherState {
                     let dlc = links.iter().filter(|(kind, _)| *kind == storage::ContentKind::Dlc).count();
                     canvas.text(&format!("REGISTERED UPDATES: {updates}"), 48.0, 185.0, 1.25, white, 32);
                     canvas.text(&format!("REGISTERED DLC: {dlc}"), 48.0, 230.0, 1.25, white, 32);
-                    let mut y = 275.0;
-                    for (kind, path) in links.iter().take(3) {
-                        let label = format!("{} {}", if *kind == storage::ContentKind::Update { "UPDATE" } else { "DLC" }, path.file_name().unwrap_or_default().to_string_lossy());
-                        canvas.text(&truncate_ascii(&label, 62), 48.0, y, 0.9, muted, 62);
-                        y += 30.0;
+                    let visible_start = self.content_selected_index.saturating_sub(2)
+                        .min(links.len().saturating_sub(5));
+                    for visible in 0..5 {
+                        let index = visible_start + visible;
+                        let Some((kind, path)) = links.get(index) else { break; };
+                        let label = format!(
+                            "{} {}",
+                            if *kind == storage::ContentKind::Update { "UPDATE" } else { "DLC" },
+                            path.file_name().unwrap_or_default().to_string_lossy(),
+                        );
+                        let y = 265.0 + visible as f32 * 31.0;
+                        canvas.rect(
+                            40.0, y, 645.0, 28.0,
+                            if index == self.content_selected_index { selected } else { row },
+                        );
+                        canvas.text(&truncate_ascii(&label, 60), 48.0, y + 8.0, 0.78, white, 60);
+                    }
+                    if links.len() > 5 {
+                        canvas.text(
+                            &format!("SHOWING {}-{} OF {}: USE UP/DOWN", visible_start + 1, (visible_start + 5).min(links.len()), links.len()),
+                            48.0, 430.0, 0.62, muted, 68,
+                        );
                     }
                 } else {
                     canvas.text("SELECT A BASE GAME FIRST", 48.0, 185.0, 1.2, warning, 36);
                 }
-                canvas.rect(40.0, 355.0, 260.0, 52.0, button);
-                canvas.rect(325.0, 355.0, 260.0, 52.0, button);
+                canvas.rect(730.0, 165.0, 190.0, 52.0, button);
+                canvas.rect(730.0, 235.0, 190.0, 52.0, button);
+                canvas.rect(730.0, 305.0, 190.0, 52.0, button);
                 canvas.rect(800.0, 455.0, 120.0, 36.0, button);
-                canvas.text("ADD UPDATE", 82.0, 375.0, 1.2, white, 24);
-                canvas.text("ADD DLC", 390.0, 375.0, 1.2, white, 20);
+                canvas.text("ADD UPDATE", 760.0, 185.0, 1.05, white, 20);
+                canvas.text("ADD DLC", 780.0, 255.0, 1.05, white, 20);
+                canvas.text("REMOVE SELECTED", 737.0, 325.0, 0.75, white, 26);
                 canvas.text("BACK", 840.0, 466.0, 1.0, white, 10);
-                canvas.text("SELECTED CONTENT IS NOT MOUNTED BY THIS BUILD", 42.0, 440.0, 0.85, warning, 54);
+                canvas.text("CNMT/NCA AUTH AT LAUNCH; AVAILABLE DLC DATA ROMFS IS MOUNTED VIA FSP", 42.0, 440.0, 0.53, warning, 86);
             }
             LauncherScreen::Library => {}
         }
@@ -2147,9 +2171,13 @@ impl LauncherState {
                 let mode = self.browser_mode.unwrap_or(storage::BrowserMode::GameFolder);
                 if y >= 445.0 && x >= 790.0 { self.close_subscreen(); return true; }
                 if y >= 445.0 && (475.0..645.0).contains(&x) {
-                    if !self.storage_access {
-                        self.status = String::from("SETTINGS > APPS > SPECIAL APP ACCESS > ALL FILES ACCESS > PEANUTS > ALLOW; RETURN AND RECHECK");
-                    } else { self.refresh_browser(); }
+                    self.shared_root_accessible = storage::shared_storage_root_is_accessible();
+                    self.status = if self.shared_root_accessible {
+                        String::from("SHARED ROOT REACHABLE; EACH SUBFOLDER IS TESTED WHEN OPENED")
+                    } else {
+                        String::from("SHARED ROOT NOT ACCESSIBLE; CHECK ANDROID ALL-FILES ACCESS SETTINGS")
+                    };
+                    self.refresh_browser();
                     return true;
                 }
                 if y >= 445.0 && (165.0..385.0).contains(&x) {
@@ -2172,11 +2200,42 @@ impl LauncherState {
                 true
             }
             LauncherScreen::ContentManager => {
-                if y >= 445.0 && x >= 790.0 { self.screen = LauncherScreen::Library; }
-                else if (350.0..415.0).contains(&y) && (40.0..300.0).contains(&x) {
+                if y >= 445.0 && x >= 790.0 {
+                    self.screen = LauncherScreen::Library;
+                } else if (265.0..420.0).contains(&y) && (40.0..690.0).contains(&x) {
+                    if let Some(base) = self.entries.get(self.selected_index) {
+                        let links = storage::read_content_packages(&self.registry_dir, &base.path);
+                        let visible_start = self.content_selected_index.saturating_sub(2)
+                            .min(links.len().saturating_sub(5));
+                        let row = ((y - 265.0) / 31.0).max(0.0) as usize;
+                        let index = visible_start.saturating_add(row);
+                        if index < links.len() {
+                            self.content_selected_index = index;
+                            self.status = format!("SELECTED REGISTERED CONTENT {} OF {}", index + 1, links.len());
+                        }
+                    }
+                } else if (165.0..220.0).contains(&y) && (730.0..920.0).contains(&x) {
                     if !self.entries.is_empty() { self.open_browser(storage::BrowserMode::UpdatePackage); }
-                } else if (350.0..415.0).contains(&y) && (325.0..585.0).contains(&x) {
+                } else if (235.0..290.0).contains(&y) && (730.0..920.0).contains(&x) {
                     if !self.entries.is_empty() { self.open_browser(storage::BrowserMode::DlcPackage); }
+                } else if (305.0..360.0).contains(&y) && (730.0..920.0).contains(&x) {
+                    if let Some(base) = self.entries.get(self.selected_index) {
+                        let links = storage::read_content_packages(&self.registry_dir, &base.path);
+                        if let Some((kind, path)) = links.get(self.content_selected_index).cloned() {
+                            match storage::unregister_content_package(
+                                &self.registry_dir, &base.path, &path, kind,
+                            ) {
+                                Ok(()) => {
+                                    self.content_selected_index = self.content_selected_index
+                                        .min(links.len().saturating_sub(2));
+                                    self.status = String::from("REGISTRATION REMOVED; PACKAGE FILE WAS NOT DELETED");
+                                }
+                                Err(error) => self.status = error,
+                            }
+                        } else {
+                            self.status = String::from("SELECT A REGISTERED UPDATE OR DLC FIRST");
+                        }
+                    }
                 }
                 true
             }
@@ -2696,6 +2755,15 @@ fn handle_launcher_input_event(
                     4 => launcher.close_subscreen(),
                     19 if launcher.screen == LauncherScreen::Browser => launcher.move_browser_selection(-1),
                     20 if launcher.screen == LauncherScreen::Browser => launcher.move_browser_selection(1),
+                    19 if launcher.screen == LauncherScreen::ContentManager => {
+                        launcher.content_selected_index = launcher.content_selected_index.saturating_sub(1);
+                    }
+                    20 if launcher.screen == LauncherScreen::ContentManager => {
+                        if let Some(base) = launcher.entries.get(launcher.selected_index) {
+                            let len = storage::read_content_packages(&launcher.registry_dir, &base.path).len();
+                            launcher.content_selected_index = launcher.content_selected_index.saturating_add(1).min(len.saturating_sub(1));
+                        }
+                    }
                     92 if launcher.screen == LauncherScreen::Browser => launcher.scroll_browser_by(-(BROWSER_VISIBLE_ENTRIES as isize)),
                     93 if launcher.screen == LauncherScreen::Browser => launcher.scroll_browser_by(BROWSER_VISIBLE_ENTRIES as isize),
                     23 | 66 | 96 if launcher.screen == LauncherScreen::Browser => launcher.choose_browser_entry(launcher.browser_selected_index),
@@ -3243,9 +3311,9 @@ pub fn android_main(app: AndroidApp) {
         if destroy_requested { break; }
 
         if last_storage_access_check.elapsed() >= Duration::from_secs(1) {
-            let accessible = storage::shared_storage_is_accessible();
-            if accessible != launcher.storage_access {
-                launcher.storage_access = accessible;
+            let accessible = storage::shared_storage_root_is_accessible();
+            if accessible != launcher.shared_root_accessible {
+                launcher.shared_root_accessible = accessible;
                 if accessible && launcher.screen == LauncherScreen::Browser {
                     launcher.browser_dir = storage::shared_storage_root();
                     launcher.browser_selected_index = 0;
@@ -3253,9 +3321,9 @@ pub fn android_main(app: AndroidApp) {
                     launcher.refresh_browser();
                 }
                 launcher.status = if accessible {
-                    String::from("SHARED STORAGE ACCESS GRANTED; BROWSER REFRESHED")
+                    String::from("SHARED ROOT REACHABLE; CHILD DIRECTORIES ARE CHECKED SEPARATELY")
                 } else {
-                    String::from("SHARED STORAGE ACCESS NOT GRANTED; ENABLE ALL FILES ACCESS IN SETTINGS")
+                    String::from("SHARED ROOT NOT REACHABLE; CHECK ANDROID STORAGE SETTINGS")
                 };
             }
             last_storage_access_check = Instant::now();

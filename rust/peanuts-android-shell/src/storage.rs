@@ -8,6 +8,8 @@ use std::{
 
 pub const MAX_BROWSER_ENTRIES: usize = 8192;
 pub const MAX_KEY_FILE_BYTES: u64 = 1024 * 1024;
+pub const MAX_CONTENT_PACKAGES_PER_KIND: usize = 32;
+pub const MAX_CONTENT_REGISTRY_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BrowserMode { GameFolder, ProdKeys, TitleKeys, UpdatePackage, DlcPackage }
@@ -43,7 +45,10 @@ pub fn shared_storage_root() -> PathBuf {
     PathBuf::from("/storage/emulated/0")
 }
 
-pub fn shared_storage_is_accessible() -> bool {
+/// Probe only whether the shared-storage root can be enumerated. This does
+/// not prove MANAGE_EXTERNAL_STORAGE has been granted or that every child
+/// directory is readable; those permissions must be tested per folder.
+pub fn shared_storage_root_is_accessible() -> bool {
     fs::read_dir(shared_storage_root()).is_ok()
 }
 
@@ -190,38 +195,167 @@ fn decode_path(value: &str) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf8(bytes).ok()?))
 }
 
-/// Persist a selected update/DLC path for a base package. This records a
-/// selection only; callers must not treat it as mounted or authenticated.
+/// Persist a selected update/DLC path for one base package.
+///
+/// This stores user selection only. The authenticated title loader verifies the
+/// package CNMT, package catalog, NCA hashes and title relationship at launch.
 pub fn register_content_package(
-    directory: &Path, base_package: &Path, package: &Path, kind: ContentKind,
+    directory: &Path,
+    base_package: &Path,
+    package: &Path,
+    kind: ContentKind,
 ) -> Result<(), String> {
-    if !is_supported_package_path(package) || !package.is_file() {
-        return Err("SELECT AN EXISTING NSP OR XCI PACKAGE".into());
+    let metadata = fs::symlink_metadata(package)
+        .map_err(|error| format!("CONTENT PACKAGE STAT FAILED: {error}"))?;
+    if !metadata.file_type().is_file() || !is_supported_package_path(package) {
+        return Err("SELECT AN EXISTING REGULAR NSP OR XCI PACKAGE".into());
     }
-    fs::create_dir_all(directory).map_err(|e| format!("CONTENT REGISTRY CREATE FAILED: {e}"))?;
+    fs::create_dir_all(directory)
+        .map_err(|error| format!("CONTENT REGISTRY CREATE FAILED: {error}"))?;
     let path = registry_path(directory, base_package);
-    let tag = match kind { ContentKind::Update => "UPDATE", ContentKind::Dlc => "DLC" };
+    let tag = match kind {
+        ContentKind::Update => "UPDATE",
+        ContentKind::Dlc => "DLC",
+    };
     let entry = format!("{tag}\t{}", encode_path(package));
-    let mut existing = String::new();
-    if let Ok(mut file) = File::open(&path) {
-        file.read_to_string(&mut existing).map_err(|e| format!("CONTENT REGISTRY READ FAILED: {e}"))?;
+    let existing = read_registry_text(&path)?;
+    if existing.lines().any(|line| line == entry) {
+        return Ok(());
     }
-    if existing.lines().any(|line| line == entry) { return Ok(()); }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)
-        .map_err(|e| format!("CONTENT REGISTRY OPEN FAILED: {e}"))?;
-    writeln!(file, "{entry}").map_err(|e| format!("CONTENT REGISTRY WRITE FAILED: {e}"))?;
-    file.sync_all().map_err(|e| format!("CONTENT REGISTRY FLUSH FAILED: {e}"))
+    let current = parse_content_registry(&existing);
+    let count = current.iter().filter(|(existing_kind, _)| *existing_kind == kind).count();
+    if count >= MAX_CONTENT_PACKAGES_PER_KIND {
+        return Err(format!(
+            "AT MOST {MAX_CONTENT_PACKAGES_PER_KIND} {} PACKAGES CAN BE REGISTERED",
+            if kind == ContentKind::Update { "UPDATE" } else { "DLC" },
+        ));
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| format!("CONTENT REGISTRY OPEN FAILED: {error}"))?;
+    writeln!(file, "{entry}")
+        .map_err(|error| format!("CONTENT REGISTRY WRITE FAILED: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("CONTENT REGISTRY FLUSH FAILED: {error}"))
 }
 
-pub fn read_content_packages(directory: &Path, base_package: &Path) -> Vec<(ContentKind, PathBuf)> {
-    let Ok(contents) = fs::read_to_string(registry_path(directory, base_package)) else {
+fn read_registry_text(path: &Path) -> Result<String, String> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(error) => return Err(format!("CONTENT REGISTRY STAT FAILED: {error}")),
+    };
+    if !metadata.is_file() || metadata.len() > MAX_CONTENT_REGISTRY_BYTES {
+        return Err("CONTENT REGISTRY IS NOT A BOUNDED REGULAR FILE".into());
+    }
+    let mut contents = String::new();
+    File::open(path)
+        .map_err(|error| format!("CONTENT REGISTRY OPEN FAILED: {error}"))?
+        .take(MAX_CONTENT_REGISTRY_BYTES + 1)
+        .read_to_string(&mut contents)
+        .map_err(|error| format!("CONTENT REGISTRY READ FAILED: {error}"))?;
+    if contents.len() as u64 > MAX_CONTENT_REGISTRY_BYTES {
+        return Err("CONTENT REGISTRY EXCEEDS ITS SIZE LIMIT".into());
+    }
+    Ok(contents)
+}
+
+fn parse_content_registry(contents: &str) -> Vec<(ContentKind, PathBuf)> {
+    let mut output: Vec<(ContentKind, PathBuf)> = Vec::new();
+    for line in contents.lines().take(MAX_CONTENT_PACKAGES_PER_KIND * 2) {
+        let Some((kind, value)) = line.split_once('\t') else {
+            continue;
+        };
+        let kind = match kind {
+            "UPDATE" => ContentKind::Update,
+            "DLC" => ContentKind::Dlc,
+            _ => continue,
+        };
+        let Some(path) = decode_path(value) else {
+            continue;
+        };
+        if !is_supported_package_path(&path) {
+            continue;
+        }
+        if output.iter().filter(|(existing_kind, _)| *existing_kind == kind).count()
+            >= MAX_CONTENT_PACKAGES_PER_KIND
+        {
+            continue;
+        }
+        output.push((kind, path));
+    }
+    output
+}
+
+/// Remove a previously registered package without touching the package file.
+pub fn unregister_content_package(
+    directory: &Path,
+    base_package: &Path,
+    package: &Path,
+    kind: ContentKind,
+) -> Result<(), String> {
+    let registry = registry_path(directory, base_package);
+    let contents = read_registry_text(&registry)?;
+    let existing = parse_content_registry(&contents);
+    let mut retained = Vec::new();
+    retained.try_reserve_exact(existing.len())
+        .map_err(|_| "CONTENT REGISTRY MEMORY RESERVATION FAILED".to_owned())?;
+    let mut removed = false;
+    for (existing_kind, existing_path) in existing {
+        if existing_kind == kind && existing_path == package && !removed {
+            removed = true;
+        } else {
+            retained.push((existing_kind, existing_path));
+        }
+    }
+    if !removed {
+        return Err("SELECTED CONTENT PACKAGE WAS NOT REGISTERED".into());
+    }
+    let mut replacement = String::new();
+    for (existing_kind, existing_path) in retained {
+        let tag = match existing_kind {
+            ContentKind::Update => "UPDATE",
+            ContentKind::Dlc => "DLC",
+        };
+        use std::fmt::Write as _;
+        writeln!(&mut replacement, "{tag}\t{}", encode_path(&existing_path))
+            .map_err(|_| "CONTENT REGISTRY ENCODING FAILED".to_owned())?;
+    }
+    let temporary = registry.with_extension("links.replacing");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temporary)
+        .map_err(|error| format!("CONTENT REGISTRY TEMPORARY FILE CREATE FAILED: {error}"))?;
+    file.write_all(replacement.as_bytes())
+        .map_err(|error| format!("CONTENT REGISTRY TEMPORARY FILE WRITE FAILED: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("CONTENT REGISTRY TEMPORARY FILE FLUSH FAILED: {error}"))?;
+    drop(file);
+    fs::rename(&temporary, &registry).map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        format!("CONTENT REGISTRY REPLACE FAILED: {error}")
+    })
+}
+
+pub fn read_content_packages(
+    directory: &Path,
+    base_package: &Path,
+) -> Vec<(ContentKind, PathBuf)> {
+    let registry = registry_path(directory, base_package);
+    let Ok(contents) = read_registry_text(&registry) else {
         return Vec::new();
     };
-    contents.lines().filter_map(|line| {
-        let (kind, value) = line.split_once('\t')?;
-        let kind = match kind { "UPDATE" => ContentKind::Update, "DLC" => ContentKind::Dlc, _ => return None };
-        Some((kind, decode_path(value)?))
-    }).collect()
+    parse_content_registry(&contents)
+        .into_iter()
+        .filter(|(_, path)| {
+            fs::symlink_metadata(path)
+                .is_ok_and(|metadata| metadata.file_type().is_file())
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -261,6 +395,63 @@ mod tests {
         assert_eq!(entries[0].name, "folder-0000");
         assert_eq!(entries[1099].name, "folder-1099");
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn content_registry_registers_deduplicates_and_removes_selected_packages() {
+        let root = std::env::temp_dir().join(format!(
+            "peanuts-content-registry-{}-{}",
+            std::process::id(),
+            0x2b91u32,
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let registry_dir = root.join("registry");
+        let game_dir = root.join("games");
+        fs::create_dir_all(&registry_dir).unwrap();
+        fs::create_dir_all(&game_dir).unwrap();
+        let base = game_dir.join("base.nsp");
+        let update = game_dir.join("update.nsp");
+        let dlc = game_dir.join("dlc.xci");
+        fs::write(&base, b"base").unwrap();
+        fs::write(&update, b"update").unwrap();
+        fs::write(&dlc, b"dlc").unwrap();
+        register_content_package(&registry_dir, &base, &update, ContentKind::Update).unwrap();
+        register_content_package(&registry_dir, &base, &update, ContentKind::Update).unwrap();
+        register_content_package(&registry_dir, &base, &dlc, ContentKind::Dlc).unwrap();
+        assert_eq!(read_content_packages(&registry_dir, &base).len(), 2);
+        unregister_content_package(&registry_dir, &base, &update, ContentKind::Update).unwrap();
+        assert_eq!(
+            read_content_packages(&registry_dir, &base),
+            vec![(ContentKind::Dlc, dlc.clone())],
+        );
+        assert!(unregister_content_package(
+            &registry_dir, &base, &update, ContentKind::Update,
+        ).is_err());
+        assert!(dlc.is_file());
+        assert!(base.is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn content_registry_rejects_symlinked_package_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "peanuts-content-symlink-{}-{}",
+            std::process::id(),
+            0x5c73u32,
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("target.nsp");
+        let link = root.join("linked.nsp");
+        let base = root.join("base.nsp");
+        fs::write(&target, b"target").unwrap();
+        fs::write(&base, b"base").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(register_content_package(&root, &base, &link, ContentKind::Dlc).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

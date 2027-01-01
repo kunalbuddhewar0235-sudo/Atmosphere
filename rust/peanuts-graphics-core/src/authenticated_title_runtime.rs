@@ -1385,8 +1385,9 @@ pub struct AuthenticatedTitleRuntime {
     /// Shared pool ledger for fixed 4 GiB-mode application/applet/system limits.
     /// Test runtimes built around pre-existing synthetic GuestMemory may omit it.
     memory_pools: Option<GuestMemoryPools>,
-    /// Authenticated update/DLC relationship selection used to launch this title.
-    /// This is metadata availability, not a claim that DLC file systems are mounted.
+    /// Authenticated update/DLC relationship selection and mounted guest content.
+    /// Verified add-on Data RomFS backends are retained and registered with the
+    /// process-owned FSP-SRV/AOC routes for the active title lifetime.
     resolved_content_set: Option<ResolvedTitleContentSet>,
     /// Immutable package sources remain open for the complete title-session
     /// lifetime so a guest filesystem service can expose authenticated content
@@ -1519,10 +1520,10 @@ impl AuthenticatedTitleRuntime {
     /// Each package's metadata NCA, NCA section integrity, CNMT digest, title
     /// relationship and package catalog are validated before selection. The
     /// highest matching Patch version is used as the executable package; if no
-    /// update is supplied, the base package is used. Add-on NCAs are completely
-    /// hashed against their CNMT records and retained as authenticated metadata
-    /// descriptors. Actual guest-visible DLC file-system mounting remains a
-    /// separate Horizon service integration.
+    /// update is supplied, the base package is used. Available authenticated
+    /// Data RomFS content is exposed through the process-owned FSP-SRV/AOC
+    /// filesystem routes. Unsupported or absent Data RomFS layers are not
+    /// advertised as mounted.
     pub fn load_from_content_package_set(
         base_source: &dyn ReadAt,
         update_sources: &[&dyn ReadAt],
@@ -1925,8 +1926,8 @@ impl AuthenticatedTitleRuntime {
     }
 
     /// Read an authenticated file from an originally selected AddOnContent
-    /// package. This does not expose the content to a guest until the Horizon
-    /// FSP-SRV mount service is implemented.
+    /// package. Guest-visible access is separately routed through the mounted
+    /// process-owned FSP-SRV/AOC backend.
     pub fn read_add_on_romfs_file(
         &self,
         package_index: usize,

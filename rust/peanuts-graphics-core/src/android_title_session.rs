@@ -1320,9 +1320,8 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
 ///
 /// Update package CNMTs are relationship-checked against the base Application
 /// and the newest matching patch is selected. Add-on CNMTs and all their NCA
-/// hashes are validated, then their descriptors are retained in the runtime.
-/// Actual guest Horizon filesystem mounting of DLC remains a separate service
-/// integration and is not implied by successful selection here.
+/// hashes are validated; available authenticated Data RomFS backends are
+/// mounted through the title's FSP-SRV/AOC routes before the session is published.
 pub fn peanuts_title_session_create_from_package_set_files_with_memory_sample(
     base_file: File,
     update_files: Vec<File>,
