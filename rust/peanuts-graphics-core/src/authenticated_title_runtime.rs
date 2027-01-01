@@ -270,7 +270,8 @@ impl AuthenticatedTitleRuntime {
             &memory_pools,
         )
         .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
-        let package = Pfs0Archive::parse(source).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+        let package = Pfs0Archive::parse_with_memory_pools(source, &memory_pools)
+            .map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
         Self::load_from_verified_package_with_memory_pools(
             &package,
             &cnmt,
