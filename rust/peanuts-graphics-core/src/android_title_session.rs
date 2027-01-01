@@ -1425,43 +1425,26 @@ pub fn peanuts_title_session_create_from_package_set_files_with_memory_sample(
         }
     }
 
-    let mut update_sources: Vec<&dyn ReadAt> = Vec::new();
-    if update_sources.try_reserve_exact(update_source_owners.len()).is_err() {
-        output.status = TITLE_SESSION_LOAD_FAILED;
-        return TITLE_SESSION_LOAD_FAILED;
-    }
-    for source in &update_source_owners {
-        update_sources.push(source);
-    }
-
-    let mut add_on_sources: Vec<&dyn ReadAt> = Vec::new();
-    if add_on_sources.try_reserve_exact(add_on_source_owners.len()).is_err() {
-        output.status = TITLE_SESSION_LOAD_FAILED;
-        return TITLE_SESSION_LOAD_FAILED;
-    }
-    for source in &add_on_source_owners {
-        add_on_sources.push(source);
-    }
-
     let config = AuthenticatedTitleRuntimeConfig {
         guest_memory_budget_bytes: cpu_guest_memory_budget_bytes,
         ..AuthenticatedTitleRuntimeConfig::default()
     };
-    let (runtime, _resolved_content_set) = match AuthenticatedTitleRuntime::load_from_content_package_set(
-        &base_source,
-        &update_sources,
-        &add_on_sources,
-        prod_key_bytes,
-        title_key_bytes,
-        config,
-    ) {
-        Ok(result) => result,
-        Err(error) => {
-            let status = runtime_error_status(&error);
-            output.status = status;
-            return status;
-        }
-    };
+    let (runtime, _resolved_content_set) =
+        match AuthenticatedTitleRuntime::load_from_owned_content_package_set(
+            base_source,
+            update_source_owners,
+            add_on_source_owners,
+            prod_key_bytes,
+            title_key_bytes,
+            config,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                let status = runtime_error_status(&error);
+                output.status = status;
+                return status;
+            }
+        };
 
     publish_authenticated_title_runtime(runtime, cpu_guest_memory_budget_bytes, output)
 }
