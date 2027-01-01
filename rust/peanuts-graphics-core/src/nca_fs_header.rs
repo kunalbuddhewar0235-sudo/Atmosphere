@@ -267,20 +267,25 @@ impl NcaFsHeaderMetadata {
         if self.fs_type != NcaFsType::RomFs
             || self.hash_type != NcaHashType::HierarchicalIntegrity
             || !matches!(
-                self.encryption_type,
-                NcaEncryptionType::None | NcaEncryptionType::AesCtr
-            )
-            || !matches!(
                 self.metadata_hash_type,
                 NcaMetadataHashType::None | NcaMetadataHashType::HierarchicalIntegrity
             )
         {
             return Err(NcaFsHeaderError::UnsupportedRomFsLayout);
         }
-        // Game-update BKTR relocation, sparse sections and compressed sections
-        // require separate translation layers; never read them as flat IVFC.
-        if self.has_patch_layer || self.has_sparse_layer || self.has_compression_layer {
+        // Game-update BKTR uses AES-CTREx and a relocation/subsection map.
+        // Detect that transform before the generic encryption allowlist so
+        // update callers can distinguish it from a malformed RomFS header.
+        if self.has_patch_layer || self.has_sparse_layer || self.has_compression_layer
+            || matches!(
+                self.encryption_type,
+                NcaEncryptionType::AesCtrEx | NcaEncryptionType::AesCtrExSkipLayerHash
+            )
+        {
             return Err(NcaFsHeaderError::UnsupportedStorageTransform);
+        }
+        if !matches!(self.encryption_type, NcaEncryptionType::None | NcaEncryptionType::AesCtr) {
+            return Err(NcaFsHeaderError::UnsupportedRomFsLayout);
         }
         Ok(())
     }
@@ -655,6 +660,29 @@ mod tests {
         assert_eq!(
             parse_nca_fs_header(&header).unwrap().validate_contiguous_hashed_pfs0(),
             Err(NcaFsHeaderError::UnsupportedPfs0Layout)
+        );
+    }
+
+    #[test]
+    fn classifies_aes_ctr_ex_bktr_as_unsupported_storage_transform() {
+        let metadata = NcaFsHeaderMetadata {
+            version: 2,
+            fs_type: NcaFsType::RomFs,
+            hash_type: NcaHashType::HierarchicalIntegrity,
+            encryption_type: NcaEncryptionType::AesCtrEx,
+            metadata_hash_type: NcaMetadataHashType::HierarchicalIntegrity,
+            aes_ctr_upper_iv: 0,
+            hash_block_size: 0,
+            hash_layer_count: 0,
+            hash_region: NcaFsRegion::default(),
+            data_region: NcaFsRegion::default(),
+            has_patch_layer: true,
+            has_sparse_layer: false,
+            has_compression_layer: false,
+        };
+        assert_eq!(
+            metadata.validate_contiguous_hashed_romfs(),
+            Err(NcaFsHeaderError::UnsupportedStorageTransform),
         );
     }
 
