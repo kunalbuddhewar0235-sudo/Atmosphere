@@ -225,7 +225,7 @@ pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry<R>(
         None,
         true,
         Some(NCA_CONTENT_TYPE_META),
-        NcaFsType::PartitionFs,
+        Some(NcaFsType::PartitionFs),
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -310,7 +310,7 @@ fn with_verified_nca_filesystem_inner<R>(
     ticket_key_file_contents: Option<&[u8]>,
     require_production_sign1: bool,
     expected_content_type: Option<u8>,
-    expected_fs_type: NcaFsType,
+    expected_fs_type: Option<NcaFsType>,
     filesystem_index: usize,
     consume: impl FnOnce(
         &NcaVerifiedDataSource<'_>,
@@ -367,13 +367,15 @@ fn with_verified_nca_filesystem_inner<R>(
 
     let fs_metadata =
         parse_nca_fs_header(fs_header).map_err(NcaFilesystemOpenError::FileSystemHeader)?;
-    if fs_metadata.fs_type != expected_fs_type {
-        return Err(NcaFilesystemOpenError::UnexpectedFileSystemType {
-            expected: expected_fs_type,
-            actual: fs_metadata.fs_type,
-        });
+    if let Some(expected) = expected_fs_type {
+        if fs_metadata.fs_type != expected {
+            return Err(NcaFilesystemOpenError::UnexpectedFileSystemType {
+                expected,
+                actual: fs_metadata.fs_type,
+            });
+        }
     }
-    match expected_fs_type {
+    match fs_metadata.fs_type {
         NcaFsType::PartitionFs => fs_metadata.validate_contiguous_hashed_pfs0(),
         NcaFsType::RomFs => fs_metadata.validate_contiguous_hashed_romfs(),
     }.map_err(NcaFilesystemOpenError::FileSystemHeader)?;
@@ -486,7 +488,7 @@ pub fn with_verified_nca_filesystem<R>(
         None,
         false,
         None,
-        NcaFsType::PartitionFs,
+        Some(NcaFsType::PartitionFs),
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -517,7 +519,7 @@ pub fn with_verified_nca_filesystem_with_title_keys<R>(
         None,
         false,
         None,
-        NcaFsType::PartitionFs,
+        Some(NcaFsType::PartitionFs),
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -547,7 +549,7 @@ pub fn with_authenticated_nca_filesystem<R>(
         None,
         true,
         None,
-        NcaFsType::PartitionFs,
+        Some(NcaFsType::PartitionFs),
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -577,7 +579,7 @@ pub fn with_authenticated_nca_filesystem_with_title_keys<R>(
         None,
         true,
         None,
-        NcaFsType::PartitionFs,
+        Some(NcaFsType::PartitionFs),
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -607,7 +609,7 @@ pub fn with_authenticated_nca_filesystem_with_decrypted_header<R>(
         None,
         true,
         None,
-        NcaFsType::PartitionFs,
+        Some(NcaFsType::PartitionFs),
         filesystem_index,
         consume,
     )
@@ -635,7 +637,7 @@ pub fn with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header<R>
         None,
         true,
         None,
-        NcaFsType::PartitionFs,
+        Some(NcaFsType::PartitionFs),
         filesystem_index,
         consume,
     )
@@ -686,6 +688,44 @@ pub fn read_authenticated_nca_romfs_file(
     }
 }
 
+/// Opens an authenticated NCA filesystem of either supported kind:
+/// PFS0 with Hierarchical-SHA256 or unpatched RomFS with six-level IVFC.
+pub fn with_authenticated_nca_filesystem_auto<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry, prod_keys_contents, None, None, None, true, None, None, filesystem_index,
+        move |verified, metadata, fs_metadata, _| consume(verified, metadata, fs_metadata),
+    )
+}
+
+/// Rights-ID variant of the filesystem-type auto opener. Only the exact
+/// title key from the user's supplied title.keys map is accepted.
+pub fn with_authenticated_nca_filesystem_auto_with_title_keys<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: &[u8],
+    filesystem_index: usize,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry, prod_keys_contents, Some(title_keys_contents), None, None, true,
+        None, None, filesystem_index,
+        move |verified, metadata, fs_metadata, _| consume(verified, metadata, fs_metadata),
+    )
+}
+
 /// Opens an unpatched, authenticated NCA RomFS after production Sign1
 /// verification and all six IVFC SHA-256 levels have been checked.
 pub fn with_authenticated_nca_romfs<R>(
@@ -706,7 +746,7 @@ pub fn with_authenticated_nca_romfs<R>(
         None,
         true,
         None,
-        NcaFsType::RomFs,
+        Some(NcaFsType::RomFs),
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -735,7 +775,7 @@ pub fn with_authenticated_nca_romfs_with_title_keys<R>(
         None,
         true,
         None,
-        NcaFsType::RomFs,
+        Some(NcaFsType::RomFs),
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -783,7 +823,7 @@ pub fn with_authenticated_nca_filesystem_with_ticket<R>(
         Some(prod_keys_contents),
         true,
         None,
-        NcaFsType::PartitionFs,
+        Some(NcaFsType::PartitionFs),
         filesystem_index,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
