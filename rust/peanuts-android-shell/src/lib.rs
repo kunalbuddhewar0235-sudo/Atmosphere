@@ -1547,7 +1547,7 @@ fn execute_authenticated_title_launch(
             prod_keys.as_ptr(),
             prod_keys.len(),
             title_keys.as_ref().map_or(core::ptr::null(), |bytes| bytes.as_ptr()),
-            title_keys.as_ref().map_or(0, Vec::len),
+            title_keys.as_ref().map_or(0, |bytes| bytes.len()),
             sample.total_memory_bytes,
             sample.available_memory_bytes,
             sample.memory_threshold_bytes,
