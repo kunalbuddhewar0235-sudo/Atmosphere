@@ -344,9 +344,14 @@ fn integrity_verification_error(
 ) -> NcaFsHeaderError {
     let mismatch_block_index = (integrity.mismatch_block_index != u64::MAX)
         .then_some(integrity.mismatch_block_index);
+    // The verifier's FFI result intentionally leaves geometry fields zeroed
+    // on early failure. Derive diagnostic geometry from the already-validated
+    // filesystem header and section range instead of reporting those zeros.
+    let section_offset_bytes = u64::from(start_sector).saturating_mul(NCA_SECTOR_SIZE);
+    let data_offset_bytes = section_offset_bytes.saturating_add(metadata.data_region.offset);
     let failing_block_offset_bytes = mismatch_block_index
         .and_then(|index| index.checked_mul(u64::from(metadata.hash_block_size)))
-        .and_then(|offset| integrity.data_offset_bytes.checked_add(offset));
+        .and_then(|offset| data_offset_bytes.checked_add(offset));
 
     NcaFsHeaderError::IntegrityVerificationFailed {
         error_code: integrity.error,
@@ -356,9 +361,9 @@ fn integrity_verification_error(
         failing_block_offset_bytes,
         section_start_sector: start_sector,
         section_end_sector: end_sector,
-        section_offset_bytes: integrity.section_offset_bytes,
-        data_offset_bytes: integrity.data_offset_bytes,
-        data_size_bytes: integrity.data_size_bytes,
+        section_offset_bytes,
+        data_offset_bytes,
+        data_size_bytes: metadata.data_region.size,
         hash_block_size: metadata.hash_block_size,
         hash_region_offset: metadata.hash_region.offset,
         hash_region_size: metadata.hash_region.size,
