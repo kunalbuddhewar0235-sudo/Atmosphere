@@ -6,6 +6,7 @@
 //! execution slices. One active title is allowed to bound device memory use.
 
 use crate::{
+    a64_cpu::{CpuExit, CpuFault},
     guest_gpu_memory_map::{GuestGpuBufferIdentity, GuestGpuMemoryObjectIdentity},
     parallel_runtime_contracts::ResourceAccess,
     authenticated_title_runtime::{
@@ -72,6 +73,10 @@ pub struct PeanutsTitleSessionCreateReport {
     pub program_id: u64,
     pub entry_point: u64,
     pub guest_memory_budget_bytes: u64,
+    /// Bounded Rust diagnostic for the exact package/key/authentication gate.
+    pub failure_detail: [u8; 256],
+    pub failure_detail_len: u32,
+    pub reserved: u32,
 }
 
 /// Rust-computed guest-memory plan. Android passes only raw ActivityManager
@@ -137,6 +142,13 @@ pub struct PeanutsTitleSessionStepReport {
     pub slices_completed: u64,
     pub requeued: u32,
     pub reserved: u32,
+    /// 0 none, 1 slice budget, 2 SVC, 3 halt, 4 CPU fault.
+    pub cpu_exit_kind: u32,
+    /// 0 none, 1 guest-memory, 2 misaligned PC, 3 address overflow,
+    /// 4 unsupported AArch64 instruction.
+    pub cpu_fault_kind: u32,
+    pub fault_instruction: u32,
+    pub svc_immediate: u32,
 }
 
 struct OsSecureEntropy {
@@ -828,10 +840,13 @@ fn publish_authenticated_title_runtime(
 ) -> i32 {
     let entropy = match OsSecureEntropy::open() {
         Ok(entropy) => entropy,
-        Err(_) => {
+        Err(error) => {
             let _ = runtime.stop_and_release();
-            output_ref.status = TITLE_SESSION_ENTROPY_UNAVAILABLE;
-            return TITLE_SESSION_ENTROPY_UNAVAILABLE;
+            return write_create_failure(
+                output_ref,
+                TITLE_SESSION_ENTROPY_UNAVAILABLE,
+                &format!("SECURE GUEST THREAD ENTROPY UNAVAILABLE: {error:?}"),
+            );
         }
     };
 
@@ -839,8 +854,11 @@ fn publish_authenticated_title_runtime(
         Some(handle) => handle,
         None => {
             let _ = runtime.stop_and_release();
-            output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
-            return TITLE_SESSION_HANDLE_EXHAUSTED;
+            return write_create_failure(
+                output_ref,
+                TITLE_SESSION_HANDLE_EXHAUSTED,
+                "TITLE SESSION HANDLE SPACE EXHAUSTED",
+            );
         }
     };
 
@@ -848,8 +866,11 @@ fn publish_authenticated_title_runtime(
         Ok(sessions) => sessions,
         Err(_) => {
             let _ = runtime.stop_and_release();
-            output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
-            return TITLE_SESSION_REGISTRY_POISONED;
+            return write_create_failure(
+                output_ref,
+                TITLE_SESSION_REGISTRY_POISONED,
+                "TITLE SESSION REGISTRY LOCK POISONED",
+            );
         }
     };
     if sessions.len() >= MAXIMUM_ACTIVE_TITLE_SESSIONS {
@@ -896,6 +917,7 @@ fn publish_authenticated_title_runtime(
         program_id,
         entry_point,
         guest_memory_budget_bytes: memory_budget,
+        ..PeanutsTitleSessionCreateReport::default()
     };
     TITLE_SESSION_OK
 }
@@ -940,6 +962,36 @@ fn write_create_report(output: &mut PeanutsTitleSessionCreateReport, status: i32
         status,
         ..PeanutsTitleSessionCreateReport::default()
     };
+}
+
+fn write_create_failure(
+    output: &mut PeanutsTitleSessionCreateReport,
+    status: i32,
+    detail: &str,
+) -> i32 {
+    output.status = status;
+    let mut length = detail.len().min(output.failure_detail.len());
+    while !detail.is_char_boundary(length) {
+        length -= 1;
+    }
+    output.failure_detail[..length].copy_from_slice(&detail.as_bytes()[..length]);
+    output.failure_detail_len = length as u32;
+    status
+}
+
+fn cpu_exit_diagnostic_fields(exit: Option<&CpuExit>) -> (u32, u32, u32, u32) {
+    match exit {
+        None => (0, 0, 0, 0),
+        Some(CpuExit::SliceBudgetExhausted) => (1, 0, 0, 0),
+        Some(CpuExit::SupervisorCall { immediate }) => (2, 0, 0, u32::from(*immediate)),
+        Some(CpuExit::Halted) => (3, 0, 0, 0),
+        Some(CpuExit::Fault(CpuFault::Memory(_))) => (4, 1, 0, 0),
+        Some(CpuExit::Fault(CpuFault::MisalignedProgramCounter)) => (4, 2, 0, 0),
+        Some(CpuExit::Fault(CpuFault::AddressOverflow)) => (4, 3, 0, 0),
+        Some(CpuExit::Fault(CpuFault::UnsupportedInstruction(instruction))) => {
+            (4, 4, *instruction, 0)
+        }
+    }
 }
 
 /// Compute a device-aware title memory budget from raw Android memory readings.
@@ -1339,7 +1391,6 @@ pub fn peanuts_title_session_create_from_package_set_files_with_memory_sample(
         || update_files.len() > MAXIMUM_TITLE_CONTENT_PACKAGES
         || add_on_files.len() > MAXIMUM_TITLE_CONTENT_PACKAGES
     {
-        output.status = TITLE_SESSION_INVALID_KEYS;
         if let Some(plan) = plan_output {
             *plan = PeanutsGuestMemoryBudgetReport {
                 abi_version: TITLE_SESSION_ABI_VERSION,
@@ -1347,7 +1398,11 @@ pub fn peanuts_title_session_create_from_package_set_files_with_memory_sample(
                 ..PeanutsGuestMemoryBudgetReport::default()
             };
         }
-        return TITLE_SESSION_INVALID_KEYS;
+        return write_create_failure(
+            output,
+            TITLE_SESSION_INVALID_KEYS,
+            "KEY INPUT IS EMPTY OR EXCEEDS THE SUPPORTED SIZE",
+        );
     }
 
     let mut plan = PeanutsGuestMemoryBudgetReport::default();
@@ -1365,8 +1420,11 @@ pub fn peanuts_title_session_create_from_package_set_files_with_memory_sample(
         *output_plan = plan;
     }
     if plan_status != TITLE_SESSION_OK {
-        output.status = plan_status;
-        return plan_status;
+        return write_create_failure(
+            output,
+            plan_status,
+            &format!("GUEST MEMORY BUDGET PLAN REJECTED THE DEVICE SAMPLE (status {plan_status})"),
+        );
     }
 
     let (cpu_guest_memory_budget_bytes, _) =
@@ -1374,52 +1432,61 @@ pub fn peanuts_title_session_create_from_package_set_files_with_memory_sample(
     if cpu_guest_memory_budget_bytes == 0
         || cpu_guest_memory_budget_bytes > MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES
     {
-        output.status = TITLE_SESSION_INVALID_ARGUMENT;
-        return TITLE_SESSION_INVALID_ARGUMENT;
+        return write_create_failure(
+            output,
+            TITLE_SESSION_INVALID_ARGUMENT,
+            "COMPUTED CPU GUEST-MEMORY BUDGET IS OUT OF RANGE",
+        );
     }
 
     let _creation_reservation = match SessionCreationReservation::try_acquire() {
         Ok(reservation) => reservation,
         Err(status) => {
-            output.status = status;
-            return status;
+            return write_create_failure(output, status, "ANOTHER TITLE SESSION IS ACTIVE OR BEING CREATED");
         }
     };
 
     let base_source = match FileSource::from_file(base_file) {
         Ok(source) => source,
-        Err(_) => {
-            output.status = TITLE_SESSION_SOURCE_OPEN_FAILED;
-            return TITLE_SESSION_SOURCE_OPEN_FAILED;
+        Err(error) => {
+            return write_create_failure(
+                output,
+                TITLE_SESSION_SOURCE_OPEN_FAILED,
+                &format!("BASE PACKAGE SOURCE OPEN FAILED: {error:?}"),
+            );
         }
     };
 
     let mut update_source_owners = Vec::new();
     if update_source_owners.try_reserve_exact(update_files.len()).is_err() {
-        output.status = TITLE_SESSION_LOAD_FAILED;
-        return TITLE_SESSION_LOAD_FAILED;
+        return write_create_failure(output, TITLE_SESSION_LOAD_FAILED, "UPDATE SOURCE LIST ALLOCATION FAILED");
     }
-    for file in update_files {
+    for (index, file) in update_files.into_iter().enumerate() {
         match FileSource::from_file(file) {
             Ok(source) => update_source_owners.push(source),
-            Err(_) => {
-                output.status = TITLE_SESSION_SOURCE_OPEN_FAILED;
-                return TITLE_SESSION_SOURCE_OPEN_FAILED;
+            Err(error) => {
+                return write_create_failure(
+                    output,
+                    TITLE_SESSION_SOURCE_OPEN_FAILED,
+                    &format!("UPDATE PACKAGE {} SOURCE OPEN FAILED: {error:?}", index + 1),
+                );
             }
         }
     }
 
     let mut add_on_source_owners = Vec::new();
     if add_on_source_owners.try_reserve_exact(add_on_files.len()).is_err() {
-        output.status = TITLE_SESSION_LOAD_FAILED;
-        return TITLE_SESSION_LOAD_FAILED;
+        return write_create_failure(output, TITLE_SESSION_LOAD_FAILED, "DLC SOURCE LIST ALLOCATION FAILED");
     }
-    for file in add_on_files {
+    for (index, file) in add_on_files.into_iter().enumerate() {
         match FileSource::from_file(file) {
             Ok(source) => add_on_source_owners.push(source),
-            Err(_) => {
-                output.status = TITLE_SESSION_SOURCE_OPEN_FAILED;
-                return TITLE_SESSION_SOURCE_OPEN_FAILED;
+            Err(error) => {
+                return write_create_failure(
+                    output,
+                    TITLE_SESSION_SOURCE_OPEN_FAILED,
+                    &format!("DLC PACKAGE {} SOURCE OPEN FAILED: {error:?}", index + 1),
+                );
             }
         }
     }
@@ -1440,8 +1507,7 @@ pub fn peanuts_title_session_create_from_package_set_files_with_memory_sample(
             Ok(result) => result,
             Err(error) => {
                 let status = runtime_error_status(&error);
-                output.status = status;
-                return status;
+                return write_create_failure(output, status, &format!("{error:?}"));
             }
         };
 
@@ -1522,6 +1588,8 @@ pub unsafe fn peanuts_title_session_run_slice(
         }
     };
 
+    let (cpu_exit_kind, cpu_fault_kind, fault_instruction, svc_immediate) =
+        cpu_exit_diagnostic_fields(step.cpu_exit.as_ref());
     *output_ref = PeanutsTitleSessionStepReport {
         abi_version: TITLE_SESSION_ABI_VERSION,
         status: TITLE_SESSION_OK,
@@ -1533,6 +1601,10 @@ pub unsafe fn peanuts_title_session_run_slice(
         slices_completed: session.slices_completed,
         requeued: u32::from(step.requeued),
         reserved: 0,
+        cpu_exit_kind,
+        cpu_fault_kind,
+        fault_instruction,
+        svc_immediate,
     };
     TITLE_SESSION_OK
 }
@@ -1590,6 +1662,10 @@ pub unsafe fn peanuts_title_session_query(
         slices_completed: session.slices_completed,
         requeued: 0,
         reserved: 0,
+        cpu_exit_kind: 0,
+        cpu_fault_kind: 0,
+        fault_instruction: 0,
+        svc_immediate: 0,
     };
     TITLE_SESSION_OK
 }
