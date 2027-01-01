@@ -6,6 +6,7 @@
 
 use ash::vk;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::guest_memory_pools::{
@@ -162,7 +163,9 @@ pub enum DiagnosticUiAction {
     None,
     RunAllTests,
     RunTest(&'static str),
-    ExportLogs,
+    OpenFolderPicker,
+    SaveLogsToFolder,
+    CancelFolderPicker,
     ClearLogs,
 }
 
@@ -373,7 +376,13 @@ pub struct DiagnosticUiModel {
     revision: u64,
     environment: DiagnosticEnvironment,
     status_message: String,
-    download_url: Option<String>,
+    export_path: Option<String>,
+    folder_picker_open: bool,
+    folder_root: PathBuf,
+    folder_path: PathBuf,
+    folder_entries: Vec<PathBuf>,
+    folder_scroll: usize,
+    folder_error: Option<String>,
 }
 
 impl Default for DiagnosticUiModel {
@@ -409,7 +418,13 @@ impl Default for DiagnosticUiModel {
             revision: 1,
             environment: DiagnosticEnvironment::default(),
             status_message: "TAP RUN ALL TESTS TO START".to_owned(),
-            download_url: None,
+            export_path: None,
+            folder_picker_open: false,
+            folder_root: PathBuf::from("/storage/emulated/0"),
+            folder_path: PathBuf::from("/storage/emulated/0"),
+            folder_entries: Vec::new(),
+            folder_scroll: 0,
+            folder_error: None,
         }
     }
 }
@@ -421,6 +436,10 @@ impl DiagnosticUiModel {
     pub fn logs(&self) -> &[DiagnosticLogEntry] { &self.logs }
     pub fn dropped_log_entries(&self) -> u64 { self.dropped_log_entries }
     pub fn environment(&self) -> &DiagnosticEnvironment { &self.environment }
+    pub fn export_path(&self) -> Option<&str> { self.export_path.as_deref() }
+    pub fn folder_picker_open(&self) -> bool { self.folder_picker_open }
+    pub fn selected_export_directory(&self) -> &Path { &self.folder_path }
+    pub fn folder_path(&self) -> &Path { &self.folder_path }
     pub fn download_url(&self) -> Option<&str> { self.download_url.as_deref() }
 
     fn touch_revision(&mut self) {
@@ -713,17 +732,132 @@ impl DiagnosticUiModel {
         output
     }
 
-    pub fn export_succeeded(&mut self, url: &str) {
-        self.download_url = Some(url.to_owned());
-        self.status_message = "SAVED TO SHARED DOWNLOADS".to_owned();
-        self.push_log(DiagnosticLogLevel::Info, "DIAGNOSTIC REPORT SAVED TO SHARED DOWNLOADS");
+    pub fn open_folder_picker(&mut self) {
+        self.open_folder_picker_at(PathBuf::from("/storage/emulated/0"));
+    }
+
+    fn open_folder_picker_at(&mut self, root: PathBuf) {
+        self.folder_picker_open = true;
+        self.folder_scroll = 0;
+        self.folder_error = None;
+        match root.canonicalize() {
+            Ok(root) => {
+                self.folder_root = root.clone();
+                self.folder_path = root;
+                self.refresh_folder_entries();
+            }
+            Err(error) => {
+                self.folder_root = root.clone();
+                self.folder_path = root;
+                self.folder_entries.clear();
+                self.folder_error = Some(format!("CANNOT OPEN STORAGE: {error}"));
+            }
+        }
+        self.select_tab(DiagnosticTab::Logs);
+        self.touch_revision();
+    }
+
+    fn refresh_folder_entries(&mut self) {
+        let mut entries = Vec::new();
+        let read_dir = match std::fs::read_dir(&self.folder_path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.folder_entries.clear();
+                self.folder_error = Some(format!("CANNOT READ FOLDER: {error}"));
+                self.folder_scroll = 0;
+                self.touch_revision();
+                return;
+            }
+        };
+        for entry in read_dir {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
+            let name = entry.file_name();
+            if name == "Android" {
+                continue;
+            }
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) => continue,
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            if entries.len() >= 512 {
+                break;
+            }
+            if entries.try_reserve(1).is_err() {
+                self.folder_error = Some("NOT ENOUGH MEMORY TO LIST FOLDERS".to_owned());
+                break;
+            }
+            entries.push(entry.path());
+        }
+        entries.sort_by(|left, right| left.file_name().cmp(&right.file_name()));
+        self.folder_entries = entries;
+        self.folder_scroll = self.folder_scroll.min(self.folder_entries.len().saturating_sub(7));
+        if self.folder_entries.is_empty() && self.folder_error.is_none() {
+            self.folder_error = Some("NO SUBFOLDERS HERE. YOU CAN STILL SELECT THIS FOLDER.".to_owned());
+        } else if !self.folder_entries.is_empty() {
+            self.folder_error = None;
+        }
+        self.touch_revision();
+    }
+
+    fn enter_folder(&mut self, visible_index: usize) {
+        let index = self.folder_scroll.saturating_add(visible_index);
+        let Some(candidate) = self.folder_entries.get(index) else { return; };
+        let candidate = candidate.clone();
+        match candidate.canonicalize() {
+            Ok(path) if path.starts_with(&self.folder_root) => {
+                self.folder_path = path;
+                self.folder_scroll = 0;
+                self.folder_error = None;
+                self.refresh_folder_entries();
+            }
+            Ok(_) => {
+                self.folder_error = Some("FOLDER IS OUTSIDE SHARED STORAGE ROOT".to_owned());
+                self.touch_revision();
+            }
+            Err(error) => {
+                self.folder_error = Some(format!("CANNOT OPEN FOLDER: {error}"));
+                self.touch_revision();
+            }
+        }
+    }
+
+    fn navigate_folder_parent(&mut self) {
+        if self.folder_path == self.folder_root { return; }
+        let Some(parent) = self.folder_path.parent() else { return; };
+        if parent.starts_with(&self.folder_root) {
+            self.folder_path = parent.to_path_buf();
+            self.folder_scroll = 0;
+            self.folder_error = None;
+            self.refresh_folder_entries();
+        }
+    }
+
+    fn cancel_folder_picker(&mut self) {
+        self.folder_picker_open = false;
+        self.folder_error = None;
+        self.touch_revision();
+    }
+
+    pub fn export_succeeded(&mut self, path: &str) {
+        self.export_path = Some(path.to_owned());
+        self.folder_picker_open = false;
+        self.folder_error = None;
+        self.status_message = "LOGS SAVED TO SELECTED FOLDER".to_owned();
+        self.push_log(DiagnosticLogLevel::Info, "DIAGNOSTIC REPORT SAVED TO SELECTED FOLDER");
         self.select_tab(DiagnosticTab::Logs);
         self.touch_revision();
     }
 
     pub fn export_failed(&mut self, detail: &str) {
-        self.download_url = None;
+        self.export_path = None;
         self.status_message = format!("LOG SAVE FAILED: {detail}");
+        self.folder_error = Some(self.status_message.clone());
         self.push_log(DiagnosticLogLevel::Error, &self.status_message.clone());
         self.select_tab(DiagnosticTab::Logs);
         self.touch_revision();
@@ -756,6 +890,37 @@ impl DiagnosticUiModel {
         }
         let px = (x - offset_x) * UI_WIDTH / content_width;
         let py = (y - offset_y) * UI_HEIGHT / content_height;
+
+        if self.folder_picker_open {
+            if (165.0..205.0).contains(&py) && px < 190.0 {
+                self.navigate_folder_parent();
+                return DiagnosticUiAction::None;
+            }
+            if (208.0..418.0).contains(&py) {
+                let visible_row = ((py - 208.0) / 30.0).floor() as usize;
+                self.enter_folder(visible_row);
+                return DiagnosticUiAction::None;
+            }
+            if (440.0..492.0).contains(&py) {
+                if px < 310.0 {
+                    return DiagnosticUiAction::SaveLogsToFolder;
+                }
+                if px < 475.0 {
+                    self.cancel_folder_picker();
+                    return DiagnosticUiAction::CancelFolderPicker;
+                }
+                if px < 620.0 {
+                    self.folder_scroll = self.folder_scroll.saturating_sub(7);
+                    self.touch_revision();
+                } else {
+                    let max_scroll = self.folder_entries.len().saturating_sub(7);
+                    self.folder_scroll = self.folder_scroll.saturating_add(7).min(max_scroll);
+                    self.touch_revision();
+                }
+            }
+            return DiagnosticUiAction::None;
+        }
+
         if (52.0..96.0).contains(&py) {
             let index = ((px - 18.0) / 155.0).floor().max(0.0) as usize;
             if let Some(tab) = DiagnosticTab::ALL.get(index).copied() {
@@ -787,7 +952,7 @@ impl DiagnosticUiModel {
                 DiagnosticUiAction::None
             }
             DiagnosticTab::Logs if py >= 430.0 && py <= 490.0 => {
-                if px < 250.0 { DiagnosticUiAction::ExportLogs }
+                if px < 250.0 { DiagnosticUiAction::OpenFolderPicker }
                 else if px < 470.0 { DiagnosticUiAction::ClearLogs }
                 else { DiagnosticUiAction::None }
             }
@@ -819,6 +984,11 @@ impl DiagnosticUiModel {
         }
 
         g.rect(18.0, 102.0, 924.0, 420.0, panel)?;
+        if self.folder_picker_open {
+            self.draw_folder_picker(&mut g, white, muted, panel_alt, accent)?;
+            g.text(28.0, 505.0, "CHOOSE A FOLDER  /  SAVE DIAGNOSTIC REPORT", 1.15, muted, 720.0)?;
+            return g.finish();
+        }
         match self.selected_tab {
             DiagnosticTab::Dashboard => self.draw_dashboard(&mut g, white, muted, panel_alt, accent)?,
             DiagnosticTab::Tests => self.draw_tests(&mut g, white, muted, panel_alt)?,
@@ -1009,14 +1179,13 @@ impl DiagnosticUiModel {
                 1.0, entry.level.color(), 115.0)?;
             g.text(176.0, y, &entry.message, 1.0, white, 400.0)?;
         }
-        if let Some(url) = self.download_url.as_deref() {
-            g.text(36.0, 355.0, "REPORT SAVED TO SHARED DOWNLOADS:", 1.0, muted, 820.0)?;
-            g.text(36.0, 381.0, url, 1.05, [0.30, 0.68, 0.98, 1.0], 820.0)?;
-            g.text(36.0, 407.0, "OPEN FILES > DOWNLOADS > PEANUTS ATMOSPHERE.", 0.95, muted, 820.0)?;
+        if let Some(path) = self.export_path.as_deref() {
+            g.text(36.0, 355.0, "LAST REPORT SAVED TO:", 1.0, muted, 820.0)?;
+            g.text(36.0, 381.0, path, 1.0, [0.30, 0.68, 0.98, 1.0], 820.0)?;
+            g.text(36.0, 407.0, "USE SAVE LOGS TO CHOOSE A DIFFERENT FOLDER.", 0.95, muted, 820.0)?;
         } else {
-            g.text(36.0, 350.0, "ENABLE ALL FILES ACCESS TO SAVE DIRECTLY TO DOWNLOADS.", 0.95, muted, 820.0)?;
-            g.text(36.0, 380.0, "SETTINGS > APPS > SPECIAL APP ACCESS > ALL FILES ACCESS.", 0.9, muted, 820.0)?;
-            g.text(36.0, 407.0, "ALLOW PEANUTS ATMOSPHERE, THEN TAP SAVE LOGS.", 0.9, muted, 820.0)?;
+            g.text(36.0, 355.0, "CHOOSE ANY ACCESSIBLE SHARED-STORAGE FOLDER.", 1.0, muted, 820.0)?;
+            g.text(36.0, 383.0, "THE REPORT IS SAVED AS PEANUTS-DIAGNOSTICS.TXT.", 0.95, muted, 820.0)?;
         }
         g.rect(36.0, 440.0, 195.0, 42.0, [0.10, 0.32, 0.50, 1.0])?;
         g.text(55.0, 455.0, "SAVE LOGS", 1.25, white, 175.0)?;
@@ -1024,6 +1193,42 @@ impl DiagnosticUiModel {
         g.text(268.0, 455.0, "CLEAR LOGS", 1.35, white, 170.0)?;
         g.text(470.0, 455.0, &format!("{} ENTRIES / {} DROPPED",
             self.logs.len(), self.dropped_log_entries), 1.15, muted, 410.0)?;
+        Ok(())
+    }
+
+    fn draw_folder_picker(
+        &self, g: &mut Geometry, white: [f32; 4], muted: [f32; 4],
+        panel_alt: [f32; 4], accent: [f32; 4],
+    ) -> Result<(), DiagnosticUiError> {
+        g.text(36.0, 122.0, "CHOOSE LOG DESTINATION FOLDER", 1.65, white, 850.0)?;
+        let current = self.folder_path.to_string_lossy();
+        g.text(36.0, 151.0, &current, 0.95, accent, 850.0)?;
+        g.rect(36.0, 166.0, 150.0, 34.0, [0.12, 0.18, 0.26, 1.0])?;
+        g.text(52.0, 178.0, "UP ONE LEVEL", 1.0, white, 130.0)?;
+        if let Some(error) = self.folder_error.as_deref() {
+            g.text(205.0, 178.0, error, 0.8, [0.92, 0.64, 0.28, 1.0], 690.0)?;
+        }
+        let end = self.folder_entries.len().min(self.folder_scroll.saturating_add(7));
+        for (visible_index, path) in self.folder_entries[self.folder_scroll..end].iter().enumerate() {
+            let y = 208.0 + visible_index as f32 * 30.0;
+            g.rect(36.0, y, 878.0, 26.0, panel_alt)?;
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            g.text(52.0, y + 6.0, &format!("> {name}"), 1.0, white, 820.0)?;
+        }
+        if self.folder_entries.is_empty() {
+            g.text(52.0, 235.0, "NO FOLDERS LISTED. SELECT THIS FOLDER OR CHECK STORAGE ACCESS.",
+                0.9, muted, 820.0)?;
+        }
+        g.rect(36.0, 440.0, 270.0, 42.0, [0.10, 0.32, 0.50, 1.0])?;
+        g.text(55.0, 455.0, "SAVE HERE", 1.25, white, 230.0)?;
+        g.rect(320.0, 440.0, 150.0, 42.0, [0.12, 0.18, 0.26, 1.0])?;
+        g.text(340.0, 455.0, "CANCEL", 1.25, white, 120.0)?;
+        g.rect(492.0, 440.0, 120.0, 42.0, [0.12, 0.18, 0.26, 1.0])?;
+        g.text(515.0, 455.0, "PREV", 1.2, white, 90.0)?;
+        g.rect(630.0, 440.0, 120.0, 42.0, [0.12, 0.18, 0.26, 1.0])?;
+        g.text(653.0, 455.0, "NEXT", 1.2, white, 90.0)?;
+        g.text(770.0, 455.0, &format!("{}/{}", self.folder_scroll.saturating_add(1),
+            self.folder_entries.len().max(1)), 1.0, muted, 130.0)?;
         Ok(())
     }
 
@@ -1148,13 +1353,54 @@ mod tests {
     }
 
     #[test]
+    fn folder_picker_lists_only_directories_and_navigates_without_leaving_root() {
+        let base = std::env::temp_dir()
+            .join(format!("peanuts-folder-picker-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let downloads = base.join("Downloads");
+        let documents = base.join("Documents");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::create_dir_all(&documents).unwrap();
+        std::fs::write(base.join("not-a-folder.txt"), "not listed").unwrap();
+
+        let mut ui = DiagnosticUiModel::default();
+        ui.open_folder_picker_at(base.clone());
+        assert!(ui.folder_picker_open());
+        assert_eq!(ui.folder_entries.len(), 2);
+        ui.enter_folder(0);
+        assert!(ui.folder_path().starts_with(&base));
+        assert!(ui.folder_path().is_dir());
+        ui.navigate_folder_parent();
+        assert_eq!(ui.folder_path(), base.as_path());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn folder_picker_save_and_cancel_buttons_return_expected_actions() {
+        let base = std::env::temp_dir()
+            .join(format!("peanuts-folder-picker-actions-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base);
+        let mut ui = DiagnosticUiModel::default();
+        ui.open_folder_picker_at(base.clone());
+        assert_eq!(
+            ui.handle_touch(100.0, 455.0, UI_WIDTH as u32, UI_HEIGHT as u32),
+            DiagnosticUiAction::SaveLogsToFolder,
+        );
+        assert_eq!(
+            ui.handle_touch(350.0, 455.0, UI_WIDTH as u32, UI_HEIGHT as u32),
+            DiagnosticUiAction::CancelFolderPicker,
+        );
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn successful_log_download_stores_the_url_and_shows_it_on_logs_tab() {
         let mut ui = DiagnosticUiModel::default();
-        let path = "/storage/emulated/0/Download/PeanutsAtmosphere/peanuts-diagnostics.txt";
+        let path = "/storage/emulated/0/Documents/PeanutsAtmosphere/peanuts-diagnostics.txt";
         ui.export_succeeded(path);
         assert_eq!(ui.selected_tab(), DiagnosticTab::Logs);
-        assert_eq!(ui.download_url(), Some(path));
-        assert!(ui.status_message.contains("SAVED TO SHARED DOWNLOADS"));
+        assert_eq!(ui.export_path(), Some(path));
+        assert!(ui.status_message.contains("SAVED TO SELECTED FOLDER"));
     }
 
     #[test]
