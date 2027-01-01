@@ -3019,7 +3019,10 @@ mod android {
                     // Leave the initial clear-only swapchain pass. All game
                     // graphics commands execute against the guest's B197 target.
                     unsafe { device.cmd_end_render_pass(command_buffer); }
-                    let target_clear = [vk::ClearValue {
+                    unsafe {
+                        target.record_pitch_upload(&device, command_buffer);
+                    }
+                    let target_begin = vk::RenderPassBeginInfo::default()
                         color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
                     }];
                     let target_begin = vk::RenderPassBeginInfo::default()
