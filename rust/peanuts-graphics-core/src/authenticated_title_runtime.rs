@@ -62,7 +62,11 @@ use crate::metadata_nca_loader::{
     discover_verified_cnmt_from_pfs0_package, MetadataNcaDiscoveryError,
 };
 use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES};
-use crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
+use crate::package::{
+    pfs0::{Pfs0Archive, Pfs0Error},
+    xci_package_source::{XciSecurePackageSource, XciSecurePackageSourceError},
+    ReadAt,
+};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
 
 /// Default logical guest-memory ceiling for Switch titles. This is a sparse
@@ -83,6 +87,8 @@ pub enum AuthenticatedTitleRuntimeError {
     Catalog(CatalogValidationError),
     MetadataNcaDiscovery(MetadataNcaDiscoveryError),
     Pfs0(Pfs0Error),
+    XciPackageSource(XciSecurePackageSourceError),
+    UnsupportedPackageFormat,
     Process(GuestProcessCoordinatorError),
     ThreadPolicy(AuthenticatedGuestThreadPolicyError),
     NvDrv(NvDrvError),
@@ -220,15 +226,13 @@ pub struct AuthenticatedTitleRuntime {
 }
 
 impl AuthenticatedTitleRuntime {
-    /// Discover and authenticate the metadata NCA directly from an NSP/PFS0
-    /// source, then feed the resulting typed VerifiedCnmt into the same
-    /// process-owned title-loading path used by explicit verified callers.
+    /// Discover and authenticate metadata from an NSP/PFS0 source.
     ///
-    /// The package is streamed through ReadAt; it is not copied into memory.
-    /// Meta NCA Sign1, section integrity, CNMT trailing digest, full package
-    /// catalog reconciliation, Program NCA hash, NPDM ACID, NCA Sign2, and NSO
-    /// loading remain mandatory. The XCI metadata discovery API is separate
-    /// until the runtime's PFS0 catalog loader is generalized to HFS0.
+    /// Use load_from_package_source for automatic NSP/XCI detection. This
+    /// explicit entry point accepts PFS0 only. Package data is streamed through
+    /// ReadAt rather than copied into memory. Meta NCA Sign1, section integrity,
+    /// CNMT trailing digest, full package catalog reconciliation, Program NCA
+    /// hash, NPDM ACID, NCA Sign2 and NSO loading remain mandatory.
     pub fn load_from_pfs0_source(
         source: &dyn ReadAt,
         prod_keys_contents: &[u8],
@@ -244,6 +248,85 @@ impl AuthenticatedTitleRuntime {
         )
         .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
         let package = Pfs0Archive::parse(source).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+        Self::load_from_verified_package(
+            &package,
+            &cnmt,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+        )
+    }
+
+    /// Detect an NSP/PFS0 or XCI container and authenticate its selected title.
+    ///
+    /// XCI secure-partition files are exposed through a bounded virtual PFS0
+    /// catalog. File payloads remain random-access views over the original XCI;
+    /// the package is never materialized into a second large allocation.
+    pub fn load_from_package_source(
+        source: &dyn ReadAt,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        if !source.is_stable() || source.len() < 4 {
+            return Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat);
+        }
+        let source_len = source.len();
+        let mut magic = [0u8; 4];
+        source.read_exact_at(0, &mut magic, source_len)
+            .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+        if &magic == b"PFS0" {
+            return Self::load_from_pfs0_source(
+                source,
+                prod_keys_contents,
+                title_keys_contents,
+                config,
+            );
+        }
+
+        // XCI has no leading magic: its card header is at 0x1000 and begins
+        // with HEAD at 0x1100. The parser verifies the root and secure HFS0.
+        const XCI_CARD_MAGIC_OFFSET: u64 = 0x1100;
+        if source_len >= XCI_CARD_MAGIC_OFFSET + 4 {
+            let mut card_magic = [0u8; 4];
+            source.read_exact_at(XCI_CARD_MAGIC_OFFSET, &mut card_magic, source_len)
+                .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
+            if &card_magic == b"HEAD" {
+                return Self::load_from_xci_source(
+                    source,
+                    prod_keys_contents,
+                    title_keys_contents,
+                    config,
+                );
+            }
+        }
+        Err(AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)
+    }
+
+    /// Authenticate and load a program from an XCI secure partition.
+    ///
+    /// The HFS0 directory is adapted to a synthetic PFS0 metadata table. The
+    /// table contains only names, offsets and sizes; reads are translated to
+    /// the original XCI file ranges. Existing CNMT, NCA Sign1/Sign2, filesystem
+    /// integrity, NPDM and NSO gates are therefore shared with NSP loading.
+    pub fn load_from_xci_source(
+        source: &dyn ReadAt,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        config.validate()?;
+        let secure_package = XciSecurePackageSource::new(source)
+            .map_err(AuthenticatedTitleRuntimeError::XciPackageSource)?;
+        let cnmt = discover_verified_cnmt_from_pfs0_package(
+            &secure_package,
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+        )
+        .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+        let package = Pfs0Archive::parse(&secure_package)
+            .map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
         Self::load_from_verified_package(
             &package,
             &cnmt,

@@ -827,6 +827,8 @@ fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
         AuthenticatedTitleRuntimeError::Catalog(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::MetadataNcaDiscovery(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Pfs0(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::XciPackageSource(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::UnsupportedPackageFormat => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Process(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ThreadPolicy(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ServiceRegistrationFailed => TITLE_SESSION_LOAD_FAILED,
@@ -975,9 +977,9 @@ pub unsafe fn peanuts_title_session_trim_cached_guest_memory(
     }
 }
 
-/// Adaptive title creation. The same Rust-computed plan is passed directly to
-/// process-owned GuestMemory creation. A rejected plan closes the transferred
-/// descriptor and returns before NSP parsing or guest-memory construction.
+/// Adaptive title creation for NSP/PFS0 and XCI. The same Rust-computed plan
+/// is passed directly to process-owned GuestMemory creation. A rejected plan
+/// closes the transferred descriptor before package parsing or memory creation.
 pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
     owned_fd: i32,
     prod_keys: *const u8,
@@ -1039,7 +1041,7 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
     }
 
     unsafe {
-        peanuts_title_session_create_from_pfs0_owned_fd(
+        peanuts_title_session_create_from_package_owned_fd(
             owned_fd,
             prod_keys,
             prod_keys_size,
@@ -1051,12 +1053,41 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
     }
 }
 
-/// Load a complete NSP/PFS0 title and retain its process runtime.
+/// Load an authenticated NSP/PFS0 or XCI title from an owned descriptor.
 ///
 /// # Safety
-/// owned_fd must be an open descriptor transferred to this function; it is
-/// closed on all return paths. Key pointers must reference their declared
-/// readable byte ranges. output must point to one writable report structure.
+/// The descriptor is transferred to this function and closed on every return
+/// path. Key pointers must reference their declared readable byte ranges.
+/// output must point to one writable report structure.
+pub unsafe fn peanuts_title_session_create_from_package_owned_fd(
+    owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    guest_memory_budget_bytes: u64,
+    output: *mut PeanutsTitleSessionCreateReport,
+) -> i32 {
+    unsafe {
+        peanuts_title_session_create_from_pfs0_owned_fd(
+            owned_fd,
+            prod_keys,
+            prod_keys_size,
+            title_keys,
+            title_keys_size,
+            guest_memory_budget_bytes,
+            output,
+        )
+    }
+}
+
+/// Compatibility alias retained for existing NSP/PFS0 callers. Despite its
+/// historical name, this path now auto-detects both PFS0/NSP and XCI packages.
+///
+/// # Safety
+/// The descriptor is transferred to this function and closed on every return
+/// path. Key pointers must reference their declared readable byte ranges.
+/// output must point to one writable report structure.
 pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
     owned_fd: i32,
     prod_keys: *const u8,
@@ -1130,7 +1161,7 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         ..AuthenticatedTitleRuntimeConfig::default()
     };
 
-    let runtime = match AuthenticatedTitleRuntime::load_from_pfs0_source(
+    let runtime = match AuthenticatedTitleRuntime::load_from_package_source(
         &source,
         prod_key_bytes,
         title_key_bytes,

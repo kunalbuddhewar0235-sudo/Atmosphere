@@ -7,6 +7,7 @@
 pub mod hfs0;
 pub mod pfs0;
 pub mod xci;
+pub mod xci_package_source;
 
 /// Bounded sequential-read size tuned for Android UFS 2.2 package loading.
 /// It limits scratch memory to 1 MiB while reducing small-read/syscall overhead.
