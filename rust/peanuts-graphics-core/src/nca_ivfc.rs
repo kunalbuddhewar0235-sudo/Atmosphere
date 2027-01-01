@@ -311,7 +311,8 @@ mod tests {
         let (mut header, section_bytes) = valid_fixture();
         // Level 1 has two hash blocks, but its parent Level 0 table
         // contains only one 32-byte digest slot.
-        put64(&mut header, 0x18 + IVFC_LEVEL_HEADER_SIZE as usize + 8, 0x1001);
+        put64(&mut header, 0x18 + IVFC_LEVEL_HEADER_SIZE as usize + 8, 64);
+        put32(&mut header, 0x18 + IVFC_LEVEL_HEADER_SIZE as usize + 16, 5);
         let source = SliceSource::new(&section_bytes);
         assert!(matches!(
             verify_nca_romfs_ivfc(&header, &source),
