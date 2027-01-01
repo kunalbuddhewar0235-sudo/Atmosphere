@@ -746,7 +746,7 @@ pub enum Gm20bShaderCompileError {
 /// SPH OMAP masks; checking them here prevents RT1..RT7 from being silently
 /// discarded by a one-attachment Vulkan render pass.
 pub fn validate_fragment_output_targets(
-    outputs: &[[bool; 4]; crate::maxwell_gm20b_graphics::MAXWELL_COLOR_TARGET_COUNT],
+    outputs: &[[bool; 4]; crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT],
     writes_depth: bool,
 ) -> Result<(), Gm20bShaderCompileError> {
     for (index, components) in outputs.iter().enumerate().skip(1) {
@@ -2744,7 +2744,7 @@ mod tests {
 
     #[test]
     fn permits_only_the_single_presenter_color_output() {
-        let mut outputs = [[false; 4]; crate::maxwell_gm20b_graphics::MAXWELL_COLOR_TARGET_COUNT];
+        let mut outputs = [[false; 4]; crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT];
         outputs[0] = [true, true, true, true];
         assert_eq!(validate_fragment_output_targets(&outputs, false), Ok(()));
 
@@ -2758,7 +2758,7 @@ mod tests {
     #[test]
     fn rejects_guest_color_targets_until_guest_image_writeback_is_connected() {
         let mut snapshot = MaxwellRenderStateSnapshot::default();
-        assert_eq!(validate_guest_render_target_binding(&snapshot), Ok(()));
+        assert!(validate_guest_render_target_binding(&snapshot).is_ok());
 
         let valid = |raw| crate::maxwell_render_state::RawMethodValue { raw, valid: 1 };
         snapshot.color_targets[0] = crate::maxwell_render_state::RawColorTargetState {
@@ -2772,10 +2772,10 @@ mod tests {
             array_pitch: valid(0),
             layer_offset: valid(0),
         };
-        assert_eq!(
+        assert!(matches!(
             validate_guest_render_target_binding(&snapshot),
             Err(VulkanGraphicsExecutorError::GuestRenderTargetNotBound),
-        );
+        ));
     }
 
     #[test]
@@ -2783,15 +2783,15 @@ mod tests {
         let mut snapshot = MaxwellRenderStateSnapshot::default();
         snapshot.color_targets[2].format =
             crate::maxwell_render_state::RawMethodValue { raw: 0xca, valid: 1 };
-        assert_eq!(
+        assert!(matches!(
             validate_guest_render_target_binding(&snapshot),
             Err(VulkanGraphicsExecutorError::InvalidGuestRenderTarget),
-        );
+        ));
     }
 
     #[test]
     fn rejects_fragment_depth_output_until_a_depth_attachment_exists() {
-        let outputs = [[false; 4]; crate::maxwell_gm20b_graphics::MAXWELL_COLOR_TARGET_COUNT];
+        let outputs = [[false; 4]; crate::maxwell_sph::MAXWELL_COLOR_TARGET_COUNT];
         assert_eq!(
             validate_fragment_output_targets(&outputs, true),
             Err(Gm20bShaderCompileError::UnsupportedFragmentDepthOutput),
