@@ -677,9 +677,15 @@ impl DiagnosticUiModel {
         }
         if guest_memory.unmap(guest_base).is_err()
             || guest_memory.committed_bytes() != 0
+            || guest_memory.cached_backing_bytes() != (PAGE_SIZE * 3) as u64
+            || pools.snapshot().application_gameplay_used_bytes != (PAGE_SIZE * 3) as u64
+        {
+            return (DiagnosticTestState::Failed, "GUEST PHYSICAL PAGES WERE NOT RETAINED IN THE REUSE CACHE AFTER UNMAP");
+        }
+        if guest_memory.trim_cached_backing_pages() != (PAGE_SIZE * 3) as u64
             || pools.snapshot().application_gameplay_used_bytes != 0
         {
-            return (DiagnosticTestState::Failed, "GUEST PHYSICAL PAGE RELEASE DID NOT RECLAIM APPLICATION POOL");
+            return (DiagnosticTestState::Failed, "GUEST PAGE CACHE TRIM DID NOT RELEASE APPLICATION-POOL LEASES");
         }
         drop(guest_memory);
 
@@ -822,13 +828,19 @@ impl DiagnosticUiModel {
         }
         if guest_memory.unmap(base).is_err()
             || guest_memory.committed_bytes() != 0
+            || guest_memory.cached_backing_bytes() != (PAGE_SIZE * 3) as u64
+            || pools.snapshot().application_gameplay_used_bytes != (PAGE_SIZE * 3) as u64
+        {
+            return (DiagnosticTestState::Failed, "PRESSURE-RETAINED PAGES WERE NOT KEPT IN THE REUSE CACHE AFTER UNMAP");
+        }
+        if guest_memory.trim_cached_backing_pages() != (PAGE_SIZE * 3) as u64
             || pools.snapshot().application_gameplay_used_bytes != 0
         {
-            return (DiagnosticTestState::Failed, "PRESSURE-RETAINED GUEST PAGES DID NOT RECLAIM ON UNMAP");
+            return (DiagnosticTestState::Failed, "PRESSURE PAGE CACHE TRIM DID NOT RECLAIM APPLICATION-POOL LEASES");
         }
 
         (DiagnosticTestState::Passed,
-            "APPLICATION/SYSTEM EXHAUSTION, APPLET CLAMP, AGGREGATE REJECTION, RESIDENT-PAGE PRESSURE FLOOR AND ROLLBACK VERIFIED")
+            "APPLICATION/SYSTEM EXHAUSTION, APPLET CLAMP, AGGREGATE REJECTION, RESIDENT-PAGE PRESSURE FLOOR, REUSE-CACHE RETENTION, TRIM AND ROLLBACK VERIFIED")
     }
 
     pub fn passed_count(&self) -> usize {
@@ -1548,6 +1560,10 @@ mod tests {
 
         memory.unmap(base).unwrap();
         assert_eq!(memory.committed_bytes(), 0);
+        assert_eq!(memory.cached_backing_bytes(), (PAGE_SIZE * 3) as u64);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, (PAGE_SIZE * 3) as u64);
+
+        assert_eq!(memory.trim_cached_backing_pages(), (PAGE_SIZE * 3) as u64);
         assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
     }
 
@@ -1555,8 +1571,9 @@ mod tests {
     fn memory_pool_self_test_runs_real_reserve_and_release_operations() {
         let mut ui = DiagnosticUiModel::default();
         ui.run_test("memory-pools");
-        assert_eq!(ui.tests().iter().find(|test| test.id == "memory-pools").unwrap().state,
-            DiagnosticTestState::Passed);
+        let result = ui.tests().iter().find(|test| test.id == "memory-pools").unwrap();
+        assert_eq!(result.state, DiagnosticTestState::Passed, "{}", result.detail);
+        assert!(result.detail.contains("3 LAZY GUEST PAGES"));
     }
 
     #[test]
