@@ -70,6 +70,7 @@ pub enum NcaFilesystemOpenError {
     UnexpectedContentType { expected: u8, actual: u8 },
     UnexpectedFileSystemType { expected: NcaFsType, actual: NcaFsType },
     Ivfc(crate::nca_ivfc::NcaIvfcError),
+    RomFs(crate::romfs::RomFsError),
 }
 
 struct PlainNcaSectionSource<'a> {
@@ -638,6 +639,51 @@ pub fn with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header<R>
         filesystem_index,
         consume,
     )
+}
+
+/// Reads one bounded file from a CNMT-hash-matched, production-Sign1
+/// authenticated NCA RomFS. The entire NCA is never materialized; its section
+/// and IVFC tree are streamed through bounded reads before file bytes are
+/// returned. The caller chooses the maximum file size explicitly.
+pub fn read_authenticated_nca_romfs_file(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    path: &str,
+    maximum_file_bytes: u64,
+) -> Result<Vec<u8>, NcaFilesystemOpenError> {
+    match title_keys_contents {
+        Some(title_keys) => {
+            let result = with_authenticated_nca_romfs_with_title_keys(
+                entry,
+                prod_keys_contents,
+                title_keys,
+                filesystem_index,
+                |verified, _, _| {
+                    let archive = crate::romfs::RomFsArchive::parse(verified)
+                        .map_err(NcaFilesystemOpenError::RomFs)?;
+                    archive.read_file(path, maximum_file_bytes)
+                        .map_err(NcaFilesystemOpenError::RomFs)
+                },
+            )?;
+            result
+        }
+        None => {
+            let result = with_authenticated_nca_romfs(
+                entry,
+                prod_keys_contents,
+                filesystem_index,
+                |verified, _, _| {
+                    let archive = crate::romfs::RomFsArchive::parse(verified)
+                        .map_err(NcaFilesystemOpenError::RomFs)?;
+                    archive.read_file(path, maximum_file_bytes)
+                        .map_err(NcaFilesystemOpenError::RomFs)
+                },
+            )?;
+            result
+        }
+    }
 }
 
 /// Opens an unpatched, authenticated NCA RomFS after production Sign1
