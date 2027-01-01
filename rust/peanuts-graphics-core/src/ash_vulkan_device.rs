@@ -770,6 +770,8 @@ mod android {
     impl VulkanGuestColorTarget {
         pub fn descriptor(&self) -> MaxwellColorTargetDescriptor { self.descriptor }
         pub fn allocation(&self) -> GpuAllocationIdentity { self.allocation }
+        pub fn allocation_offset(&self) -> u64 { self.guest_buffer_offset }
+        pub fn writeback_byte_len(&self) -> u64 { self.writeback_byte_len }
         pub fn image(&self) -> vk::Image { self.image }
         pub fn image_view(&self) -> vk::ImageView { self.image_view }
         pub fn render_pass(&self) -> vk::RenderPass { self.render_pass }
@@ -2868,7 +2870,7 @@ mod android {
         ) -> TrackedGuestTexturePresent<'a> {
             let mut executor_error: Option<VulkanGraphicsExecutorError> = None;
             let mut texture_leases: Option<RecordedGuestTextureLeases<'a>> = None;
-            let swapchain_info = self.swapchain_info();
+            let device = Arc::clone(&self.device);
             let blit_supported = if let Some(swapchain) = self.swapchain.as_ref() {
                 if !swapchain.transfer_dst_supported {
                     false
@@ -2898,7 +2900,7 @@ mod android {
                  swapchain_image, framebuffer, load_render_pass, _transfer_dst_supported| {
                     // Leave the initial clear-only swapchain pass. All game
                     // graphics commands execute against the guest's B197 target.
-                    unsafe { self.device.cmd_end_render_pass(command_buffer); }
+                    unsafe { device.cmd_end_render_pass(command_buffer); }
                     let target_clear = [vk::ClearValue {
                         color: vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
                     }];
@@ -2911,7 +2913,7 @@ mod android {
                         })
                         .clear_values(&target_clear);
                     unsafe {
-                        self.device.cmd_begin_render_pass(
+                        device.cmd_begin_render_pass(
                             command_buffer, &target_begin, vk::SubpassContents::INLINE,
                         );
                     }
@@ -2925,20 +2927,19 @@ mod android {
                         native_textures_per_draw,
                         target.descriptor(),
                     );
-                    unsafe { self.device.cmd_end_render_pass(command_buffer); }
+                    unsafe { device.cmd_end_render_pass(command_buffer); }
 
                     // Only write guest memory after a fully recorded guest draw.
-                    if let Ok(leases) = record {
-                        unsafe {
-                            target.record_pitch_writeback(&self.device, command_buffer);
+                    match record {
+                        Ok(leases) => {
+                            unsafe {
+                                target.record_pitch_writeback(&device, command_buffer);
+                            }
+                            texture_leases = Some(leases);
                         }
-                        texture_leases = Some(leases);
-                    } else if let Err(error) = record {
-                        let vk_error = match &error {
-                            VulkanGraphicsExecutorError::Vulkan(error) => *error,
-                            _ => vk::Result::ERROR_VALIDATION_FAILED_EXT,
-                        };
-                        executor_error = Some(error);
+                        Err(error) => {
+                            executor_error = Some(error);
+                        }
                     }
 
                     if executor_error.is_none() && blit_supported {
@@ -2958,7 +2959,7 @@ mod android {
                                 layer_count: 1,
                             })];
                         unsafe {
-                            self.device.cmd_pipeline_barrier(
+                            device.cmd_pipeline_barrier(
                                 command_buffer,
                                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                                 vk::PipelineStageFlags::TRANSFER,
@@ -3000,7 +3001,7 @@ mod android {
                                 },
                             ])];
                         unsafe {
-                            self.device.cmd_blit_image(
+                            device.cmd_blit_image(
                                 command_buffer,
                                 target.image(),
                                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -3029,7 +3030,7 @@ mod android {
                                 layer_count: 1,
                             })];
                         unsafe {
-                            self.device.cmd_pipeline_barrier(
+                            device.cmd_pipeline_barrier(
                                 command_buffer,
                                 vk::PipelineStageFlags::TRANSFER,
                                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
@@ -3047,7 +3048,7 @@ mod android {
                                 extent: swapchain_extent,
                             });
                         unsafe {
-                            self.device.cmd_begin_render_pass(
+                            device.cmd_begin_render_pass(
                                 command_buffer, &present_begin, vk::SubpassContents::INLINE,
                             );
                         }
@@ -3067,7 +3068,7 @@ mod android {
                             })
                             .clear_values(&fallback_clear);
                         unsafe {
-                            self.device.cmd_begin_render_pass(
+                            device.cmd_begin_render_pass(
                                 command_buffer, &present_begin, vk::SubpassContents::INLINE,
                             );
                         }
@@ -3093,7 +3094,6 @@ mod android {
                     submitted: false,
                 }),
             };
-            let _ = swapchain_info;
             TrackedGuestTexturePresent { outcome, texture_leases }
         }
 
