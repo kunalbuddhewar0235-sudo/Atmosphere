@@ -112,6 +112,24 @@ pub fn choose_swapchain_image_count(minimum: u32, maximum: u32) -> Option<u32> {
     })
 }
 
+/// Prefer identity presentation so Android's compositor applies the
+/// current display rotation. Selecting currentTransform is a pre-rotation
+/// contract: the application must rotate every rendered vertex itself.
+/// This renderer does not yet pre-rotate guest and UI shaders, so claiming
+/// that transform produced sideways landscape UI on portrait-native devices.
+pub fn choose_surface_pre_transform(
+    supported: vk::SurfaceTransformFlagsKHR,
+    current: vk::SurfaceTransformFlagsKHR,
+) -> Option<vk::SurfaceTransformFlagsKHR> {
+    if supported.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
+        return Some(vk::SurfaceTransformFlagsKHR::IDENTITY);
+    }
+    if !current.is_empty() && supported.contains(current) {
+        return Some(current);
+    }
+    None
+}
+
 pub fn choose_composite_alpha(
     supported: vk::CompositeAlphaFlagsKHR,
 ) -> Option<vk::CompositeAlphaFlagsKHR> {
@@ -870,6 +888,10 @@ mod android {
             .ok_or(VulkanAndroidBootstrapError::InvalidWindowExtent)?;
             let composite_alpha = choose_composite_alpha(capabilities.supported_composite_alpha)
                 .ok_or(VulkanAndroidBootstrapError::NoCompositeAlphaMode)?;
+            let pre_transform = choose_surface_pre_transform(
+                capabilities.supported_transforms,
+                capabilities.current_transform,
+            ).ok_or(VulkanAndroidBootstrapError::InvalidWindowExtent)?;
 
             if self.swapchain.is_some() {
                 unsafe { self.device.device_wait_idle()?; }
@@ -899,7 +921,7 @@ mod android {
                 .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
                 .image_sharing_mode(sharing_mode)
                 .queue_family_indices(queue_indices)
-                .pre_transform(capabilities.current_transform)
+                .pre_transform(pre_transform)
                 .composite_alpha(composite_alpha)
                 .present_mode(vk::PresentModeKHR::FIFO)
                 .clipped(true)
@@ -1574,6 +1596,39 @@ mod tests {
         assert_eq!(choose_swapchain_image_count(2, 2), Some(2));
         assert_eq!(choose_swapchain_image_count(0, 0), Some(1));
         assert_eq!(choose_swapchain_image_count(u32::MAX, 0), None);
+    }
+
+    #[test]
+    fn prefers_identity_transform_when_android_can_rotate_the_surface() {
+        let supported = vk::SurfaceTransformFlagsKHR::IDENTITY
+            | vk::SurfaceTransformFlagsKHR::ROTATE_90;
+        assert_eq!(
+            choose_surface_pre_transform(
+                supported,
+                vk::SurfaceTransformFlagsKHR::ROTATE_90,
+            ),
+            Some(vk::SurfaceTransformFlagsKHR::IDENTITY),
+        );
+    }
+
+    #[test]
+    fn falls_back_to_current_transform_only_when_identity_is_unavailable() {
+        let supported = vk::SurfaceTransformFlagsKHR::ROTATE_90
+            | vk::SurfaceTransformFlagsKHR::ROTATE_270;
+        assert_eq!(
+            choose_surface_pre_transform(
+                supported,
+                vk::SurfaceTransformFlagsKHR::ROTATE_90,
+            ),
+            Some(vk::SurfaceTransformFlagsKHR::ROTATE_90),
+        );
+        assert_eq!(
+            choose_surface_pre_transform(
+                vk::SurfaceTransformFlagsKHR::ROTATE_90,
+                vk::SurfaceTransformFlagsKHR::ROTATE_270,
+            ),
+            None,
+        );
     }
 
     #[test]
