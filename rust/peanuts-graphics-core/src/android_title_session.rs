@@ -1203,8 +1203,14 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         Ok(runtime) => runtime,
         Err(error) => {
             let status = runtime_error_status(&error);
+            let detail = match &error {
+                AuthenticatedTitleRuntimeError::MetadataNcaDiscovery(discovery) => {
+                    discovery.diagnostic_summary()
+                }
+                other => format!("{other:?}"),
+            };
             set_last_title_session_load_error(Some(format!(
-                "AUTHENTICATED_RUNTIME_LOAD_FAILED: {error:?}"
+                "AUTHENTICATED_RUNTIME_LOAD_FAILED: {detail}"
             )));
             output_ref.status = status;
             return status;
