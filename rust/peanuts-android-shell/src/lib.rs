@@ -1038,6 +1038,103 @@ fn handle_android_input_event(
 }
 
 #[cfg(target_os = "android")]
+fn collect_diagnostic_environment(
+    gpu: &VulkanAndroidDevice,
+    title_active: bool,
+) -> DiagnosticEnvironment {
+    let swapchain = gpu.swapchain_info();
+    let stats = gpu.tegra_gpu_memory_manager().map(|manager| manager.stats());
+    DiagnosticEnvironment {
+        vulkan_ready: true,
+        swapchain_ready: swapchain.is_some(),
+        swapchain_width: swapchain.map_or(0, |info| info.extent.width),
+        swapchain_height: swapchain.map_or(0, |info| info.extent.height),
+        swapchain_images: swapchain.map_or(0, |info| info.image_count),
+        device_name: gpu.physical_device_name().to_owned(),
+        gpu_manager_ready: stats.is_some(),
+        gpu_budget_bytes: stats.map_or(0, |value| value.total_budget_bytes),
+        gpu_used_bytes: stats.map_or(0, |value| value.used_bytes),
+        guest_title_active: title_active,
+    }
+}
+
+#[cfg(target_os = "android")]
+fn export_diagnostic_logs(app: &AndroidApp, ui: &mut DiagnosticUiModel) {
+    let Some(directory) = app.external_data_path().or_else(|| app.internal_data_path()) else {
+        ui.export_failed("ANDROID APP DATA DIRECTORY UNAVAILABLE");
+        return;
+    };
+    if let Err(error) = std::fs::create_dir_all(&directory) {
+        ui.export_failed(&format!("CREATE DIRECTORY: {error}"));
+        return;
+    }
+    let path = directory.join("peanuts-diagnostics.txt");
+    let report = ui.export_text();
+    match std::fs::write(&path, report.as_bytes()) {
+        Ok(()) => {
+            let path_text = path.to_string_lossy().into_owned();
+            ui.export_succeeded(&path_text);
+            eprintln!("Peanuts diagnostics report exported to {path_text}");
+        }
+        Err(error) => ui.export_failed(&format!("WRITE REPORT: {error}")),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn dispatch_diagnostic_ui_action(
+    action: DiagnosticUiAction,
+    app: &AndroidApp,
+    ui: &mut DiagnosticUiModel,
+) -> InputStatus {
+    match action {
+        DiagnosticUiAction::None => InputStatus::Unhandled,
+        DiagnosticUiAction::RunAllTests => {
+            ui.push_log(DiagnosticLogLevel::Info, "USER STARTED ALL ON-DEVICE DIAGNOSTICS");
+            ui.run_all_tests();
+            InputStatus::Handled
+        }
+        DiagnosticUiAction::RunTest(id) => {
+            ui.push_log(DiagnosticLogLevel::Info, "USER STARTED ONE ON-DEVICE DIAGNOSTIC");
+            ui.run_test(id);
+            InputStatus::Handled
+        }
+        DiagnosticUiAction::ExportLogs => {
+            export_diagnostic_logs(app, ui);
+            InputStatus::Handled
+        }
+        DiagnosticUiAction::ClearLogs => {
+            ui.clear_logs();
+            InputStatus::Handled
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn handle_diagnostic_ui_input(
+    input: &InputEvent<'_>,
+    app: &AndroidApp,
+    ui: &mut DiagnosticUiModel,
+    surface_width: u32,
+    surface_height: u32,
+) -> InputStatus {
+    let InputEvent::MotionEvent(motion) = input else {
+        return InputStatus::Unhandled;
+    };
+    if !motion.source().is_pointer_class()
+        || !matches!(motion.action(), MotionAction::Up | MotionAction::PointerUp)
+        || surface_width == 0 || surface_height == 0
+    {
+        return InputStatus::Unhandled;
+    }
+    let pointer_index = motion.pointer_index();
+    let Some(pointer) = motion.pointers().nth(pointer_index) else {
+        return InputStatus::Unhandled;
+    };
+    let action = ui.handle_touch(pointer.x(), pointer.y(), surface_width, surface_height);
+    dispatch_diagnostic_ui_action(action, app, ui)
+}
+
+#[cfg(target_os = "android")]
 fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>) {
     if let Some(active) = active_vulkan_window.as_mut() {
         let mut backend = AndroidTitleSessionDrawBackend;
