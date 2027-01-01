@@ -577,13 +577,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_fields_malformed_flags_and_other_blend_attachments() {
+    fn applies_reset_default_separate_alpha_and_rejects_malformed_flags_or_other_targets() {
         let mut snapshot = rgba8_blending_snapshot();
         snapshot.blend_targets[0].separate_alpha.valid = 0;
-        assert_eq!(
-            decode_guest_blend_attachment(&snapshot),
-            Err(MaxwellBlendStateError::MissingRegister("separate_alpha")),
-        );
+        let defaulted = decode_guest_blend_attachment(&snapshot)
+            .expect("unwritten separate-alpha selector uses reset-disabled state");
+        assert_eq!(defaulted.alpha_operation, defaulted.color_operation);
+        assert_eq!(defaulted.source_alpha, defaulted.source_color);
+        assert_eq!(defaulted.destination_alpha, defaulted.destination_color);
 
         snapshot = rgba8_blending_snapshot();
         snapshot.blend_targets[0].separate_alpha = value(2);
