@@ -5862,9 +5862,9 @@ impl GuestIpcRuntime {
     ) -> Result<(), HorizonIpcError> {
         *body_len = 0;
         *output_handle = None;
-        if request.receive_static_mode != 0 || request.receive_static_count != 0
-            || request.copy_count != 0 || request.move_count != 0
-            || request.exchange_count != 0
+        if request.has_pid || request.receive_static_mode != 0
+            || request.receive_static_count != 0 || request.copy_count != 0
+            || request.move_count != 0 || request.exchange_count != 0
         {
             return Err(HorizonIpcError::UnsupportedMessage);
         }
@@ -5966,7 +5966,8 @@ impl GuestIpcRuntime {
                         }
                     }
                     // Commit is a no-op for immutable RomFS.
-                    10 if payload.is_empty() => {}
+                    10 if payload.is_empty() && request.pointer_count == 0
+                        && request.send_count == 0 && request.receive_count == 0 => {}
                     _ => *result = RESULT_NOT_SUPPORTED,
                 }
             }
@@ -6019,9 +6020,11 @@ impl GuestIpcRuntime {
                         *body_len = 8;
                     }
                     // Flush is a no-op for immutable content.
-                    2 if payload.is_empty() => {}
+                    2 if payload.is_empty() && request.pointer_count == 0
+                        && request.send_count == 0 && request.receive_count == 0 => {}
                     // IFile::GetSize(out s64).
-                    4 if payload.is_empty() => {
+                    4 if payload.is_empty() && request.pointer_count == 0
+                        && request.send_count == 0 && request.receive_count == 0 => {
                         write_u64(body, 0, bytes.len() as u64);
                         *body_len = 8;
                     }
@@ -6083,7 +6086,8 @@ impl GuestIpcRuntime {
                     *body_len = 8;
                 }
                 // I_Directory::GetEntryCount(out s64).
-                1 if payload.is_empty() => {
+                1 if payload.is_empty() && request.pointer_count == 0
+                    && request.send_count == 0 && request.receive_count == 0 => {
                     let directory = self.fsp_objects.iter().find(|object| {
                         object.session_object_id == session.object_id
                             && object.domain_object_id == object_key
