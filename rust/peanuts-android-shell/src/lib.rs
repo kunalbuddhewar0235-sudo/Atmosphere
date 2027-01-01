@@ -31,6 +31,10 @@ use peanuts_graphics_core::ash_vulkan_device::{
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
+#[cfg(all(target_os = "android", feature = "graphics-diagnostics"))]
+use peanuts_graphics_core::ash_vulkan_device::{
+    VulkanGuestColorTargetDiagnosticReport, VulkanGuestColorTargetDiagnosticStatus,
+};
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::guest_gpu_memory_map::{
     GuestGpuBufferIdentity, GuestGpuUploadCacheKey, GuestGpuUploadRevisionCache,
@@ -1479,6 +1483,12 @@ struct LauncherState {
     status: String,
     loading: bool,
     load_result: Option<Receiver<Result<PeanutsTitleSessionCreateReport, String>>>,
+    #[cfg(feature = "graphics-diagnostics")]
+    diagnostics_open: bool,
+    #[cfg(feature = "graphics-diagnostics")]
+    diagnostic_requested: bool,
+    #[cfg(feature = "graphics-diagnostics")]
+    diagnostic_report: Option<VulkanGuestColorTargetDiagnosticReport>,
 }
 
 #[cfg(target_os = "android")]
@@ -1501,6 +1511,12 @@ impl LauncherState {
             status: String::from("COPY NSP/XCI INTO THE GAMES FOLDER"),
             loading: false,
             load_result: None,
+            #[cfg(feature = "graphics-diagnostics")]
+            diagnostics_open: false,
+            #[cfg(feature = "graphics-diagnostics")]
+            diagnostic_requested: false,
+            #[cfg(feature = "graphics-diagnostics")]
+            diagnostic_report: None,
         };
         if let Err(error) = std::fs::create_dir_all(&state.games_dir) {
             state.status = format!("CANNOT CREATE GAME FOLDER: {error}");
@@ -1646,6 +1662,27 @@ impl LauncherState {
         let Some((logical_x, logical_y)) = launcher_logical_point(x, y, width, height) else {
             return false;
         };
+        #[cfg(feature = "graphics-diagnostics")]
+        if self.diagnostics_open {
+            if logical_x >= 790.0 && logical_y >= 445.0 && logical_y <= 510.0 {
+                self.diagnostics_open = false;
+                self.diagnostic_requested = false;
+                self.status = String::from("GRAPHICS DIAGNOSTICS CLOSED");
+                return true;
+            }
+            if logical_x >= 625.0 && logical_x < 790.0
+                && logical_y >= 445.0 && logical_y <= 510.0
+            {
+                if !self.diagnostic_requested {
+                    self.diagnostic_requested = true;
+                    self.diagnostic_report = None;
+                    self.status = String::from("RUNNING ISOLATED RT0 PITCH TEST");
+                }
+                return true;
+            }
+            return true;
+        }
+
         if logical_y >= 28.0 && logical_y <= 84.0 && logical_x >= 790.0 {
             self.toggle_fps();
             return true;
@@ -1679,11 +1716,110 @@ impl LauncherState {
             self.refresh();
             return true;
         }
+        #[cfg(feature = "graphics-diagnostics")]
+        if logical_x >= 205.0
+            && logical_x <= 435.0
+            && logical_y >= 454.0
+            && logical_y <= 500.0
+        {
+            self.diagnostics_open = true;
+            self.diagnostic_requested = false;
+            self.status = String::from("READY: ISOLATED RT0 PITCH DIAGNOSTIC");
+            return true;
+        }
         false
+    }
+
+    #[cfg(feature = "graphics-diagnostics")]
+    fn diagnostics_overlay_rects(&self, width: u32, height: u32) -> Vec<VulkanOverlayRect> {
+        let Some(mut canvas) = LauncherOverlayCanvas::new(width, height) else {
+            return Vec::new();
+        };
+        let frame = [0.018, 0.028, 0.050, 1.0];
+        let panel = [0.055, 0.080, 0.125, 1.0];
+        let row = [0.075, 0.105, 0.160, 1.0];
+        let white = [0.92, 0.95, 1.0, 1.0];
+        let muted = [0.58, 0.68, 0.80, 1.0];
+        let pass_color = [0.32, 0.88, 0.58, 1.0];
+        let fail_color = [1.0, 0.38, 0.34, 1.0];
+        let warning = [1.0, 0.72, 0.28, 1.0];
+
+        canvas.rect(0.0, 0.0, 960.0, 540.0, frame);
+        canvas.rect(20.0, 18.0, 920.0, 68.0, panel);
+        canvas.rect(20.0, 100.0, 590.0, 400.0, panel);
+        canvas.rect(620.0, 100.0, 320.0, 400.0, panel);
+        canvas.rect(625.0, 455.0, 160.0, 38.0, [0.08, 0.25, 0.42, 1.0]);
+        canvas.rect(800.0, 455.0, 120.0, 38.0, [0.12, 0.16, 0.23, 1.0]);
+
+        canvas.text("GRAPHICS DIAGNOSTICS", 38.0, 43.0, 1.9, white, 32);
+        canvas.text("B197 RT0 PITCH / ISOLATED VULKAN TEST", 40.0, 72.0, 1.0, muted, 44);
+        canvas.text("EXECUTION CHECKS", 40.0, 126.0, 1.25, white, 24);
+        canvas.text("LAST RUN", 642.0, 126.0, 1.25, white, 12);
+
+        let report = self.diagnostic_report.unwrap_or_default();
+        let rows = [
+            ("GUEST BUFFER ALLOCATION", report.buffer_allocation),
+            ("VULKAN IMAGE ALLOCATION", report.image_allocation),
+            ("BUFFER TO IMAGE UPLOAD", report.buffer_to_image_upload),
+            ("COLOR ATTACHMENT CLEAR", report.color_attachment_clear),
+            ("IMAGE TO BUFFER WRITEBACK", report.image_to_buffer_writeback),
+            ("GPU FENCE COMPLETION", report.fence_completion),
+            ("PIXEL READBACK VALIDATION", report.readback_validation),
+            ("RESOURCE RECLAMATION", report.resource_reclamation),
+        ];
+        for (index, (label, status)) in rows.into_iter().enumerate() {
+            let y = 151.0 + index as f32 * 36.0;
+            canvas.rect(30.0, y, 570.0, 32.0, row);
+            canvas.text(label, 42.0, y + 5.0, 1.05, white, 34);
+            let status_color = match status {
+                VulkanGuestColorTargetDiagnosticStatus::Passed => pass_color,
+                VulkanGuestColorTargetDiagnosticStatus::Failed => fail_color,
+                VulkanGuestColorTargetDiagnosticStatus::NotRun => muted,
+            };
+            canvas.text(diagnostic_status_label(status), 500.0, y + 5.0, 1.05, status_color, 8);
+        }
+
+        if let Some(report) = self.diagnostic_report {
+            canvas.text(
+                if report.passed() { "ALL CHECKS PASSED" } else { "TEST FAILED" },
+                642.0,
+                168.0,
+                1.3,
+                if report.passed() { pass_color } else { fail_color },
+                25,
+            );
+            canvas.text(
+                report.failure.unwrap_or("RT0 PITCH PATH VERIFIED"),
+                642.0,
+                205.0,
+                1.0,
+                warning,
+                42,
+            );
+            if let Some(error) = report.vulkan_error {
+                canvas.text(&format!("VULKAN: {:?}", error), 642.0, 244.0, 0.9, muted, 32);
+            }
+        } else {
+            canvas.text("NO TEST RUN YET", 642.0, 168.0, 1.2, muted, 24);
+            canvas.text("USES A TEMPORARY 4 KB", 642.0, 208.0, 0.95, white, 26);
+            canvas.text("GUEST GPU ALLOCATION", 642.0, 236.0, 0.95, white, 26);
+        }
+        canvas.text("NO TITLE MEMORY IS MODIFIED", 642.0, 300.0, 0.9, muted, 30);
+        canvas.text("PITCH RT0 SMOKE TEST ONLY", 642.0, 330.0, 0.9, muted, 30);
+        canvas.text("DOES NOT TEST GUEST SHADERS", 642.0, 360.0, 0.85, warning, 31);
+        canvas.text("RUN RT0 TEST", 645.0, 468.0, 1.05, white, 18);
+        canvas.text("BACK", 838.0, 468.0, 1.05, white, 8);
+        let status = truncate_ascii(&self.status, 76);
+        canvas.text(&status, 40.0, 520.0, 0.95, warning, 76);
+        canvas.into_rects()
     }
 
     fn overlay_rects(&self, width: u32, height: u32) -> Vec<VulkanOverlayRect> {
         let Some(mut canvas) = LauncherOverlayCanvas::new(width, height) else {
+        #[cfg(feature = "graphics-diagnostics")]
+        if self.diagnostics_open {
+            return self.diagnostics_overlay_rects(width, height);
+        }
             return Vec::new();
         };
         let frame = [0.018, 0.028, 0.050, 1.0];
@@ -1718,6 +1854,8 @@ impl LauncherState {
         }
         canvas.rect(28.0, 455.0, 158.0, 36.0, button);
         canvas.rect(625.0, 410.0, 290.0, 60.0, button);
+        #[cfg(feature = "graphics-diagnostics")]
+        canvas.rect(205.0, 455.0, 230.0, 36.0, button);
         canvas.rect(800.0, 33.0, 120.0, 38.0, button);
 
         // Keep glyphs together by color so Vulkan clears each text layer in
@@ -1766,6 +1904,8 @@ impl LauncherState {
             canvas.text("INTO THE GAMES FOLDER", 624.0, 242.0, 1.2, muted, 27);
         }
         canvas.text("REFRESH", 48.0, 466.0, 1.55, white, 14);
+        #[cfg(feature = "graphics-diagnostics")]
+        canvas.text("GRAPHICS TESTS", 222.0, 466.0, 1.2, white, 18);
         canvas.text(
             if self.loading { "LOADING..." } else { "LOAD TITLE" },
             700.0,
@@ -1808,6 +1948,16 @@ impl LauncherState {
 
 #[cfg(target_os = "android")]
 fn is_supported_package_path(path: &Path) -> bool {
+#[cfg(all(target_os = "android", feature = "graphics-diagnostics"))]
+fn diagnostic_status_label(status: VulkanGuestColorTargetDiagnosticStatus) -> &'static str {
+    match status {
+        VulkanGuestColorTargetDiagnosticStatus::NotRun => "NOT RUN",
+        VulkanGuestColorTargetDiagnosticStatus::Passed => "PASS",
+        VulkanGuestColorTargetDiagnosticStatus::Failed => "FAIL",
+    }
+}
+
+
     path.extension()
         .and_then(|extension| extension.to_str())
         .map(|extension| {
@@ -2064,7 +2214,25 @@ fn handle_launcher_input_event(
 ) -> InputStatus {
     match input {
         InputEvent::KeyEvent(key) if key.action() == KeyAction::Down => {
-            match u32::from(key.key_code()) {
+            let key_code = u32::from(key.key_code());
+            #[cfg(feature = "graphics-diagnostics")]
+            if launcher.diagnostics_open {
+                match key_code {
+                    4 => {
+                        launcher.diagnostics_open = false;
+                        launcher.diagnostic_requested = false;
+                        launcher.status = String::from("GRAPHICS DIAGNOSTICS CLOSED");
+                    }
+                    23 | 66 | 96 => {
+                        launcher.diagnostic_requested = true;
+                        launcher.diagnostic_report = None;
+                        launcher.status = String::from("RUNNING ISOLATED RT0 PITCH TEST");
+                    }
+                    _ => return InputStatus::Unhandled,
+                }
+                return InputStatus::Handled;
+            }
+            match key_code {
                 19 => launcher.move_selection(-1),
                 20 => launcher.move_selection(1),
                 21 | 22 => launcher.toggle_fps(),
@@ -2483,7 +2651,46 @@ pub fn android_main(app: AndroidApp) {
                             if frame_pacer.target_fps() != launcher.target_fps {
                                 frame_pacer.set_target_fps(launcher.target_fps);
                             }
-                            status
+                            status                            #[cfg(feature = "graphics-diagnostics")]
+                            if launcher.diagnostic_requested {
+                                launcher.diagnostic_requested = false;
+                                let readiness = if active_title_session_handle().is_some() {
+                                    Err("STOP THE RUNNING TITLE BEFORE TESTING")
+                                } else if let Some(active) = active_vulkan_window.as_ref() {
+                                    if active.frame_coordinator.has_queued()
+                                        || active.frame_coordinator.has_in_flight()
+                                        || active.pending_gpu_memory_submission_serial.is_some()
+                                        || active.in_flight_gpu_memory_submission_serial.is_some()
+                                    {
+                                        Err("WAIT FOR PRIOR GPU SUBMISSIONS TO RETIRE")
+                                    } else {
+                                        Ok(())
+                                    }
+                                } else {
+                                    Err("VULKAN WINDOW IS NOT READY")
+                                };
+                                match readiness {
+                                    Err(message) => launcher.status = String::from(message),
+                                    Ok(()) => {
+                                        if let Some(active) = active_vulkan_window.as_ref() {
+                                            let report = active._gpu.run_guest_color_target_pitch_diagnostic();
+                                            launcher.status = if report.passed() {
+                                                String::from("RT0 PITCH TEST PASSED")
+                                            } else {
+                                                format!(
+                                                    "RT0 TEST FAILED: {}",
+                                                    report.failure.unwrap_or("CHECK RESULTS")
+                                                )
+                                            };
+                                            if let Some(error) = report.vulkan_error {
+                                                eprintln!("Peanuts RT0 graphics diagnostic Vulkan error: {error:?}");
+                                            }
+                                            launcher.diagnostic_report = Some(report);
+                                        }
+                                    }
+                                }
+                            }
+
                         }) {}
                     }
                 }
