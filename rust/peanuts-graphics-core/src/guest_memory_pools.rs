@@ -484,6 +484,23 @@ impl GuestMemoryPools {
         })
     }
 
+    /// Reserve persistent System-core memory for kernel-owned backing such as
+    /// HID shared-memory pages. The lease is retained by the page/object and
+    /// shares the same 11.9 MiB System-core ceiling as temporary System work.
+    pub fn reserve_system_core(
+        &self,
+        bytes: u64,
+    ) -> Result<PoolReservation, GuestMemoryPoolError> {
+        lock_ledger(&self.ledger).reserve(AllocationClass::SystemCoreTemporary, bytes)?;
+        Ok(PoolReservation {
+            _lease: PoolLease {
+                ledger: self.ledger.clone(),
+                class: AllocationClass::SystemCoreTemporary,
+                bytes,
+            },
+        })
+    }
+
     /// The only permitted emergency borrow from the protected Application pool.
     /// The aggregate live borrow is bounded to 10 MiB and is released on Drop.
     pub fn borrow_application_emergency(
