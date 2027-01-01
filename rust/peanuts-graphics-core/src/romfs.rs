@@ -35,6 +35,7 @@ pub enum RomFsError {
     TooManyEntries,
     AllocationFailure,
     FileTooLarge,
+    DuplicateEntryName,
     SourceRead(SourceReadError),
 }
 
@@ -75,6 +76,19 @@ pub struct RomFsFile {
     pub data_offset: u64,
     pub data_size: u64,
     sibling_offset: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RomFsEntryType {
+    File,
+    Directory,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RomFsDirectoryEntry {
+    pub name: String,
+    pub entry_type: RomFsEntryType,
+    pub file_size: u64,
 }
 
 pub struct RomFsArchive<'a> {
@@ -284,15 +298,107 @@ impl<'a> RomFsArchive<'a> {
         Ok(components)
     }
 
-    pub fn open_file(&self, path: &str) -> Result<RomFsFileSource<'a>, RomFsError> {
-        let components = Self::path_components(path)?;
-        let (file_name, directories) = components.split_last().ok_or(RomFsError::ExpectedFile)?;
+    fn resolve_directory(&self, components: &[&str]) -> Result<RomFsDirectory, RomFsError> {
         let mut directory = self.read_directory(0)?;
-        for component in directories {
+        for component in components {
             directory = self.find_child_directory(&directory, component)?
                 .ok_or(RomFsError::DirectoryNotFound)?;
         }
-        let file = self.find_child_file(&directory, file_name)?.ok_or(RomFsError::FileNotFound)?;
+        Ok(directory)
+    }
+
+    pub fn entry_type(&self, path: &str) -> Result<RomFsEntryType, RomFsError> {
+        let components = Self::path_components(path)?;
+        let Some((name, directories)) = components.split_last() else {
+            return Ok(RomFsEntryType::Directory);
+        };
+        let parent = self.resolve_directory(directories)?;
+        let child_directory = self.find_child_directory(&parent, name)?;
+        let child_file = self.find_child_file(&parent, name)?;
+        match (child_directory, child_file) {
+            (Some(_), Some(_)) => Err(RomFsError::DuplicateEntryName),
+            (Some(_), None) => Ok(RomFsEntryType::Directory),
+            (None, Some(_)) => Ok(RomFsEntryType::File),
+            (None, None) => Err(RomFsError::FileNotFound),
+        }
+    }
+
+    /// Enumerate direct children only. The walk is bounded by the metadata
+    /// table capacity and detects cycles, invalid parent links and duplicate
+    /// names instead of trusting the RomFS sibling chains.
+    pub fn read_directory(&self, path: &str) -> Result<Vec<RomFsDirectoryEntry>, RomFsError> {
+        let components = Self::path_components(path)?;
+        let directory = self.resolve_directory(&components)?;
+        let mut entries = Vec::new();
+
+        let maximum_directories = usize::try_from(
+            self.directory_meta.size / ROMFS_DIRECTORY_RECORD_SIZE,
+        ).map_err(|_| RomFsError::TooManyEntries)?;
+        let mut offset = directory.child_directory_offset;
+        let mut visited = 0usize;
+        while offset != ROMFS_NO_ENTRY {
+            visited = visited.checked_add(1).ok_or(RomFsError::TooManyEntries)?;
+            if visited > maximum_directories {
+                return Err(RomFsError::DirectoryCycle);
+            }
+            let child = self.read_directory(offset)?;
+            if child.parent_offset != directory.metadata_offset {
+                return Err(RomFsError::MetadataRecordOutOfBounds);
+            }
+            if entries.iter().any(|entry: &RomFsDirectoryEntry| entry.name == child.name) {
+                return Err(RomFsError::DuplicateEntryName);
+            }
+            entries.try_reserve(1).map_err(|_| RomFsError::AllocationFailure)?;
+            entries.push(RomFsDirectoryEntry {
+                name: child.name,
+                entry_type: RomFsEntryType::Directory,
+                file_size: 0,
+            });
+            offset = child.sibling_offset;
+        }
+
+        let maximum_files = usize::try_from(self.file_meta.size / ROMFS_FILE_RECORD_SIZE)
+            .map_err(|_| RomFsError::TooManyEntries)?;
+        offset = directory.child_file_offset;
+        visited = 0;
+        while offset != ROMFS_NO_ENTRY {
+            visited = visited.checked_add(1).ok_or(RomFsError::TooManyEntries)?;
+            if visited > maximum_files {
+                return Err(RomFsError::DirectoryCycle);
+            }
+            let file = self.read_file_metadata(offset)?;
+            if file.parent_offset != directory.metadata_offset {
+                return Err(RomFsError::MetadataRecordOutOfBounds);
+            }
+            if entries.iter().any(|entry| entry.name == file.name) {
+                return Err(RomFsError::DuplicateEntryName);
+            }
+            entries.try_reserve(1).map_err(|_| RomFsError::AllocationFailure)?;
+            entries.push(RomFsDirectoryEntry {
+                name: file.name,
+                entry_type: RomFsEntryType::File,
+                file_size: file.data_size,
+            });
+            offset = file.sibling_offset;
+        }
+
+        entries.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        Ok(entries)
+    }
+
+    pub fn open_file(&self, path: &str) -> Result<RomFsFileSource<'a>, RomFsError> {
+        let components = Self::path_components(path)?;
+        let (file_name, directories) = components.split_last().ok_or(RomFsError::ExpectedFile)?;
+        let directory = self.resolve_directory(directories)?;
+        let child_directory = self.find_child_directory(&directory, file_name)?;
+        let file = self.find_child_file(&directory, file_name)?;
+        if child_directory.is_some() && file.is_some() {
+            return Err(RomFsError::DuplicateEntryName);
+        }
+        if child_directory.is_some() {
+            return Err(RomFsError::ExpectedFile);
+        }
+        let file = file.ok_or(RomFsError::FileNotFound)?;
         let absolute_offset = self.file_data.offset.checked_add(file.data_offset)
             .ok_or(RomFsError::RegionOutOfBounds)?;
         Ok(RomFsFileSource { source: self.source, source_len: self.source_len, absolute_offset, file_size: file.data_size })
@@ -357,15 +463,97 @@ impl<'a> RomFsOverlay<'a> {
         Ok(())
     }
 
+    fn winning_entry(&self, path: &str) -> Result<Option<(usize, RomFsEntryType)>, RomFsError> {
+        let components = RomFsArchive::path_components(path)?;
+        if components.is_empty() {
+            return if self.layers.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some((self.layers.len() - 1, RomFsEntryType::Directory)))
+            };
+        }
+
+        let mut prefix = String::new();
+        for (index, component) in components.iter().enumerate() {
+            if !prefix.is_empty() {
+                prefix.try_reserve(1).map_err(|_| RomFsError::AllocationFailure)?;
+                prefix.push('/');
+            }
+            prefix.try_reserve(component.len()).map_err(|_| RomFsError::AllocationFailure)?;
+            prefix.push_str(component);
+
+            let mut winner = None;
+            for layer_index in (0..self.layers.len()).rev() {
+                match self.layers[layer_index].entry_type(&prefix) {
+                    Ok(entry_type) => {
+                        winner = Some((layer_index, entry_type));
+                        break;
+                    }
+                    Err(RomFsError::FileNotFound | RomFsError::DirectoryNotFound) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            let Some((layer_index, entry_type)) = winner else {
+                return Ok(None);
+            };
+            let is_last = index + 1 == components.len();
+            if !is_last && entry_type == RomFsEntryType::File {
+                // A higher-priority file replaces a lower-priority directory
+                // and must hide all descendants from older layers.
+                return Err(RomFsError::DirectoryNotFound);
+            }
+            if is_last {
+                return Ok(Some((layer_index, entry_type)));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn entry_type(&self, path: &str) -> Result<RomFsEntryType, RomFsError> {
+        self.winning_entry(path)?.map(|(_, kind)| kind).ok_or(RomFsError::FileNotFound)
+    }
+
     pub fn open_file(&self, path: &str) -> Result<RomFsFileSource<'a>, RomFsError> {
-        for layer in self.layers.iter().rev() {
-            match layer.open_file(path) {
-                Ok(source) => return Ok(source),
+        let Some((layer_index, entry_type)) = self.winning_entry(path)? else {
+            return Err(RomFsError::FileNotFound);
+        };
+        if entry_type != RomFsEntryType::File {
+            return Err(RomFsError::ExpectedFile);
+        }
+        self.layers[layer_index].open_file(path)
+    }
+
+    /// Merge directory children from low to high priority. A later layer
+    /// replaces an earlier entry with the same name, including file/directory
+    /// type changes. Ancestor file replacements hide lower directory trees.
+    pub fn read_directory(&self, path: &str) -> Result<Vec<RomFsDirectoryEntry>, RomFsError> {
+        let Some((_, entry_type)) = self.winning_entry(path)? else {
+            return Err(RomFsError::DirectoryNotFound);
+        };
+        if entry_type != RomFsEntryType::Directory {
+            return Err(RomFsError::ExpectedDirectory);
+        }
+
+        let mut merged: Vec<RomFsDirectoryEntry> = Vec::new();
+        for layer in self.layers.iter() {
+            match layer.entry_type(path) {
+                Ok(RomFsEntryType::Directory) => {
+                    for child in layer.read_directory(path)? {
+                        if let Some(existing) = merged.iter_mut().find(|entry| entry.name == child.name) {
+                            *existing = child;
+                        } else {
+                            merged.try_reserve(1).map_err(|_| RomFsError::AllocationFailure)?;
+                            merged.push(child);
+                        }
+                    }
+                }
+                Ok(RomFsEntryType::File) => {}
                 Err(RomFsError::FileNotFound | RomFsError::DirectoryNotFound) => {}
                 Err(error) => return Err(error),
             }
         }
-        Err(RomFsError::FileNotFound)
+        merged.sort_unstable_by(|left, right| left.name.cmp(&right.name));
+        Ok(merged)
     }
 
     pub fn read_file(&self, path: &str, maximum_bytes: u64) -> Result<Vec<u8>, RomFsError> {
@@ -382,7 +570,6 @@ impl<'a> RomFsOverlay<'a> {
         Ok(output)
     }
 }
-
 impl Default for RomFsOverlay<'_> {
     fn default() -> Self { Self::new() }
 }
@@ -473,6 +660,45 @@ mod tests {
         let archive = RomFsArchive::parse(&source).unwrap();
         assert_eq!(RomFsArchive::path_components("../control.nacp"), Err(RomFsError::InvalidPath));
         assert_eq!(archive.read_file("control.nacp", 2), Err(RomFsError::FileTooLarge));
+    }
+
+    #[test]
+    fn directory_enumeration_reports_root_files_and_sizes() {
+        let bytes = make_romfs("control.nacp", b"nacp-data");
+        let source = SliceSource::new(&bytes);
+        let archive = RomFsArchive::parse(&source).unwrap();
+        assert_eq!(archive.entry_type("/"), Ok(RomFsEntryType::Directory));
+        assert_eq!(archive.entry_type("control.nacp"), Ok(RomFsEntryType::File));
+        assert_eq!(
+            archive.read_directory("/").unwrap(),
+            vec![RomFsDirectoryEntry {
+                name: "control.nacp".to_owned(),
+                entry_type: RomFsEntryType::File,
+                file_size: 9,
+            }],
+        );
+        assert_eq!(archive.read_directory("control.nacp"), Err(RomFsError::ExpectedDirectory));
+    }
+
+    #[test]
+    fn overlay_directory_union_and_update_replacement_are_consistent() {
+        let base_bytes = make_romfs("shared.nacp", b"base");
+        let update_bytes = make_romfs("shared.nacp", b"update");
+        let base_source = SliceSource::new(&base_bytes);
+        let update_source = SliceSource::new(&update_bytes);
+        let base = RomFsArchive::parse(&base_source).unwrap();
+        let update = RomFsArchive::parse(&update_source).unwrap();
+        let mut overlay = RomFsOverlay::new();
+        overlay.push_layer(&base).unwrap();
+        overlay.push_layer(&update).unwrap();
+
+        let entries = overlay.read_directory("/").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "shared.nacp");
+        assert_eq!(entries[0].entry_type, RomFsEntryType::File);
+        assert_eq!(entries[0].file_size, 6);
+        assert_eq!(overlay.read_file("shared.nacp", 32).unwrap(), b"update");
+        assert_eq!(base.read_file("shared.nacp", 32).unwrap(), b"base");
     }
 
     #[test]
