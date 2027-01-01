@@ -1496,6 +1496,7 @@ const BROWSER_VISIBLE_ENTRIES: usize = 7;
 struct HomeTouchState {
     start_x: f32,
     start_y: f32,
+    start_logical_x: f32,
     last_x: f32,
     drag_accumulator: f32,
     moved: bool,
@@ -1938,6 +1939,7 @@ impl LauncherState {
         self.home_touch = Some(HomeTouchState {
             start_x: x,
             start_y: y,
+            start_logical_x: logical_x,
             last_x: logical_x,
             drag_accumulator: 0.0,
             moved: false,
@@ -1955,25 +1957,30 @@ impl LauncherState {
         let Some((logical_x, _)) = launcher_logical_point(x, y, width, height) else {
             return self.home_touch.is_some();
         };
-        let Some(touch) = self.home_touch.as_mut() else {
-            return false;
-        };
-        touch.drag_accumulator += logical_x - touch.last_x;
-        touch.last_x = logical_x;
-        if (logical_x - launcher_logical_point(
-            touch.start_x, touch.start_y, width, height,
-        ).map(|point| point.0).unwrap_or(logical_x)).abs() > 12.0 {
-            touch.moved = true;
-        }
+        let move_delta = {
+            let Some(touch) = self.home_touch.as_mut() else {
+                return false;
+            };
+            touch.drag_accumulator += logical_x - touch.last_x;
+            touch.last_x = logical_x;
+            if (logical_x - touch.start_logical_x).abs() > 12.0 {
+                touch.moved = true;
+            }
 
-        if touch.drag_accumulator <= -54.0 {
-            let steps = (-touch.drag_accumulator / 54.0).floor() as usize;
-            touch.drag_accumulator += steps as f32 * 54.0;
-            self.move_selection(steps.min(isize::MAX as usize) as isize);
-        } else if touch.drag_accumulator >= 54.0 {
-            let steps = (touch.drag_accumulator / 54.0).floor() as usize;
-            touch.drag_accumulator -= steps as f32 * 54.0;
-            self.move_selection(-(steps.min(isize::MAX as usize) as isize));
+            if touch.drag_accumulator <= -54.0 {
+                let steps = (-touch.drag_accumulator / 54.0).floor() as usize;
+                touch.drag_accumulator += steps as f32 * 54.0;
+                Some(steps.min(isize::MAX as usize) as isize)
+            } else if touch.drag_accumulator >= 54.0 {
+                let steps = (touch.drag_accumulator / 54.0).floor() as usize;
+                touch.drag_accumulator -= steps as f32 * 54.0;
+                Some(-(steps.min(isize::MAX as usize) as isize))
+            } else {
+                None
+            }
+        };
+        if let Some(delta) = move_delta {
+            self.move_selection(delta);
         }
         true
     }
