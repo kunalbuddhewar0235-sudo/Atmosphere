@@ -183,11 +183,6 @@ pub fn guest_gpu_budget_from_meminfo(meminfo: &str) -> Option<u64> {
     guest_gpu_budget_from_sample(guest_memory_sample_from_meminfo(meminfo)?)
 }
 
-/// Public shared-storage destination used only for the user's explicit
-/// diagnostic export. The directory is readable from ordinary file managers.
-pub const DIAGNOSTIC_DOWNLOAD_DIRECTORY: &str =
-    "/storage/emulated/0/Download/PeanutsAtmosphere";
-
 pub fn write_diagnostic_report(
     directory: &Path,
     report: &str,
