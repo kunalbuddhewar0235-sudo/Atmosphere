@@ -396,6 +396,14 @@ pub fn romfs_path_from_host_path(path: &Path) -> Result<String, RomFsError> {
     Ok(components.join("/"))
 }
 
+/// Stable parser contract check used by the core self-check.
+pub fn abi_self_check() -> bool {
+    ROMFS_HEADER_SIZE == 0x50
+        && ROMFS_DIRECTORY_RECORD_SIZE == 0x18
+        && ROMFS_FILE_RECORD_SIZE == 0x20
+        && ROMFS_NO_ENTRY == u32::MAX
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
