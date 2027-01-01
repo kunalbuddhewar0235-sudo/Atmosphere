@@ -475,7 +475,7 @@ mod tests {
 
         let mut snapshot = target_snapshot();
         snapshot.color_targets[0].format = value(0x47);
-        snapshot.color_targets[0].width = value(16_384);
+        snapshot.color_targets[0].width = value(16_448);
         snapshot.color_targets[0].height = value(4096);
         snapshot.color_targets[0].memory_layout = value(1 << 12);
         let oversized = decode_color_target(&snapshot, 0).expect("large descriptor decodes");
