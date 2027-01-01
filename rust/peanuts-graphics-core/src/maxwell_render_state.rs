@@ -76,12 +76,30 @@ pub struct RawTextureDescriptorPoolState {
     pub maximum_index: RawMethodValue,
 }
 
+/// Raw B197 per-render-target blend state. Values remain unnormalized until
+/// a dedicated factor/operation translator validates their exact enum domain.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RawBlendTargetState {
+    /// B197 SET_BLEND(i) at 0x1360 + i*4.
+    pub enable: RawMethodValue,
+    /// B197 per-target blend bank at 0x1e00 + i*0x20.
+    pub separate_alpha: RawMethodValue,
+    pub color_operation: RawMethodValue,
+    pub color_source_factor: RawMethodValue,
+    pub color_destination_factor: RawMethodValue,
+    pub alpha_operation: RawMethodValue,
+    pub alpha_source_factor: RawMethodValue,
+    pub alpha_destination_factor: RawMethodValue,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MaxwellRenderStateSnapshot {
     pub object_class: u16,
     pub reserved: u16,
     pub color_targets: [RawColorTargetState; 8],
+    pub blend_targets: [RawBlendTargetState; 8],
     pub viewport_transforms: [RawViewportTransformState; 16],
     pub viewport_clips: [RawViewportClipState; 16],
     pub window_clips: [RawWindowClipState; 8],
@@ -223,6 +241,39 @@ fn capture_method(state: &mut MaxwellRenderStateSnapshot, method: u16, value: u3
             0x00 => &mut scissor.enable,
             0x04 => &mut scissor.horizontal,
             0x08 => &mut scissor.vertical,
+            _ => return false,
+        };
+        assign(field, value);
+        return true;
+    }
+
+    // Eight per-target blend-enable methods, one word per render target.
+    if (0x1360..0x1380).contains(&method) {
+        let index = usize::from(method - 0x1360) / 4;
+        let Some(target) = state.blend_targets.get_mut(index) else {
+            return false;
+        };
+        assign(&mut target.enable, value);
+        return true;
+    }
+
+    // Eight per-target blend-state groups, each 0x20 bytes:
+    // separate-alpha, color op/src/dst, alpha op/src/dst.
+    if (0x1e00..0x1f00).contains(&method) {
+        let relative = usize::from(method - 0x1e00);
+        let index = relative / 0x20;
+        let slot = relative % 0x20;
+        let Some(target) = state.blend_targets.get_mut(index) else {
+            return false;
+        };
+        let field = match slot {
+            0x00 => &mut target.separate_alpha,
+            0x04 => &mut target.color_operation,
+            0x08 => &mut target.color_source_factor,
+            0x0c => &mut target.color_destination_factor,
+            0x10 => &mut target.alpha_operation,
+            0x14 => &mut target.alpha_source_factor,
+            0x18 => &mut target.alpha_destination_factor,
             _ => return false,
         };
         assign(field, value);
@@ -418,9 +469,11 @@ pub fn abi_self_check() -> bool {
             == RawMethodValue { raw: 0x7fc0_1234, valid: 1 }
         && core::mem::size_of::<RawMethodValue>() == 8
         && core::mem::offset_of!(MaxwellRenderStateSnapshot, color_targets) == 4
-        && core::mem::size_of::<MaxwellRenderStateSnapshot>() == 2708
-        && core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count) == 21_664
-        && core::mem::size_of::<MaxwellRenderStateCaptureState>() == 21_672
+        && core::mem::size_of::<RawBlendTargetState>() == 64
+        && core::mem::offset_of!(MaxwellRenderStateSnapshot, blend_targets) == 576
+        && core::mem::size_of::<MaxwellRenderStateSnapshot>() == 3220
+        && core::mem::offset_of!(MaxwellRenderStateCaptureState, write_count) == 25_760
+        && core::mem::size_of::<MaxwellRenderStateCaptureState>() == 25_768
 }
 
 #[cfg(test)]
@@ -481,6 +534,35 @@ mod tests {
         assert_eq!(snapshot.viewport_clip_control.raw, 0x99);
     }
 
+
+    #[test]
+    fn captures_b197_blend_enable_and_per_target_factor_operation_banks() {
+        let mut state = MaxwellRenderStateCaptureState::default();
+        bind_class(&mut state, 0);
+        let writes = [
+            write(0, 0x136c, 1),
+            write(0, 0x1e60, 1),
+            write(0, 0x1e64, 0x8006),
+            write(0, 0x1e68, 0x4302),
+            write(0, 0x1e6c, 0x4001),
+            write(0, 0x1e70, 0x8006),
+            write(0, 0x1e74, 0x4302),
+            write(0, 0x1e78, 0x4001),
+        ];
+        for item in writes {
+            assert_eq!(apply_one(&mut state, item).unwrap().recognized_render_writes, 1);
+        }
+        let target = state.subchannels[0].blend_targets[3];
+        assert_eq!(target.enable, RawMethodValue { raw: 1, valid: 1 });
+        assert_eq!(target.separate_alpha, RawMethodValue { raw: 1, valid: 1 });
+        assert_eq!(target.color_operation, RawMethodValue { raw: 0x8006, valid: 1 });
+        assert_eq!(target.color_source_factor, RawMethodValue { raw: 0x4302, valid: 1 });
+        assert_eq!(target.color_destination_factor, RawMethodValue { raw: 0x4001, valid: 1 });
+        assert_eq!(target.alpha_operation, RawMethodValue { raw: 0x8006, valid: 1 });
+        assert_eq!(target.alpha_source_factor, RawMethodValue { raw: 0x4302, valid: 1 });
+        assert_eq!(target.alpha_destination_factor, RawMethodValue { raw: 0x4001, valid: 1 });
+        assert_eq!(state.subchannels[0].blend_targets[0].enable.valid, 0);
+    }
 
     #[test]
     fn captures_b197_texture_header_and_sampler_pool_registers() {
