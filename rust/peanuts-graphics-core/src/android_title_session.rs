@@ -248,6 +248,19 @@ pub fn apply_title_memory_pressure_sample(
         .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
     let session = sessions.get_mut(&session_handle)
         .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    if plan.status == 0 {
+        session.runtime.restore_memory_pool_applet_limit();
+    } else {
+        // A low/invalid host sample clamps future Applet allocations to 16 MiB.
+        // Existing leases remain live; PoolExhausted only means their current
+        // usage is above the new limit and must drain before new allocations.
+        match session.runtime.apply_memory_pool_low_memory_pressure() {
+            Ok(()) | Err(AuthenticatedTitleRuntimeError::MemoryPools(
+                crate::guest_memory_pools::GuestMemoryPoolError::PoolExhausted,
+            )) => {}
+            Err(_) => return Err(TITLE_SESSION_RUNTIME_FAILED),
+        }
+    }
     let released = session.runtime.trim_cached_guest_memory()
         .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
     let (previous, applied, committed) = session.runtime
@@ -810,6 +823,7 @@ fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
     match error {
         AuthenticatedTitleRuntimeError::InvalidConfiguration => TITLE_SESSION_INVALID_ARGUMENT,
         AuthenticatedTitleRuntimeError::Memory(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::MemoryPools(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Catalog(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::MetadataNcaDiscovery(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Pfs0(_) => TITLE_SESSION_LOAD_FAILED,
