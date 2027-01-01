@@ -233,7 +233,7 @@ fn start_local_diagnostic_download(report: String) -> Result<String, String> {
                         {
                             let body = report.as_bytes();
                             let header = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\\"peanuts-diagnostics.txt\\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"peanuts-diagnostics.txt\"\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
                                 body.len(),
                             );
                             let _ = stream.write_all(header.as_bytes());
