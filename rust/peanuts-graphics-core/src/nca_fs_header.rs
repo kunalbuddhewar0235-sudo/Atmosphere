@@ -744,9 +744,9 @@ mod tests {
             storage.len() as u64,
             &section,
             false,
-        ).unwrap_err();
+        ).err().expect("corrupted section must fail integrity verification");
 
-        assert!(matches!(
+        assert_eq!(
             error,
             NcaFsHeaderError::IntegrityVerificationFailed {
                 error_code: 20,
@@ -766,7 +766,7 @@ mod tests {
                 data_region_size: 0x805,
                 encryption_type: NcaEncryptionType::None,
             }
-        ));
+        );
     }
 
     #[test]
