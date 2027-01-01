@@ -7,7 +7,7 @@
 //! entry is accepted after its own trailing digest and structural checks.
 
 use crate::guest_memory_pools::GuestMemoryPools;
-use crate::nca_fs_header::{NcaEncryptionType, NcaFsHeaderError};
+use crate::nca_fs_header::NcaFsHeaderError;
 use crate::nca_main_header::NcaMainHeaderMetadataFfi;
 
 use crate::{
@@ -482,6 +482,7 @@ pub fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nca_fs_header::NcaEncryptionType;
     use crate::package::SliceSource;
 
     fn make_pfs0(entries: &[(&str, &[u8])]) -> Vec<u8> {
