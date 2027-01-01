@@ -67,6 +67,10 @@ use crate::metadata_nca_loader::{
     discover_verified_cnmt_from_pfs0_package, discover_verified_cnmt_from_xci_package,
     MetadataNcaDiscoveryError,
 };
+use crate::nca_filesystem::{
+    with_authenticated_nca_filesystem, with_authenticated_nca_filesystem_with_title_keys,
+    NcaFilesystemOpenError,
+};
 use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES};
 use crate::package::{
     pfs0::{Pfs0Archive, Pfs0Error},
@@ -94,6 +98,8 @@ pub enum AuthenticatedTitleRuntimeError {
     MetadataNcaDiscovery(MetadataNcaDiscoveryError),
     ContentSetResolution(ContentSetResolutionError),
     NcaContentHash(NcaContentHashError),
+    NcaFilesystem(NcaFilesystemOpenError),
+    NcaContentTypeMismatch { expected: u8, actual: u8 },
     Pfs0(Pfs0Error),
     XciPackageSource(XciSecurePackageSourceError),
     UnsupportedPackageFormat,
@@ -250,10 +256,17 @@ fn discover_verified_cnmt_from_package_source(
 
 /// Reconcile all CNMT rows against the package index. When verify_hashes is
 /// true, stream every NCA in the package against its CNMT SHA-256 record.
+/// Reconcile the complete CNMT content catalog. When requested, also stream
+/// every content NCA against its CNMT SHA-256, authenticate its NCA header
+/// Sign1, decrypt its metadata with user-supplied keys when required, and
+/// verify the selected filesystem's hierarchical integrity tree.
 fn validate_content_package_catalog(
     source: &dyn ReadAt,
     cnmt: &VerifiedCnmt,
-    verify_hashes: bool,
+    verify_filesystems: bool,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
 ) -> Result<(), AuthenticatedTitleRuntimeError> {
     let source_len = source.len();
     let mut magic = [0u8; 4];
@@ -261,7 +274,10 @@ fn validate_content_package_catalog(
         .map_err(|_| AuthenticatedTitleRuntimeError::UnsupportedPackageFormat)?;
     if &magic == b"PFS0" {
         let package = Pfs0Archive::parse(source).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
-        return validate_pfs0_catalog(&package, cnmt, verify_hashes);
+        return validate_pfs0_catalog(
+            &package, cnmt, verify_filesystems,
+            prod_keys_contents, title_keys_contents, filesystem_index,
+        );
     }
     const XCI_CARD_MAGIC_OFFSET: u64 = 0x1100;
     let mut card_magic = [0u8; 4];
@@ -274,20 +290,49 @@ fn validate_content_package_catalog(
         .map_err(AuthenticatedTitleRuntimeError::XciPackageSource)?;
     let package = Pfs0Archive::parse(&secure_source)
         .map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
-    validate_pfs0_catalog(&package, cnmt, verify_hashes)
+    validate_pfs0_catalog(
+        &package, cnmt, verify_filesystems,
+        prod_keys_contents, title_keys_contents, filesystem_index,
+    )
 }
 
 fn validate_pfs0_catalog(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
-    verify_hashes: bool,
+    verify_filesystems: bool,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
 ) -> Result<(), AuthenticatedTitleRuntimeError> {
     let catalog = reconcile_verified_cnmt_with_pfs0(package, cnmt)
         .map_err(AuthenticatedTitleRuntimeError::Catalog)?;
-    if verify_hashes {
+    if verify_filesystems {
         for record in cnmt.content_records() {
-            catalog.verify_nca_content_hash_default(package, &record.content_id)
+            let matched = catalog.verify_nca_content_hash_default(package, &record.content_id)
                 .map_err(AuthenticatedTitleRuntimeError::NcaContentHash)?;
+            let actual_content_type = match title_keys_contents {
+                Some(title_keys) => with_authenticated_nca_filesystem_with_title_keys(
+                    &matched,
+                    prod_keys_contents,
+                    title_keys,
+                    filesystem_index,
+                    |_verified_data, metadata, _filesystem| metadata.content_type,
+                ),
+                None => with_authenticated_nca_filesystem(
+                    &matched,
+                    prod_keys_contents,
+                    filesystem_index,
+                    |_verified_data, metadata, _filesystem| metadata.content_type,
+                ),
+            }
+            .map_err(AuthenticatedTitleRuntimeError::NcaFilesystem)?;
+
+            if actual_content_type != record.content_type {
+                return Err(AuthenticatedTitleRuntimeError::NcaContentTypeMismatch {
+                    expected: record.content_type,
+                    actual: actual_content_type,
+                });
+            }
         }
     }
     Ok(())
@@ -458,6 +503,9 @@ impl AuthenticatedTitleRuntime {
             base_source,
             &base_cnmt,
             true,
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
         )?;
 
         let mut update_cnmt_values = Vec::new();
@@ -474,7 +522,10 @@ impl AuthenticatedTitleRuntime {
             )?;
             // Updates may replace more than the executable NCA. Verify every
             // payload so a corrupt patch cannot be partially accepted.
-            validate_content_package_catalog(*source, &cnmt, true)?;
+            validate_content_package_catalog(
+                *source, &cnmt, true,
+                prod_keys_contents, title_keys_contents, config.filesystem_index,
+            )?;
             update_cnmt_values.push(cnmt);
         }
 
@@ -492,7 +543,10 @@ impl AuthenticatedTitleRuntime {
             )?;
             // DLC content is not considered available until every package NCA
             // matches its authenticated CNMT SHA-256 and declared size.
-            validate_content_package_catalog(*source, &cnmt, true)?;
+            validate_content_package_catalog(
+                *source, &cnmt, true,
+                prod_keys_contents, title_keys_contents, config.filesystem_index,
+            )?;
             add_on_cnmt_values.push(cnmt);
         }
 
