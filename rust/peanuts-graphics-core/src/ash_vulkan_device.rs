@@ -1635,7 +1635,7 @@ mod android {
         #[cfg(feature = "graphics-diagnostics")]
         pub fn run_guest_color_target_pitch_diagnostic(
             &self,
-        ) -> VulkanGuestColorTargetDiagnosticReport {
+        ) -> super::VulkanGuestColorTargetDiagnosticReport {
             use super::{
                 VulkanGuestColorTargetDiagnosticReport as Report,
                 VulkanGuestColorTargetDiagnosticStatus as Status,
