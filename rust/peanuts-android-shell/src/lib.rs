@@ -2651,7 +2651,7 @@ pub fn android_main(app: AndroidApp) {
                             if frame_pacer.target_fps() != launcher.target_fps {
                                 frame_pacer.set_target_fps(launcher.target_fps);
                             }
-                            status                            #[cfg(feature = "graphics-diagnostics")]
+                            #[cfg(feature = "graphics-diagnostics")]
                             if launcher.diagnostic_requested {
                                 launcher.diagnostic_requested = false;
                                 let readiness = if active_title_session_handle().is_some() {
@@ -2690,7 +2690,7 @@ pub fn android_main(app: AndroidApp) {
                                     }
                                 }
                             }
-
+                            status
                         }) {}
                     }
                 }
