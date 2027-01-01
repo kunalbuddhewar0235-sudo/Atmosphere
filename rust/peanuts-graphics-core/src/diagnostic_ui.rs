@@ -440,7 +440,7 @@ impl DiagnosticUiModel {
     pub fn folder_picker_open(&self) -> bool { self.folder_picker_open }
     pub fn selected_export_directory(&self) -> &Path { &self.folder_path }
     pub fn folder_path(&self) -> &Path { &self.folder_path }
-    pub fn download_url(&self) -> Option<&str> { self.download_url.as_deref() }
+    pub fn export_path(&self) -> Option<&str> { self.export_path.as_deref() }
 
     fn touch_revision(&mut self) {
         self.revision = self.revision.saturating_add(1);
@@ -931,7 +931,7 @@ impl DiagnosticUiModel {
         match self.selected_tab {
             DiagnosticTab::Dashboard if py >= 395.0 && py <= 465.0 => {
                 if px < 250.0 { DiagnosticUiAction::RunAllTests }
-                else if px < 470.0 { DiagnosticUiAction::ExportLogs }
+                else if px < 470.0 { DiagnosticUiAction::ClearLogs }
                 else { DiagnosticUiAction::None }
             }
             DiagnosticTab::Tests => {
@@ -1394,7 +1394,7 @@ mod tests {
     }
 
     #[test]
-    fn successful_log_download_stores_the_url_and_shows_it_on_logs_tab() {
+    fn successful_folder_export_stores_the_selected_path_and_shows_it_on_logs_tab() {
         let mut ui = DiagnosticUiModel::default();
         let path = "/storage/emulated/0/Documents/PeanutsAtmosphere/peanuts-diagnostics.txt";
         ui.export_succeeded(path);
