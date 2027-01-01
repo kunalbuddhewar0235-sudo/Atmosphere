@@ -2571,14 +2571,26 @@ pub fn android_main(app: AndroidApp) {
                                         Ok(texture_groups) => {
                                             let result = match active.graphics_executor.as_mut() {
                                                 Some(executor) => {
-                                                    let tracked = active._gpu
-                                                        .present_graphics_draws_with_native_texture_groups_tracked(
-                                                            clear,
-                                                            executor,
-                                                            &live_batch,
-                                                            &native_bindings,
-                                                            &texture_groups,
-                                                        );
+                                                    let tracked = if let Some(target) = active.guest_color_target.as_ref() {
+                                                        active._gpu
+                                                            .present_graphics_draws_with_native_texture_groups_to_guest_color_target_tracked(
+                                                                clear,
+                                                                executor,
+                                                                &live_batch,
+                                                                &native_bindings,
+                                                                &texture_groups,
+                                                                target,
+                                                            )
+                                                    } else {
+                                                        active._gpu
+                                                            .present_graphics_draws_with_native_texture_groups_tracked(
+                                                                clear,
+                                                                executor,
+                                                                &live_batch,
+                                                                &native_bindings,
+                                                                &texture_groups,
+                                                            )
+                                                    };
                                                     let outcome = tracked.outcome;
                                                     // The ActiveVulkanWindow owns each image independently;
                                                     // these leases only prevent callers from dropping a
