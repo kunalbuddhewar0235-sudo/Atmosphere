@@ -66,8 +66,9 @@ fn hex_nibble(value: u8) -> Option<u8> {
     }
 }
 
-fn decode_canonical_nca_name(name: &[u8]) -> Option<[u8; 16]> {
-    if name.len() != CATALOG_NCA_NAME_BYTES || &name[32..] != b".nca" {
+fn decode_canonical_content_id_name(name: &[u8], suffix: &[u8]) -> Option<[u8; 16]> {
+    let expected_len = 32usize.checked_add(suffix.len())?;
+    if name.len() != expected_len || &name[32..] != suffix {
         return None;
     }
     let mut content_id = [0u8; 16];
@@ -79,10 +80,25 @@ fn decode_canonical_nca_name(name: &[u8]) -> Option<[u8; 16]> {
     Some(content_id)
 }
 
-/// Returns true only for the canonical lower-case 32-hex-digit NCA filename
-/// used by CNMT content IDs in NSP PFS0 and XCI secure HFS0 entries.
+fn decode_canonical_nca_name(name: &[u8]) -> Option<[u8; 16]> {
+    decode_canonical_content_id_name(name, b".nca")
+}
+
+fn decode_canonical_metadata_nca_name(name: &[u8]) -> Option<[u8; 16]> {
+    decode_canonical_content_id_name(name, b".cnmt.nca")
+}
+
+/// Returns true only for a lower-case 32-hex-digit content ID followed by
+/// the ordinary `.nca` filename suffix used by CNMT content entries.
 pub fn is_canonical_nca_entry_name(name: &str) -> bool {
     decode_canonical_nca_name(name.as_bytes()).is_some()
+}
+
+/// Returns true only for a lower-case 32-hex-digit content ID followed by
+/// the Nintendo metadata-NCA suffix `.cnmt.nca`. This is discovery only:
+/// callers must still decrypt and validate the NCA before trusting it.
+pub fn is_canonical_metadata_nca_entry_name(name: &str) -> bool {
+    decode_canonical_metadata_nca_name(name.as_bytes()).is_some()
 }
 
 pub fn make_nca_entry_name(content_id: &[u8; 16], output: &mut [u8; 36]) {
@@ -784,6 +800,28 @@ mod tests {
         let mut name = [0; 36];
         make_nca_entry_name(&id, &mut name);
         assert_eq!(&name, b"000102030405060708090a0b0c0d0e0f.nca");
+    }
+
+    #[test]
+    fn recognizes_only_canonical_meta_nca_filename_form() {
+        assert!(is_canonical_metadata_nca_entry_name(
+            "000102030405060708090a0b0c0d0e0f.cnmt.nca"
+        ));
+        assert!(!is_canonical_metadata_nca_entry_name(
+            "000102030405060708090a0b0c0d0e0f.nca"
+        ));
+        assert!(!is_canonical_metadata_nca_entry_name(
+            "000102030405060708090a0b0c0d0e0f.CNMT.NCA"
+        ));
+        assert!(!is_canonical_metadata_nca_entry_name(
+            "000102030405060708090A0B0C0D0E0F.cnmt.nca"
+        ));
+        assert!(!is_canonical_metadata_nca_entry_name(
+            "000102030405060708090a0b0c0d0e0f.cnmt.nca.bak"
+        ));
+        assert!(!is_canonical_metadata_nca_entry_name(
+            "000102030405060708090a0b0c0d0e0.cnmt.nca"
+        ));
     }
 
     #[test]
