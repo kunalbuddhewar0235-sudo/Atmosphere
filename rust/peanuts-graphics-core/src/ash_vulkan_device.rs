@@ -1206,14 +1206,21 @@ mod android {
 
                 return Err(VulkanAndroidBootstrapError::Vulkan(error));
             }
+            let (view_base_mip_level, view_level_count) = header
+                .view_mip_range()
+                .map_err(|_| VulkanAndroidBootstrapError::UnsupportedGuestTextureLayout)?;
+            let component_mapping = header
+                .vk_component_mapping()
+                .map_err(|_| VulkanAndroidBootstrapError::UnsupportedGuestTextureLayout)?;
             let view_info = vk::ImageViewCreateInfo::default()
                 .image(image)
                 .view_type(vk::ImageViewType::TYPE_2D)
                 .format(format)
+                .components(component_mapping)
                 .subresource_range(vk::ImageSubresourceRange {
                     aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: mip_levels,
+                    base_mip_level: view_base_mip_level,
+                    level_count: view_level_count,
                     base_array_layer: 0,
                     layer_count: 1,
                 });
