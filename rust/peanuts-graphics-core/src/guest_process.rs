@@ -356,6 +356,10 @@ impl GuestProcessSession {
         self.address_space.as_ref()
     }
 
+    pub(crate) fn memory_pools(&self) -> Option<crate::guest_memory_pools::GuestMemoryPools> {
+        self.address_space.as_ref().and_then(GuestMemory::memory_pools)
+    }
+
     pub fn address_space_mut(&mut self) -> Option<&mut GuestMemory> {
         self.address_space.as_mut()
     }
