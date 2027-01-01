@@ -870,11 +870,11 @@ pub fn validate_guest_blend_state(
 }
 
 /// Validate the Vulkan feature and RT0 format requirements for an enabled
-/// Maxwell logic operation. Maxwell logic operations and blending are treated
-/// as mutually exclusive state; simultaneous enablement fails closed.
+/// Maxwell logic operation. When enabled, Vulkan applies the logical operation
+/// and treats all attachment blending as disabled; both guest state banks are
+/// still retained in the pipeline description.
 pub fn validate_guest_logic_op_request(
     logic_op_state: GuestLogicOpState,
-    blend_state: GuestColorBlendAttachment,
     limits: &GraphicsDeviceLimits,
     color_format: vk::Format,
 ) -> Result<(), VulkanGraphicsExecutorError> {
@@ -883,9 +883,6 @@ pub fn validate_guest_logic_op_request(
     }
     if !limits.supports_logic_op {
         return Err(VulkanGraphicsExecutorError::GuestLogicOpUnsupported);
-    }
-    if blend_state.enabled {
-        return Err(VulkanGraphicsExecutorError::GuestLogicOpBlendConflict);
     }
     if !vk_format_supports_logic_op(color_format) {
         return Err(VulkanGraphicsExecutorError::GuestLogicOpFormatUnsupported(color_format));
@@ -897,13 +894,12 @@ pub fn validate_guest_logic_op_request(
 /// device/format contract before selecting or creating a graphics pipeline.
 pub fn validate_guest_logic_op_state(
     snapshot: &MaxwellRenderStateSnapshot,
-    blend_state: GuestColorBlendAttachment,
     limits: &GraphicsDeviceLimits,
     color_format: vk::Format,
 ) -> Result<GuestLogicOpState, VulkanGraphicsExecutorError> {
     let state = decode_b197_logic_op(snapshot)
         .map_err(VulkanGraphicsExecutorError::GuestLogicOpState)?;
-    validate_guest_logic_op_request(state, blend_state, limits, color_format)?;
+    validate_guest_logic_op_request(state, limits, color_format)?;
     Ok(state)
 }
 
@@ -1558,7 +1554,6 @@ pub enum VulkanGraphicsExecutorError {
     DualSourceOutputRemap(DualSourceOutputRemapError),
     GuestLogicOpState(MaxwellLogicOpStateError),
     GuestLogicOpUnsupported,
-    GuestLogicOpBlendConflict,
     GuestLogicOpFormatUnsupported(vk::Format),
     InvalidNativeResourceBinding,
     DescriptorSetCacheFull,
@@ -2139,6 +2134,8 @@ impl VulkanGraphicsDrawExecutor {
         let multisampling = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let color_blend_attachment = [blend_state.to_vulkan()];
+        // Per Vulkan's framebuffer rules, enabling logicOp suppresses blending
+        // for attachments even when the guest's separate blend state is enabled.
         let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
             .logic_op_enable(logic_op_state.enabled)
             .logic_op(logic_op_state.operation)
@@ -2648,7 +2645,6 @@ impl VulkanGraphicsDrawExecutor {
             let blend_state = decode_guest_blend_state(&draw.render_state_snapshot)?;
             let logic_op_state = validate_guest_logic_op_state(
                 &draw.render_state_snapshot,
-                blend_state,
                 &self.graphics_limits,
                 color_format,
             )?;
@@ -3919,7 +3915,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_logic_op_feature_blend_and_format_requirements() {
+    fn validates_logic_op_feature_and_format_requirements() {
         let mut snapshot = MaxwellRenderStateSnapshot::default();
         snapshot.logic_op.enable = crate::maxwell_render_state::RawMethodValue {
             raw: 1,
@@ -3929,13 +3925,11 @@ mod tests {
             raw: 0x1506,
             valid: 1,
         };
-        let blend = GuestColorBlendAttachment::disabled();
         let no_feature = GraphicsDeviceLimits::vulkan_1_1_minimum();
 
         assert!(matches!(
             validate_guest_logic_op_state(
                 &snapshot,
-                blend,
                 &no_feature,
                 vk::Format::R8G8B8A8_UNORM,
             ),
@@ -3945,7 +3939,6 @@ mod tests {
         let limits = no_feature.with_logic_op_feature(true);
         let decoded = validate_guest_logic_op_state(
             &snapshot,
-            blend,
             &limits,
             vk::Format::R8G8B8A8_UNORM,
         )
@@ -3960,19 +3953,6 @@ mod tests {
         assert!(matches!(
             validate_guest_logic_op_state(
                 &snapshot,
-                GuestColorBlendAttachment {
-                    enabled: true,
-                    ..blend
-                },
-                &limits,
-                vk::Format::R8G8B8A8_UNORM,
-            ),
-            Err(VulkanGraphicsExecutorError::GuestLogicOpBlendConflict),
-        ));
-        assert!(matches!(
-            validate_guest_logic_op_state(
-                &snapshot,
-                blend,
                 &limits,
                 vk::Format::R32G32B32A32_SFLOAT,
             ),
@@ -3985,7 +3965,6 @@ mod tests {
         assert!(matches!(
             validate_guest_logic_op_state(
                 &snapshot,
-                blend,
                 &limits,
                 vk::Format::R8G8B8A8_UNORM,
             ),
