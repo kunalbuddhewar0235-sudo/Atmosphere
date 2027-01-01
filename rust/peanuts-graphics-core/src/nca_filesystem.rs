@@ -10,6 +10,7 @@
 //! title-key material. It does not derive platform keys from PRODINFO.
 
 use zeroize::Zeroize;
+use crate::romfs::RomFsError;
 
 use crate::{
     cnmt_catalog::CnmtHashMatchedNcaEntry,
