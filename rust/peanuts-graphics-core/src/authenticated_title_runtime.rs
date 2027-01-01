@@ -599,12 +599,19 @@ fn romfs_path_prefixes(path: &str) -> Result<Vec<String>, AuthenticatedTitleRunt
     if normalized.is_empty() {
         return Ok(Vec::new());
     }
-    let components: Vec<&str> = normalized.split('/').collect();
-    if components.iter().any(|component| {
-        component.is_empty() || *component == "." || *component == ".."
+    let component_count = normalized.bytes().filter(|byte| *byte == b'/').count()
+        .checked_add(1).ok_or_else(invalid)?;
+    let mut components: Vec<&str> = Vec::new();
+    components.try_reserve_exact(component_count).map_err(|_| AuthenticatedTitleRuntimeError::NcaFilesystem(
+        NcaFilesystemOpenError::RomFs(RomFsError::AllocationFailure),
+    ))?;
+    for component in normalized.split('/') {
+        if component.is_empty() || component == "." || component == ".."
             || component.contains('\\')
-    }) {
-        return Err(invalid());
+        {
+            return Err(invalid());
+        }
+        components.push(component);
     }
     let mut prefixes = Vec::new();
     prefixes.try_reserve_exact(components.len())
@@ -2597,6 +2604,59 @@ pub(crate) mod tests {
             &config,
             None,
         ).unwrap()
+    }
+
+    #[test]
+    fn romfs_path_prefixes_are_normalized_and_traversal_is_rejected() {
+        assert_eq!(
+            romfs_path_prefixes("/romfs/control/control.nacp").unwrap(),
+            vec![
+                "romfs".to_owned(),
+                "romfs/control".to_owned(),
+                "romfs/control/control.nacp".to_owned(),
+            ],
+        );
+        assert!(romfs_path_prefixes("/").unwrap().is_empty());
+        assert!(matches!(
+            romfs_path_prefixes("romfs/../main.npdm"),
+            Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                NcaFilesystemOpenError::RomFs(RomFsError::InvalidPath)
+            ))
+        ));
+    }
+
+    #[test]
+    fn update_directory_entries_replace_same_names_and_keep_new_entries() {
+        let base = vec![
+            RomFsDirectoryEntry {
+                name: "common.nacp".to_owned(),
+                entry_type: RomFsEntryType::File,
+                file_size: 4,
+            },
+            RomFsDirectoryEntry {
+                name: "base-only".to_owned(),
+                entry_type: RomFsEntryType::Directory,
+                file_size: 0,
+            },
+        ];
+        let update = vec![
+            RomFsDirectoryEntry {
+                name: "common.nacp".to_owned(),
+                entry_type: RomFsEntryType::File,
+                file_size: 7,
+            },
+            RomFsDirectoryEntry {
+                name: "update-only".to_owned(),
+                entry_type: RomFsEntryType::File,
+                file_size: 3,
+            },
+        ];
+        let merged = merge_romfs_directory_entries(base, update).unwrap();
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].name, "base-only");
+        assert_eq!(merged[1].name, "common.nacp");
+        assert_eq!(merged[1].file_size, 7);
+        assert_eq!(merged[2].name, "update-only");
     }
 
     #[test]
