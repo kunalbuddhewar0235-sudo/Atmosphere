@@ -1734,7 +1734,7 @@ mod tests {
         let mut ui = DiagnosticUiModel::default();
         let pools = DiagnosticPoolUsage {
             application_used_bytes: 4_096,
-            application_limit_bytes: 1_024 * 1_024,
+            application_limit_bytes: 32 * 1_024 * 1_024,
             applet_used_bytes: 2_048,
             applet_limit_bytes: 16 * 1_024 * 1_024,
             system_core_used_bytes: 1_024,
