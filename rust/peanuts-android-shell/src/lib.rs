@@ -1946,8 +1946,6 @@ impl LauncherState {
     }
 }
 
-#[cfg(target_os = "android")]
-fn is_supported_package_path(path: &Path) -> bool {
 #[cfg(all(target_os = "android", feature = "graphics-diagnostics"))]
 fn diagnostic_status_label(status: VulkanGuestColorTargetDiagnosticStatus) -> &'static str {
     match status {
@@ -1957,7 +1955,8 @@ fn diagnostic_status_label(status: VulkanGuestColorTargetDiagnosticStatus) -> &'
     }
 }
 
-
+#[cfg(target_os = "android")]
+fn is_supported_package_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .map(|extension| {
