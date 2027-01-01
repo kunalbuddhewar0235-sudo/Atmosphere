@@ -61,6 +61,9 @@ impl MaxwellColorTargetFormat {
             0xe3 => (vk::Format::R32_SINT, 4),
             0xe4 => (vk::Format::R32_UINT, 4),
             0xe5 => (vk::Format::R32_SFLOAT, 4),
+            0xcf => (vk::Format::B8G8R8A8_UNORM, 4),
+            0xd5 => (vk::Format::R8G8B8A8_UNORM, 4),
+            0xd6 => (vk::Format::R8G8B8A8_SRGB, 4),
             0x47 => (vk::Format::B8G8R8A8_UNORM, 4),
             0xf2 => (vk::Format::R16_SFLOAT, 2),
             0xf3 => (vk::Format::R8_UNORM, 1),
@@ -315,6 +318,22 @@ mod tests {
             MaxwellColorTargetLayout::BlockLinear { block_height_gobs_log2: 2 },
         );
         assert_eq!(decoded.third_dimension, 1);
+    }
+
+    #[test]
+    fn decodes_common_b197_rgba_pitch_target_formats() {
+        let mut snapshot = target_snapshot();
+        snapshot.color_targets[0].width = value(5120);
+        snapshot.color_targets[0].memory_layout = value(1 << 12);
+        snapshot.color_targets[0].format = value(0xd5);
+        let rgba = decode_color_target(&snapshot, 0).expect("RGBA8 target");
+        assert_eq!(rgba.format.vk_format, vk::Format::R8G8B8A8_UNORM);
+        assert_eq!(rgba.logical_width_pixels(), Ok(1280));
+
+        snapshot.color_targets[0].format = value(0xd6);
+        let srgb = decode_color_target(&snapshot, 0).expect("sRGB target");
+        assert_eq!(srgb.format.vk_format, vk::Format::R8G8B8A8_SRGB);
+        assert_eq!(srgb.pitch_writeback_byte_len(), Ok(5120 * 720));
     }
 
     #[test]
