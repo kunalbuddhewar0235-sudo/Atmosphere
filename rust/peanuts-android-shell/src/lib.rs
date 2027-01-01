@@ -1,8 +1,8 @@
 //! Rust-only Android NativeActivity entry point.
 //!
 //! This shell owns Activity lifecycle, touch-operated diagnostics, native input,
-//! and Vulkan presentation. Title/package selection remains a separate integration
-//! stage; the diagnostics screen runs real core and current-device checks.
+//! authenticated NSP title selection/launch, live pool reporting and Vulkan
+//! presentation. Full guest CPU/game execution remains a separate integration stage.
 
 #[cfg(target_os = "android")]
 use android_activity::{
@@ -15,7 +15,8 @@ use android_activity::ndk::native_window::NativeWindow;
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, apply_title_memory_pressure_sample,
     peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample,
-    peanuts_title_session_stop_and_release, title_memory_pool_snapshot,
+    peanuts_title_session_stop_and_release, take_last_title_session_load_error,
+    title_memory_pool_snapshot,
     PeanutsGuestMemoryBudgetReport, PeanutsTitleSessionCreateReport,
     reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
     update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
@@ -1558,11 +1559,13 @@ fn execute_authenticated_title_launch(
         )
     };
     if status != 0 || report.session_handle == 0 {
+        let loader_detail = take_last_title_session_load_error()
+            .unwrap_or_else(|| "DETAILED LOADER DIAGNOSTIC UNAVAILABLE".to_owned());
         return TitleLaunchResult {
             success: false,
             session_handle: None,
             detail: format!(
-                "AUTHENTICATED NSP LOAD FAILED: status={status}; memory_status={}; package={} MiB; admitted_guest={} MiB",
+                "AUTHENTICATED NSP LOAD FAILED: status={status}; memory_status={}; package={} MiB; admitted_guest={} MiB; loader_detail={loader_detail}",
                 memory_plan.status,
                 package_size / (1024 * 1024),
                 memory_plan.guest_memory_budget_bytes / (1024 * 1024),
