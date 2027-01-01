@@ -154,6 +154,14 @@ pub struct DiagnosticEnvironment {
     pub gpu_manager_ready: bool,
     pub gpu_budget_bytes: u64,
     pub gpu_used_bytes: u64,
+    pub gpu_memory_total_bytes: u64,
+    pub gpu_memory_available_bytes: u64,
+    pub gpu_memory_host_reserve_bytes: u64,
+    pub gpu_requested_budget_bytes: u64,
+    pub gpu_manager_detail: String,
+    pub gpu_probe_complete: bool,
+    pub gpu_probe_passed: bool,
+    pub gpu_probe_detail: String,
     pub guest_title_active: bool,
     pub guest_memory_pools: Option<DiagnosticPoolUsage>,
 }
@@ -495,7 +503,7 @@ impl DiagnosticUiModel {
     pub fn run_all_tests(&mut self) {
         let ids = [
             "core-self-check", "memory-pools", "pool-pressure",
-            "vulkan-swapchain", "guest-gpu-memory",
+            "vulkan-swapchain",
         ];
         for id in ids {
             self.run_test(id);
@@ -531,17 +539,10 @@ impl DiagnosticUiModel {
                     (DiagnosticTestState::Failed, "VULKAN SWAPCHAIN IS NOT READY")
                 }
             }
-            "guest-gpu-memory" => {
-                if !self.environment.gpu_manager_ready {
-                    (DiagnosticTestState::Skipped, "NATIVE GPU MEMORY MANAGER IS UNAVAILABLE")
-                } else if self.environment.gpu_budget_bytes > 0
-                    && self.environment.gpu_used_bytes <= self.environment.gpu_budget_bytes
-                {
-                    (DiagnosticTestState::Passed, "GPU ALLOCATION ADMISSION IS WITHIN ITS CURRENT LIMIT")
-                } else {
-                    (DiagnosticTestState::Failed, "GPU MEMORY BUDGET OR LIVE USAGE IS INVALID")
-                }
-            }
+            "guest-gpu-memory" => (
+                DiagnosticTestState::Failed,
+                "GPU PROBE MUST RUN THROUGH THE ACTIVE VULKAN DEVICE",
+            ),
             _ => (DiagnosticTestState::Skipped, "UNKNOWN DIAGNOSTIC TEST"),
         };
         let elapsed_micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
@@ -562,6 +563,49 @@ impl DiagnosticUiModel {
             self.push_log(level, &self.status_message.clone());
             self.touch_revision();
         }
+    }
+
+    /// Record the result of the Android-shell probe that exercises the
+    /// actual Vulkan-backed manager. The core model cannot fabricate a pass:
+    /// the shell must allocate, write, flush, read back and release a buffer.
+    pub fn record_gpu_memory_probe(
+        &mut self,
+        result: Result<String, String>,
+        elapsed_micros: u64,
+    ) {
+        let (state, detail, level) = match result {
+            Ok(detail) => (
+                DiagnosticTestState::Passed,
+                detail,
+                DiagnosticLogLevel::Info,
+            ),
+            Err(detail) => (
+                DiagnosticTestState::Failed,
+                detail,
+                DiagnosticLogLevel::Error,
+            ),
+        };
+        self.environment.gpu_probe_complete = true;
+        self.environment.gpu_probe_passed = state == DiagnosticTestState::Passed;
+        self.environment.gpu_probe_detail = detail.clone();
+        if let Some(test) = self.tests.iter_mut().find(|test| test.id == "guest-gpu-memory") {
+            test.state = state;
+            test.detail = detail.clone();
+            test.elapsed_micros = elapsed_micros;
+            self.status_message = format!("{}: {}", test.title, state.label());
+        }
+        self.push_log(level, &format!("NATIVE GPU MEMORY PROBE: {detail}"));
+        self.update_test_run_summary();
+        self.touch_revision();
+    }
+
+    pub fn update_test_run_summary(&mut self) {
+        self.status_message = format!(
+            "TEST RUN COMPLETE: {} PASS / {} FAIL / {} SKIP",
+            self.passed_count(), self.failed_count(), self.skipped_count(),
+        );
+        self.push_log(DiagnosticLogLevel::Info, &self.status_message.clone());
+        self.touch_revision();
     }
 
     fn run_memory_pool_check(&self) -> (DiagnosticTestState, &'static str) {
@@ -709,6 +753,14 @@ impl DiagnosticUiModel {
             self.environment.swapchain_images);
         let _ = writeln!(output, "GPU BUDGET: {} BYTES", self.environment.gpu_budget_bytes);
         let _ = writeln!(output, "GPU USED: {} BYTES", self.environment.gpu_used_bytes);
+        let _ = writeln!(output, "GPU HOST MEMORY TOTAL: {} BYTES", self.environment.gpu_memory_total_bytes);
+        let _ = writeln!(output, "GPU HOST MEMORY AVAILABLE: {} BYTES", self.environment.gpu_memory_available_bytes);
+        let _ = writeln!(output, "GPU HOST RESERVE: {} BYTES", self.environment.gpu_memory_host_reserve_bytes);
+        let _ = writeln!(output, "GPU REQUESTED BACKING BUDGET: {} BYTES", self.environment.gpu_requested_budget_bytes);
+        let _ = writeln!(output, "GPU MANAGER STATUS: {}", self.environment.gpu_manager_detail);
+        let _ = writeln!(output, "GPU PROBE COMPLETE: {}", self.environment.gpu_probe_complete);
+        let _ = writeln!(output, "GPU PROBE RESULT: {}", if self.environment.gpu_probe_passed { "PASS" } else if self.environment.gpu_probe_complete { "FAIL" } else { "NOT RUN" });
+        let _ = writeln!(output, "GPU PROBE DETAIL: {}", self.environment.gpu_probe_detail);
         if let Some(pools) = self.environment.guest_memory_pools {
             let _ = writeln!(output, "APPLICATION POOL: {} / {} BYTES", pools.application_used_bytes, pools.application_limit_bytes);
             let _ = writeln!(output, "APPLET POOL: {} / {} BYTES", pools.applet_used_bytes, pools.applet_limit_bytes);
@@ -1139,28 +1191,52 @@ impl DiagnosticUiModel {
         } else {
             &self.environment.device_name
         };
-        g.rect(36.0, 150.0, 878.0, 70.0, panel_alt)?;
-        g.text(52.0, 164.0, "PHYSICAL DEVICE", 1.2, muted, 250.0)?;
-        g.text(52.0, 189.0, name, 1.7, white, 820.0)?;
+        g.rect(36.0, 150.0, 878.0, 64.0, panel_alt)?;
+        g.text(52.0, 159.0, "PHYSICAL DEVICE", 1.1, muted, 250.0)?;
+        g.text(52.0, 181.0, name, 1.5, white, 820.0)?;
         let swapchain = if self.environment.swapchain_ready {
             format!("{} X {} / {} IMAGES", self.environment.swapchain_width,
                 self.environment.swapchain_height, self.environment.swapchain_images)
         } else { "NOT READY".to_owned() };
         let manager = if self.environment.gpu_manager_ready { "READY" } else { "UNAVAILABLE" };
-        let gpu_budget = format!("{} MIB", self.environment.gpu_budget_bytes / (1024 * 1024));
-        let gpu_used = format!("{} MIB", self.environment.gpu_used_bytes / (1024 * 1024));
         let vulkan_state = if self.environment.vulkan_ready { "INITIALIZED" } else { "NOT INITIALIZED" };
-        let values: [(&str, &str); 5] = [
-            ("VULKAN DEVICE", vulkan_state),
+        let host_total = format!("{} MIB", self.environment.gpu_memory_total_bytes / (1024 * 1024));
+        let host_available = format!("{} MIB", self.environment.gpu_memory_available_bytes / (1024 * 1024));
+        let host_reserve = format!("{} MIB", self.environment.gpu_memory_host_reserve_bytes / (1024 * 1024));
+        let requested_budget = format!("{} MIB", self.environment.gpu_requested_budget_bytes / (1024 * 1024));
+        let gpu_budget = format!("{} MIB", self.environment.gpu_budget_bytes / (1024 * 1024));
+        let gpu_used = if self.environment.gpu_manager_ready {
+            format!("{} MIB", self.environment.gpu_used_bytes / (1024 * 1024))
+        } else { "UNAVAILABLE".to_owned() };
+        let values: [(&str, &str); 8] = [
+            ("VULKAN", vulkan_state),
             ("SWAPCHAIN", swapchain.as_str()),
-            ("GPU MEMORY MANAGER", manager),
-            ("GPU BUDGET", gpu_budget.as_str()),
-            ("GPU LIVE USAGE", gpu_used.as_str()),
+            ("GPU MANAGER", manager),
+            ("HOST RAM TOTAL", host_total.as_str()),
+            ("HOST RAM AVAILABLE", host_available.as_str()),
+            ("HOST RESERVE", host_reserve.as_str()),
+            ("GPU REQUESTED / ACTIVE", requested_budget.as_str()),
+            ("GPU LIVE / USED", gpu_used.as_str()),
         ];
         for (index, (label, value)) in values.iter().enumerate() {
-            let y = 246.0 + index as f32 * 43.0;
-            g.text(52.0, y, label, 1.2, muted, 300.0)?;
-            g.text(390.0, y, value, 1.3, if index == 0 && self.environment.vulkan_ready { accent } else { white }, 500.0)?;
+            let y = 226.0 + index as f32 * 27.0;
+            g.text(52.0, y, label, 1.0, muted, 320.0)?;
+            g.text(420.0, y, value, 1.05,
+                if index == 0 && self.environment.vulkan_ready { accent } else { white }, 480.0)?;
+        }
+        let manager_detail = if self.environment.gpu_manager_detail.is_empty() {
+            "GPU MANAGER INITIALIZATION DETAIL NOT RECORDED"
+        } else {
+            &self.environment.gpu_manager_detail
+        };
+        g.text(52.0, 447.0, manager_detail, 0.78,
+            if self.environment.gpu_manager_ready { muted } else { [0.98, 0.56, 0.30, 1.0] }, 835.0)?;
+        if self.environment.gpu_probe_complete {
+            g.text(52.0, 472.0, &self.environment.gpu_probe_detail, 0.78,
+                if self.environment.gpu_probe_passed { [0.20, 0.78, 0.48, 1.0] } else { [0.98, 0.32, 0.32, 1.0] }, 835.0)?;
+        } else {
+            g.text(52.0, 472.0, "RUN TESTS > NATIVE GPU MEMORY MANAGER TO PROBE A REAL BUFFER.",
+                0.78, muted, 835.0)?;
         }
         Ok(())
     }
