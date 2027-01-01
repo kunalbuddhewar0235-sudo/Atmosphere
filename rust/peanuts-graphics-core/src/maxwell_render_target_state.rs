@@ -143,6 +143,11 @@ impl MaxwellColorTargetDescriptor {
         let byte_len = u64::from(pitch)
             .checked_mul(u64::from(self.height))
             .ok_or(MaxwellColorTargetError::RenderTargetSizeOverflow)?;
+        let end = self.gpu_address.checked_add(byte_len)
+            .ok_or(MaxwellColorTargetError::RenderTargetSizeOverflow)?;
+        if end > (1u64 << 40) {
+            return Err(MaxwellColorTargetError::InvalidAddress);
+        }
         if byte_len > MAX_GUEST_COLOR_TARGET_BYTES {
             return Err(MaxwellColorTargetError::RenderTargetTooLarge);
         }
