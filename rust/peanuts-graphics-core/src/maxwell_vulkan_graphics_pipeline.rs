@@ -830,7 +830,7 @@ pub fn validate_guest_render_target_binding(
     Ok(())
 }
 
-/// Validate the single-attachment/no-blending Vulkan pipeline contract. The
+/// Decode and validate B197 blend state for the bounded single-attachment Vulkan path. The
 /// per-target B197 enable value is a one-bit boolean; any other payload is
 /// malformed, while an enabled target requires blend factors/ops to be
 /// translated into VkPipelineColorBlendAttachmentState before recording.
