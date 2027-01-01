@@ -729,8 +729,8 @@ fn prepare_guest_color_target_for_batch(
     let resolved = manager.resolve_native_gpu_address(
         descriptor.gpu_address,
         byte_len,
-        ResourceAccess::WriteOnly,
-    ).map_err(|error| format!("B197 target guest range is not a native writable allocation: {error:?}"))?;
+        ResourceAccess::ReadWrite,
+    ).map_err(|error| format!("B197 target guest range is not a native readable/writable allocation: {error:?}"))?;
     let end = resolved.allocation_offset.checked_add(byte_len)
         .ok_or_else(|| "B197 target allocation range overflow".to_owned())?;
     if resolved.requested_bytes != byte_len
