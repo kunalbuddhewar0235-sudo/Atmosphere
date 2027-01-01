@@ -21,6 +21,7 @@
 use crate::guest_handles::{allocate_guest_kernel_object_id, GuestHandleObject};
 use crate::guest_gpu_memory_map::GuestGpuMemoryMap;
 use crate::guest_memory::{GuestMemoryRegionIdentity, GuestMemorySharedRegion, MemoryError, Permissions, PAGE_SIZE};
+use crate::guest_memory_pools::GuestMemoryPools;
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
 use crate::guest_process::{GuestProcessError, GuestProcessSession, GuestTransferMemoryTransfer};
 use crate::guest_sync_abi::GuestSyncSvcResult;
@@ -803,6 +804,8 @@ pub struct GuestIpcRuntime {
     nvdrv_events: Vec<NvDrvEventEndpoint>,
     /// Copy-handle alias retained by INvDrvServices::Initialize until NvDrv teardown.
     nvdrv_transfer_memory_handle: Option<u32>,
+    /// Shared title-level ledger for persistent kernel-owned HID memory.
+    memory_pools: Option<GuestMemoryPools>,
     hid_shared_memory: Option<HidSharedMemory>,
     /// One reference-counted endpoint lease per local registered session.
     session_leases: Vec<SmServiceSessionLease>,
@@ -837,6 +840,7 @@ impl GuestIpcRuntime {
             nvdrv: NvDrvManager::new(),
             nvdrv_events: Vec::new(),
             nvdrv_transfer_memory_handle: None,
+            memory_pools: None,
             hid_shared_memory: None,
             session_leases: Vec::new(),
             imported_shared_memories: Vec::new(),
@@ -855,6 +859,12 @@ impl GuestIpcRuntime {
             pending_ipc_wakeups: VecDeque::new(),
             next_ipc_wakeup_sequence: 1,
         }
+    }
+
+    pub(crate) fn new_with_memory_pools(memory_pools: GuestMemoryPools) -> Self {
+        let mut runtime = Self::new();
+        runtime.memory_pools = Some(memory_pools);
+        runtime
     }
 
     fn allocate_object_id(&mut self) -> Result<u64, HorizonIpcError> {
@@ -1528,8 +1538,14 @@ impl GuestIpcRuntime {
         }
         self.imported_shared_memories.try_reserve(1)
             .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
-        let shared = HidSharedMemory::from_shared_region(object_id, backing.clone())
-            .map_err(|_| GuestSyncSvcResult::OutOfResource)?;
+        let shared = match self.memory_pools.as_ref() {
+            Some(pools) => HidSharedMemory::from_shared_region_with_memory_pools(
+                object_id,
+                backing.clone(),
+                pools.clone(),
+            ),
+            None => HidSharedMemory::from_shared_region(object_id, backing.clone()),
+        }.map_err(|_| GuestSyncSvcResult::OutOfResource)?;
         self.imported_shared_memories.push(shared);
         Ok(())
     }
@@ -1598,7 +1614,10 @@ impl GuestIpcRuntime {
     fn ensure_hid_shared_memory(&mut self) -> Result<u64, HorizonIpcError> {
         if self.hid_shared_memory.is_none() {
             let object_id = self.allocate_object_id()?;
-            let mut shared = HidSharedMemory::new(object_id)?;
+            let mut shared = match self.memory_pools.as_ref() {
+                Some(pools) => HidSharedMemory::new_with_memory_pools(object_id, pools.clone())?,
+                None => HidSharedMemory::new(object_id)?,
+            };
             shared.set_touch_active(self.touch_active);
             shared.set_npad_active(self.npad_active);
             shared.set_npad_state_index(self.npad_state_index);
