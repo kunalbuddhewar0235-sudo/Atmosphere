@@ -17,6 +17,7 @@ pub mod resource_registry;
 pub mod maxwell_pushbuffer;
 pub mod maxwell_render_state;
 pub mod maxwell_blend_state;
+pub mod maxwell_logic_op_state;
 pub mod maxwell_render_target_state;
 pub mod maxwell_texture_state;
 pub mod maxwell_b_state_core;
@@ -176,6 +177,7 @@ pub fn peanuts_rust_core_self_check() -> i32 {
             && maxwell_pushbuffer::abi_self_check()
             && maxwell_render_state::abi_self_check()
             && maxwell_blend_state::abi_self_check()
+            && maxwell_logic_op_state::abi_self_check()
             && maxwell_render_target_state::abi_self_check()
             && maxwell_b_state_core::abi_self_check()
             && maxwell_command_processor::abi_self_check()

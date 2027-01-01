@@ -22,13 +22,17 @@
 //! this path. One single-layer PITCH B197 RT0 target is supported through an
 //! offscreen Vulkan color attachment and native guest-buffer upload/writeback.
 //! General control flow, filtered sampler instructions, block-linear/array
-//! render targets, MRT, depth/stencil, logic operations, and full Maxwell
-//! viewport/scissor translation remain unsupported and must fail closed.
+//! render targets, MRT, depth/stencil, and full Maxwell viewport/scissor
+//! translation remain unsupported and must fail closed.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_blend_state::{
     decode_guest_blend_attachment as decode_b197_blend_attachment, GuestColorBlendAttachment,
     MaxwellBlendStateError,
+};
+use crate::maxwell_logic_op_state::{
+    decode_guest_logic_op as decode_b197_logic_op, vk_format_supports_logic_op,
+    GuestLogicOpState, MaxwellLogicOpStateError,
 };
 #[cfg(any(test, feature = "bringup-diagnostics"))]
 use crate::maxwell_command_processor::MaxwellCommandProcessorState;
@@ -79,7 +83,7 @@ pub const MAX_GUEST_UBO_BINDINGS_PER_PIPELINE: usize =
 /// Total retained guest SPIR-V words per device (16 MiB).
 pub const MAX_CACHED_GUEST_SHADER_WORDS: usize = 4 * 1024 * 1024;
 
-const PIPELINE_CACHE_KEY_SCHEMA: u32 = 2;
+const PIPELINE_CACHE_KEY_SCHEMA: u32 = 3;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GraphicsDeviceLimits {
@@ -100,6 +104,8 @@ pub struct GraphicsDeviceLimits {
     pub supports_triangle_fan: bool,
     /// True only when VkDevice was created with the optional dualSrcBlend feature.
     pub supports_dual_src_blend: bool,
+    /// True only when VkDevice was created with the optional logicOp feature.
+    pub supports_logic_op: bool,
     /// Vulkan maxFragmentDualSrcAttachments; dual-source blending needs at least one.
     pub max_fragment_dual_src_attachments: u32,
 }
@@ -168,6 +174,7 @@ impl GraphicsDeviceLimits {
             supports_uint8_index: false,
             supports_triangle_fan: true,
             supports_dual_src_blend: false,
+            supports_logic_op: false,
             max_fragment_dual_src_attachments: 0,
         }
     }
@@ -195,6 +202,7 @@ impl GraphicsDeviceLimits {
             supports_uint8_index,
             supports_triangle_fan,
             supports_dual_src_blend: false,
+            supports_logic_op: false,
             max_fragment_dual_src_attachments: limits.max_fragment_dual_src_attachments,
         }
     }
@@ -204,6 +212,12 @@ impl GraphicsDeviceLimits {
     pub fn with_dual_src_blend_feature(mut self, enabled: bool) -> Self {
         self.supports_dual_src_blend =
             enabled && self.max_fragment_dual_src_attachments >= 1;
+        self
+    }
+
+    /// Record the optional logicOp feature only after it has been enabled on VkDevice.
+    pub fn with_logic_op_feature(mut self, enabled: bool) -> Self {
+        self.supports_logic_op = enabled;
         self
     }
 }
@@ -855,6 +869,44 @@ pub fn validate_guest_blend_state(
     decode_guest_blend_state(snapshot).map(|_| ())
 }
 
+/// Validate the Vulkan feature and RT0 format requirements for an enabled
+/// Maxwell logic operation. Maxwell logic operations and blending are treated
+/// as mutually exclusive state; simultaneous enablement fails closed.
+pub fn validate_guest_logic_op_request(
+    logic_op_state: GuestLogicOpState,
+    blend_state: GuestColorBlendAttachment,
+    limits: &GraphicsDeviceLimits,
+    color_format: vk::Format,
+) -> Result<(), VulkanGraphicsExecutorError> {
+    if !logic_op_state.enabled {
+        return Ok(());
+    }
+    if !limits.supports_logic_op {
+        return Err(VulkanGraphicsExecutorError::GuestLogicOpUnsupported);
+    }
+    if blend_state.enabled {
+        return Err(VulkanGraphicsExecutorError::GuestLogicOpBlendConflict);
+    }
+    if !vk_format_supports_logic_op(color_format) {
+        return Err(VulkanGraphicsExecutorError::GuestLogicOpFormatUnsupported(color_format));
+    }
+    Ok(())
+}
+
+/// Decode the exact B197 register snapshot and validate the active Vulkan
+/// device/format contract before selecting or creating a graphics pipeline.
+pub fn validate_guest_logic_op_state(
+    snapshot: &MaxwellRenderStateSnapshot,
+    blend_state: GuestColorBlendAttachment,
+    limits: &GraphicsDeviceLimits,
+    color_format: vk::Format,
+) -> Result<GuestLogicOpState, VulkanGraphicsExecutorError> {
+    let state = decode_b197_logic_op(snapshot)
+        .map_err(VulkanGraphicsExecutorError::GuestLogicOpState)?;
+    validate_guest_logic_op_request(state, blend_state, limits, color_format)?;
+    Ok(state)
+}
+
 /// Enforce Vulkan's optional dual-source feature/limit and the shader's
 /// secondary output contract before a pipeline or draw command is recorded.
 pub fn validate_dual_source_blend_request(
@@ -1188,6 +1240,26 @@ pub fn compute_pipeline_cache_key_with_blend(
     fragment_shader_digest: [u8; 32],
     blend_state: GuestColorBlendAttachment,
 ) -> [u8; 32] {
+    compute_pipeline_cache_key_with_blend_and_logic(
+        compatibility_key,
+        color_format,
+        vertex_shader_digest,
+        fragment_shader_digest,
+        blend_state,
+        GuestLogicOpState::disabled(),
+    )
+}
+
+/// Extend the graphics pipeline key with B197 logic-op enable and operation
+/// state. Blend constants remain dynamic and are intentionally not hashed.
+pub fn compute_pipeline_cache_key_with_blend_and_logic(
+    compatibility_key: u64,
+    color_format: vk::Format,
+    vertex_shader_digest: [u8; 32],
+    fragment_shader_digest: [u8; 32],
+    blend_state: GuestColorBlendAttachment,
+    logic_op_state: GuestLogicOpState,
+) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(&PIPELINE_CACHE_KEY_SCHEMA.to_le_bytes());
     hash.update(&compatibility_key.to_le_bytes());
@@ -1195,6 +1267,9 @@ pub fn compute_pipeline_cache_key_with_blend(
     hash.update(&vertex_shader_digest);
     hash.update(&fragment_shader_digest);
     for word in blend_state.cache_key_words() {
+        hash.update(&word.to_le_bytes());
+    }
+    for word in logic_op_state.cache_key_words() {
         hash.update(&word.to_le_bytes());
     }
     hash.finalize()
@@ -1481,6 +1556,10 @@ pub enum VulkanGraphicsExecutorError {
     MissingDualSourceFragmentOutput,
     UnexpectedSecondaryFragmentOutput,
     DualSourceOutputRemap(DualSourceOutputRemapError),
+    GuestLogicOpState(MaxwellLogicOpStateError),
+    GuestLogicOpUnsupported,
+    GuestLogicOpBlendConflict,
+    GuestLogicOpFormatUnsupported(vk::Format),
     InvalidNativeResourceBinding,
     DescriptorSetCacheFull,
     InvalidUniformBufferDescriptor,
@@ -2007,17 +2086,19 @@ impl VulkanGraphicsDrawExecutor {
         color_format: vk::Format,
         render_pass: vk::RenderPass,
         blend_state: GuestColorBlendAttachment,
+        logic_op_state: GuestLogicOpState,
         vertex_module: vk::ShaderModule,
         vertex_digest: [u8; 32],
         fragment_module: vk::ShaderModule,
         fragment_digest: [u8; 32],
     ) -> Result<(vk::PipelineLayout, vk::Pipeline, vk::DescriptorSetLayout), VulkanGraphicsExecutorError> {
-        let key = compute_pipeline_cache_key_with_blend(
+        let key = compute_pipeline_cache_key_with_blend_and_logic(
             plan.compatibility_key,
             color_format,
             vertex_digest,
             fragment_digest,
             blend_state,
+            logic_op_state,
         );
         if let Some(existing) = self.pipelines.get(&key) {
             return Ok((existing.layout, existing.pipeline, existing.descriptor_set_layout));
@@ -2059,6 +2140,8 @@ impl VulkanGraphicsDrawExecutor {
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let color_blend_attachment = [blend_state.to_vulkan()];
         let color_blending = vk::PipelineColorBlendStateCreateInfo::default()
+            .logic_op_enable(logic_op_state.enabled)
+            .logic_op(logic_op_state.operation)
             .attachments(&color_blend_attachment);
         let dynamic_states = [
             vk::DynamicState::VIEWPORT,
@@ -2563,6 +2646,12 @@ impl VulkanGraphicsDrawExecutor {
                 validate_guest_render_target_binding(&draw.render_state_snapshot)?;
             }
             let blend_state = decode_guest_blend_state(&draw.render_state_snapshot)?;
+            let logic_op_state = validate_guest_logic_op_state(
+                &draw.render_state_snapshot,
+                blend_state,
+                &self.graphics_limits,
+                color_format,
+            )?;
             let draw_native_textures = if let Some(groups) = native_textures_per_draw {
                 Some(groups[draw_index].as_slice())
             } else {
@@ -2619,6 +2708,7 @@ impl VulkanGraphicsDrawExecutor {
                 color_format,
                 render_pass,
                 blend_state,
+                logic_op_state,
                 vertex_module,
                 vertex_digest,
                 fragment_module,
@@ -3826,6 +3916,107 @@ mod tests {
         assert_ne!(base, blended);
         assert_ne!(base, masked);
         assert_ne!(blended, masked);
+    }
+
+    #[test]
+    fn validates_logic_op_feature_blend_and_format_requirements() {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        snapshot.logic_op.enable = crate::maxwell_render_state::RawMethodValue {
+            raw: 1,
+            valid: 1,
+        };
+        snapshot.logic_op.operation = crate::maxwell_render_state::RawMethodValue {
+            raw: 0x1506,
+            valid: 1,
+        };
+        let blend = GuestColorBlendAttachment::disabled();
+        let no_feature = GraphicsDeviceLimits::vulkan_1_1_minimum();
+
+        assert!(matches!(
+            validate_guest_logic_op_state(
+                &snapshot,
+                blend,
+                &no_feature,
+                vk::Format::R8G8B8A8_UNORM,
+            ),
+            Err(VulkanGraphicsExecutorError::GuestLogicOpUnsupported),
+        ));
+
+        let limits = no_feature.with_logic_op_feature(true);
+        assert_eq!(
+            validate_guest_logic_op_state(
+                &snapshot,
+                blend,
+                &limits,
+                vk::Format::R8G8B8A8_UNORM,
+            ),
+            Ok(GuestLogicOpState {
+                enabled: true,
+                operation: vk::LogicOp::XOR,
+            }),
+        );
+        assert!(matches!(
+            validate_guest_logic_op_state(
+                &snapshot,
+                GuestColorBlendAttachment {
+                    enabled: true,
+                    ..blend
+                },
+                &limits,
+                vk::Format::R8G8B8A8_UNORM,
+            ),
+            Err(VulkanGraphicsExecutorError::GuestLogicOpBlendConflict),
+        ));
+        assert!(matches!(
+            validate_guest_logic_op_state(
+                &snapshot,
+                blend,
+                &limits,
+                vk::Format::R32G32B32A32_SFLOAT,
+            ),
+            Err(VulkanGraphicsExecutorError::GuestLogicOpFormatUnsupported(
+                vk::Format::R32G32B32A32_SFLOAT
+            )),
+        ));
+
+        snapshot.logic_op.enable.raw = 2;
+        assert!(matches!(
+            validate_guest_logic_op_state(
+                &snapshot,
+                blend,
+                &limits,
+                vk::Format::R8G8B8A8_UNORM,
+            ),
+            Err(VulkanGraphicsExecutorError::GuestLogicOpState(
+                MaxwellLogicOpStateError::InvalidEnable(2)
+            )),
+        ));
+    }
+
+    #[test]
+    fn pipeline_cache_key_changes_for_logic_op_enable_and_operation() {
+        let blend = GuestColorBlendAttachment::disabled();
+        let disabled = GuestLogicOpState::disabled();
+        let xor = GuestLogicOpState {
+            enabled: true,
+            operation: vk::LogicOp::XOR,
+        };
+        let invert = GuestLogicOpState {
+            enabled: true,
+            operation: vk::LogicOp::INVERT,
+        };
+        let key = |logic| {
+            compute_pipeline_cache_key_with_blend_and_logic(
+                42,
+                vk::Format::R8G8B8A8_UNORM,
+                [1; 32],
+                [2; 32],
+                blend,
+                logic,
+            )
+        };
+        assert_ne!(key(disabled), key(xor));
+        assert_ne!(key(xor), key(invert));
     }
 
     #[test]
