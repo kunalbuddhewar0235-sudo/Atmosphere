@@ -1,0 +1,296 @@
+//! Decoder and validation for B197 color-target surface descriptors.
+//!
+//! This module preserves the guest target's address, format and tiling state
+//! without claiming that the current swapchain presenter writes those guest
+//! allocations. Only formats and layouts with known Vulkan representations are
+//! admitted; target execution/writeback remains a separate backend step.
+
+use crate::maxwell_render_state::{
+    MaxwellRenderStateSnapshot, RawColorTargetState,
+};
+use ash::vk;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaxwellColorTargetError {
+    InvalidTargetIndex,
+    MissingRegister(&'static str),
+    InvalidUpperAddress,
+    InvalidAddress,
+    InvalidDimensions,
+    DisabledTarget,
+    UnsupportedFormat(u8),
+    UnsupportedMemoryLayout(u32),
+    UnsupportedBlockGeometry {
+        width_log2: u8,
+        height_log2: u8,
+        depth_log2: u8,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MaxwellColorTargetFormat {
+    pub raw: u8,
+    pub vk_format: vk::Format,
+    pub bytes_per_pixel: u8,
+}
+
+impl MaxwellColorTargetFormat {
+    fn decode(raw: u8) -> Result<Self, MaxwellColorTargetError> {
+        let (vk_format, bytes_per_pixel) = match raw {
+            0xc0 => (vk::Format::R32G32B32A32_SFLOAT, 16),
+            0xc1 => (vk::Format::R32G32B32A32_SINT, 16),
+            0xc2 => (vk::Format::R32G32B32A32_UINT, 16),
+            0xc6 => (vk::Format::R16G16B16A16_UNORM, 8),
+            0xc7 => (vk::Format::R16G16B16A16_SNORM, 8),
+            0xc8 => (vk::Format::R16G16B16A16_SINT, 8),
+            0xc9 => (vk::Format::R16G16B16A16_UINT, 8),
+            0xca => (vk::Format::R16G16B16A16_SFLOAT, 8),
+            0xcb => (vk::Format::R32G32_SFLOAT, 8),
+            0xcc => (vk::Format::R32G32_SINT, 8),
+            0xcd => (vk::Format::R32G32_UINT, 8),
+            0xde => (vk::Format::R16G16_SFLOAT, 4),
+            0xe0 => (vk::Format::B10G11R11_UFLOAT_PACK32, 4),
+            0xe3 => (vk::Format::R32_SINT, 4),
+            0xe4 => (vk::Format::R32_UINT, 4),
+            0xe5 => (vk::Format::R32_SFLOAT, 4),
+            0x47 => (vk::Format::B8G8R8A8_UNORM, 4),
+            0xf2 => (vk::Format::R16_SFLOAT, 2),
+            0xf3 => (vk::Format::R8_UNORM, 1),
+            0xf5 => (vk::Format::R8_SINT, 1),
+            0xf6 => (vk::Format::R8_UINT, 1),
+            other => return Err(MaxwellColorTargetError::UnsupportedFormat(other)),
+        };
+        Ok(Self { raw, vk_format, bytes_per_pixel })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MaxwellColorTargetLayout {
+    BlockLinear {
+        block_height_gobs_log2: u8,
+    },
+    Pitch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MaxwellColorTargetDescriptor {
+    pub index: u8,
+    pub gpu_address: u64,
+    pub width: u32,
+    pub height: u32,
+    pub format: MaxwellColorTargetFormat,
+    pub layout: MaxwellColorTargetLayout,
+    /// Raw third-dimension extent. Its interpretation is selected separately.
+    pub third_dimension: u32,
+    pub third_dimension_is_depth: bool,
+    pub array_pitch_bytes: u32,
+    pub layer_offset: u16,
+    pub raw_memory_layout: u32,
+}
+
+fn require_valid(value: crate::maxwell_render_state::RawMethodValue, name: &'static str)
+    -> Result<u32, MaxwellColorTargetError>
+{
+    if value.valid == 0 {
+        return Err(MaxwellColorTargetError::MissingRegister(name));
+    }
+    Ok(value.raw)
+}
+
+pub fn decode_color_target(
+    snapshot: &MaxwellRenderStateSnapshot,
+    index: usize,
+) -> Result<MaxwellColorTargetDescriptor, MaxwellColorTargetError> {
+    let target: &RawColorTargetState = snapshot.color_targets.get(index)
+        .ok_or(MaxwellColorTargetError::InvalidTargetIndex)?;
+
+    let upper = require_valid(target.address_upper, "address_upper")?;
+    if upper & !0xff != 0 {
+        return Err(MaxwellColorTargetError::InvalidUpperAddress);
+    }
+    let lower = require_valid(target.address_lower, "address_lower")?;
+    let gpu_address = (u64::from(upper & 0xff) << 32) | u64::from(lower);
+    if gpu_address == 0 || gpu_address >= (1u64 << 40) {
+        return Err(MaxwellColorTargetError::InvalidAddress);
+    }
+
+    let width = require_valid(target.width, "width")?;
+    let height = require_valid(target.height, "height")?;
+    if width == 0 || height == 0 {
+        return Err(MaxwellColorTargetError::InvalidDimensions);
+    }
+
+    let format_raw = require_valid(target.format, "format")? & 0xff;
+    if format_raw == 0 {
+        return Err(MaxwellColorTargetError::DisabledTarget);
+    }
+    let format = MaxwellColorTargetFormat::decode(format_raw as u8)?;
+
+    let raw_memory_layout = require_valid(target.memory_layout, "memory_layout")?;
+    let block_width_log2 = (raw_memory_layout & 0xf) as u8;
+    let block_height_log2 = ((raw_memory_layout >> 4) & 0xf) as u8;
+    let block_depth_log2 = ((raw_memory_layout >> 8) & 0xf) as u8;
+    let layout_kind = (raw_memory_layout >> 12) & 1;
+    let third_dimension_is_depth = ((raw_memory_layout >> 16) & 1) != 0;
+    if block_width_log2 > 5 || block_height_log2 > 5 || block_depth_log2 > 5 {
+        return Err(MaxwellColorTargetError::UnsupportedBlockGeometry {
+            width_log2: block_width_log2,
+            height_log2: block_height_log2,
+            depth_log2: block_depth_log2,
+        });
+    }
+    let layout = match layout_kind {
+        0 => {
+            // This backend's first render-target tranche covers one horizontal
+            // GOB and one depth GOB. Wider/deeper blocks need their own address
+            // swizzle implementation, not an assumed linear fallback.
+            if block_width_log2 != 0 || block_depth_log2 != 0 {
+                return Err(MaxwellColorTargetError::UnsupportedBlockGeometry {
+                    width_log2: block_width_log2,
+                    height_log2: block_height_log2,
+                    depth_log2: block_depth_log2,
+                });
+            }
+            MaxwellColorTargetLayout::BlockLinear {
+                block_height_gobs_log2: block_height_log2,
+            }
+        }
+        1 => {
+            if block_width_log2 != 0 || block_height_log2 != 0 || block_depth_log2 != 0 {
+                return Err(MaxwellColorTargetError::UnsupportedBlockGeometry {
+                    width_log2: block_width_log2,
+                    height_log2: block_height_log2,
+                    depth_log2: block_depth_log2,
+                });
+            }
+            MaxwellColorTargetLayout::Pitch
+        }
+        other => return Err(MaxwellColorTargetError::UnsupportedMemoryLayout(other)),
+    };
+
+    Ok(MaxwellColorTargetDescriptor {
+        index: index as u8,
+        gpu_address,
+        width,
+        height,
+        format,
+        layout,
+        third_dimension: require_valid(target.third_dimension, "third_dimension")?,
+        third_dimension_is_depth,
+        array_pitch_bytes: require_valid(target.array_pitch, "array_pitch")?,
+        layer_offset: require_valid(target.layer_offset, "layer_offset")? as u16,
+        raw_memory_layout,
+    })
+}
+
+/// Decode all targets whose format register is present and non-disabled. A
+/// missing format register means that target slot has not been configured.
+pub fn decode_enabled_color_targets(
+    snapshot: &MaxwellRenderStateSnapshot,
+) -> Result<[Option<MaxwellColorTargetDescriptor>; 8], MaxwellColorTargetError> {
+    let mut decoded = [None; 8];
+    for (index, raw) in snapshot.color_targets.iter().enumerate() {
+        if raw.format.valid == 0 || raw.format.raw & 0xff == 0 {
+            continue;
+        }
+        decoded[index] = Some(decode_color_target(snapshot, index)?);
+    }
+    Ok(decoded)
+}
+
+pub fn abi_self_check() -> bool {
+    core::mem::size_of::<MaxwellColorTargetFormat>() == 8
+        && core::mem::size_of::<MaxwellColorTargetDescriptor>() <= 64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maxwell_render_state::RawMethodValue;
+
+    fn value(raw: u32) -> RawMethodValue {
+        RawMethodValue { raw, valid: 1 }
+    }
+
+    fn target_snapshot() -> MaxwellRenderStateSnapshot {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        snapshot.color_targets[0] = RawColorTargetState {
+            address_upper: value(1),
+            address_lower: value(0x2000),
+            width: value(1280),
+            height: value(720),
+            format: value(0xca),
+            memory_layout: value(2 << 4),
+            third_dimension: value(1),
+            array_pitch: value(0),
+            layer_offset: value(0),
+        };
+        snapshot
+    }
+
+    #[test]
+    fn decodes_b197_block_linear_color_target_without_reinterpreting_address() {
+        let decoded = decode_color_target(&target_snapshot(), 0).expect("valid target");
+        assert_eq!(decoded.gpu_address, 0x1_0000_2000);
+        assert_eq!((decoded.width, decoded.height), (1280, 720));
+        assert_eq!(decoded.format.vk_format, vk::Format::R16G16B16A16_SFLOAT);
+        assert_eq!(decoded.format.bytes_per_pixel, 8);
+        assert_eq!(
+            decoded.layout,
+            MaxwellColorTargetLayout::BlockLinear { block_height_gobs_log2: 2 },
+        );
+        assert_eq!(decoded.third_dimension, 1);
+    }
+
+    #[test]
+    fn decodes_pitch_target_and_enabled_slots_only() {
+        let mut snapshot = target_snapshot();
+        snapshot.color_targets[0].format = value(0x47);
+        snapshot.color_targets[0].memory_layout = value(1 << 12);
+        let decoded = decode_color_target(&snapshot, 0).expect("pitch target");
+        assert_eq!(decoded.format.vk_format, vk::Format::B8G8R8A8_UNORM);
+        assert_eq!(decoded.layout, MaxwellColorTargetLayout::Pitch);
+        let enabled = decode_enabled_color_targets(&snapshot).expect("enabled targets");
+        assert!(enabled[0].is_some());
+        assert!(enabled[1].is_none());
+    }
+
+    #[test]
+    fn rejects_incomplete_or_unimplemented_target_state() {
+        let mut snapshot = target_snapshot();
+        snapshot.color_targets[0].height.valid = 0;
+        assert_eq!(
+            decode_color_target(&snapshot, 0),
+            Err(MaxwellColorTargetError::MissingRegister("height")),
+        );
+
+        let mut snapshot = target_snapshot();
+        snapshot.color_targets[0].format = value(0x81);
+        assert_eq!(
+            decode_color_target(&snapshot, 0),
+            Err(MaxwellColorTargetError::UnsupportedFormat(0x81)),
+        );
+
+        let mut snapshot = target_snapshot();
+        snapshot.color_targets[0].memory_layout = value(2);
+        assert!(matches!(
+            decode_color_target(&snapshot, 0),
+            Err(MaxwellColorTargetError::UnsupportedBlockGeometry { .. }),
+        ));
+    }
+
+    #[test]
+    fn rejects_unmapped_indices_and_disabled_targets() {
+        let snapshot = target_snapshot();
+        assert_eq!(
+            decode_color_target(&snapshot, 8),
+            Err(MaxwellColorTargetError::InvalidTargetIndex),
+        );
+        let mut disabled = target_snapshot();
+        disabled.color_targets[0].format = value(0);
+        assert_eq!(
+            decode_color_target(&disabled, 0),
+            Err(MaxwellColorTargetError::DisabledTarget),
+        );
+    }
+}
