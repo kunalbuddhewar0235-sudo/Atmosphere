@@ -931,7 +931,7 @@ impl DiagnosticUiModel {
         match self.selected_tab {
             DiagnosticTab::Dashboard if py >= 395.0 && py <= 465.0 => {
                 if px < 250.0 { DiagnosticUiAction::RunAllTests }
-                else if px < 470.0 { DiagnosticUiAction::ClearLogs }
+                else if px < 470.0 { DiagnosticUiAction::OpenFolderPicker }
                 else { DiagnosticUiAction::None }
             }
             DiagnosticTab::Tests => {
