@@ -328,7 +328,20 @@ impl<'a> RomFsArchive<'a> {
     /// names instead of trusting the RomFS sibling chains.
     pub fn read_directory_path(&self, path: &str) -> Result<Vec<RomFsDirectoryEntry>, RomFsError> {
         let components = Self::path_components(path)?;
-        let directory = self.resolve_directory(&components)?;
+        let directory = if components.is_empty() {
+            self.read_directory(0)?
+        } else {
+            let (name, parent_components) = components.split_last().ok_or(RomFsError::ExpectedDirectory)?;
+            let parent = self.resolve_directory(parent_components)?;
+            let child_directory = self.find_child_directory(&parent, name)?;
+            let child_file = self.find_child_file(&parent, name)?;
+            match (child_directory, child_file) {
+                (Some(directory), None) => directory,
+                (None, Some(_)) => return Err(RomFsError::ExpectedDirectory),
+                (Some(_), Some(_)) => return Err(RomFsError::DuplicateEntryName),
+                (None, None) => return Err(RomFsError::DirectoryNotFound),
+            }
+        };
         let mut entries = Vec::new();
 
         let maximum_directories = usize::try_from(
