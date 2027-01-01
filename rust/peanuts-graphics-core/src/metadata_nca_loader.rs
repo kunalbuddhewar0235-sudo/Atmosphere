@@ -71,9 +71,13 @@ fn candidate_header_summary(
     entry_name: &str,
     metadata: NcaMainHeaderMetadataFfi,
     section_header_hashes_verified: usize,
-) -> NcaCandidateHeaderSummary {
-    NcaCandidateHeaderSummary {
-        entry_name: entry_name.to_owned(),
+) -> Result<NcaCandidateHeaderSummary, MetadataNcaDiscoveryError> {
+    let mut owned_name = String::new();
+    owned_name.try_reserve_exact(entry_name.len())
+        .map_err(|_| MetadataNcaDiscoveryError::CandidateDiagnosticsAllocationFailed)?;
+    owned_name.push_str(entry_name);
+    Ok(NcaCandidateHeaderSummary {
+        entry_name: owned_name,
         format_version: metadata.format_version,
         content_type: metadata.content_type,
         program_id: metadata.program_id,
@@ -81,6 +85,47 @@ fn candidate_header_summary(
         has_rights_id: metadata.has_rights_id != 0,
         section_count: metadata.section_count,
         section_header_hashes_verified,
+    })
+}
+
+impl MetadataNcaDiscoveryError {
+    /// Short, bounded-enough diagnostic text for the Android log's 384-byte
+    /// per-entry limit. Candidate IDs are abbreviated; the complete names
+    /// remain available in the structured error for host-side debugging.
+    pub fn diagnostic_summary(&self) -> String {
+        match self {
+            Self::NoAuthenticatedMetadataNca {
+                candidates_scanned,
+                first_header_error,
+                candidate_headers,
+            } => {
+                let header_error = first_header_error.as_ref()
+                    .map_or_else(|| "none".to_owned(), |error| format!("{error:?}"));
+                let mut summary = format!(
+                    "META_NCA_NOT_FOUND:n={candidates_scanned}:hdr={header_error}"
+                );
+                for candidate in candidate_headers.iter().take(4) {
+                    let content_id_prefix = candidate.entry_name.get(..8).unwrap_or("unknown");
+                    use std::fmt::Write as _;
+                    let _ = write!(
+                        &mut summary,
+                        ";{content_id_prefix}:t{}:v{}:p{:016x}:k{}:fs{}:hv{}",
+                        candidate.content_type,
+                        candidate.format_version,
+                        candidate.program_id,
+                        candidate.proper_key_generation,
+                        candidate.section_count,
+                        candidate.section_header_hashes_verified,
+                    );
+                }
+                if candidate_headers.len() > 4 {
+                    use std::fmt::Write as _;
+                    let _ = write!(&mut summary, ";+{}", candidate_headers.len() - 4);
+                }
+                summary
+            }
+            other => format!("{other:?}"),
+        }
     }
 }
 
@@ -171,7 +216,7 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
             &entry.name,
             metadata,
             section_header_hashes_verified,
-        ));
+        )?);
         if metadata.content_type != NCA_CONTENT_TYPE_META {
             continue;
         }
@@ -293,7 +338,7 @@ fn discover_verified_cnmt_from_xci_package_inner(
             &entry.name,
             metadata,
             section_header_hashes_verified,
-        ));
+        )?);
         if metadata.content_type != NCA_CONTENT_TYPE_META {
             continue;
         }
