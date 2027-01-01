@@ -17,6 +17,11 @@ pub enum MaxwellColorTargetError {
     InvalidUpperAddress,
     InvalidAddress,
     InvalidDimensions,
+    InvalidWidthRegister,
+    InvalidHeightRegister,
+    InvalidFormatRegister,
+    InvalidThirdDimensionRegister,
+    InvalidLayerOffsetRegister,
     DisabledTarget,
     UnsupportedFormat(u8),
     UnsupportedMemoryLayout(u32),
@@ -86,7 +91,7 @@ pub struct MaxwellColorTargetDescriptor {
     /// Raw B197 array-pitch register; its layout-specific unit has not yet
     /// been converted into a byte stride.
     pub raw_array_pitch: u32,
-    pub layer_offset: u32,
+    pub layer_offset: u16,
     pub raw_memory_layout: u32,
 }
 
@@ -116,13 +121,25 @@ pub fn decode_color_target(
         return Err(MaxwellColorTargetError::InvalidAddress);
     }
 
-    let width = require_valid(target.width, "width")?;
-    let height = require_valid(target.height, "height")?;
+    let width_raw = require_valid(target.width, "width")?;
+    let height_raw = require_valid(target.height, "height")?;
+    if width_raw & !0x0fff_ffff != 0 {
+        return Err(MaxwellColorTargetError::InvalidWidthRegister);
+    }
+    if height_raw & !0x0001_ffff != 0 {
+        return Err(MaxwellColorTargetError::InvalidHeightRegister);
+    }
+    let width = width_raw;
+    let height = height_raw;
     if width == 0 || height == 0 {
         return Err(MaxwellColorTargetError::InvalidDimensions);
     }
 
-    let format_raw = require_valid(target.format, "format")? & 0xff;
+    let format_register = require_valid(target.format, "format")?;
+    if format_register & !0xff != 0 {
+        return Err(MaxwellColorTargetError::InvalidFormatRegister);
+    }
+    let format_raw = format_register;
     if format_raw == 0 {
         return Err(MaxwellColorTargetError::DisabledTarget);
     }
@@ -175,6 +192,15 @@ pub fn decode_color_target(
         other => return Err(MaxwellColorTargetError::UnsupportedMemoryLayout(other)),
     };
 
+    let third_dimension = require_valid(target.third_dimension, "third_dimension")?;
+    if third_dimension & !0x0fff_ffff != 0 {
+        return Err(MaxwellColorTargetError::InvalidThirdDimensionRegister);
+    }
+    let layer_offset = require_valid(target.layer_offset, "layer_offset")?;
+    if layer_offset & !0xffff != 0 {
+        return Err(MaxwellColorTargetError::InvalidLayerOffsetRegister);
+    }
+
     Ok(MaxwellColorTargetDescriptor {
         index: index as u8,
         gpu_address,
@@ -182,10 +208,10 @@ pub fn decode_color_target(
         height,
         format,
         layout,
-        third_dimension: require_valid(target.third_dimension, "third_dimension")?,
+        third_dimension,
         third_dimension_is_depth,
         raw_array_pitch: require_valid(target.array_pitch, "array_pitch")?,
-        layer_offset: require_valid(target.layer_offset, "layer_offset")?,
+        layer_offset: layer_offset as u16,
         raw_memory_layout,
     })
 }
@@ -284,6 +310,44 @@ mod tests {
             decode_color_target(&snapshot, 0),
             Err(MaxwellColorTargetError::UnsupportedBlockGeometry { .. }),
         ));
+    }
+
+    #[test]
+    fn rejects_reserved_bits_in_target_registers() {
+        let mut snapshot = target_snapshot();
+        snapshot.color_targets[0].width = value((1 << 28) | 1280);
+        assert_eq!(
+            decode_color_target(&snapshot, 0),
+            Err(MaxwellColorTargetError::InvalidWidthRegister),
+        );
+
+        let mut snapshot = target_snapshot();
+        snapshot.color_targets[0].height = value((1 << 17) | 720);
+        assert_eq!(
+            decode_color_target(&snapshot, 0),
+            Err(MaxwellColorTargetError::InvalidHeightRegister),
+        );
+
+        let mut snapshot = target_snapshot();
+        snapshot.color_targets[0].format = value((1 << 8) | 0xca);
+        assert_eq!(
+            decode_color_target(&snapshot, 0),
+            Err(MaxwellColorTargetError::InvalidFormatRegister),
+        );
+
+        let mut snapshot = target_snapshot();
+        snapshot.color_targets[0].third_dimension = value(1 << 28);
+        assert_eq!(
+            decode_color_target(&snapshot, 0),
+            Err(MaxwellColorTargetError::InvalidThirdDimensionRegister),
+        );
+
+        let mut snapshot = target_snapshot();
+        snapshot.color_targets[0].layer_offset = value(1 << 16);
+        assert_eq!(
+            decode_color_target(&snapshot, 0),
+            Err(MaxwellColorTargetError::InvalidLayerOffsetRegister),
+        );
     }
 
     #[test]
