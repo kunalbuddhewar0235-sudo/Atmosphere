@@ -3257,6 +3257,7 @@ mod tests {
                 sampler_index: 9,
                 descriptor_binding: 68,
             }],
+            has_secondary_fragment_output: false,
         }
     }
 
@@ -3412,6 +3413,7 @@ mod tests {
             vertex_inputs: HashMap::new(),
             constant_buffers: HashMap::from([(1, 48), (19, 80)]),
             texture_bindings: Vec::new(),
+            has_secondary_fragment_output: false,
         };
         let native_buffers = [
             NativeGpuBufferBinding::from_native_parts(
@@ -3493,6 +3495,7 @@ mod tests {
             vertex_inputs: HashMap::new(),
             constant_buffers: HashMap::from([(1, 48)]),
             texture_bindings: Vec::new(),
+            has_secondary_fragment_output: false,
         };
         let native = NativeGpuBufferBinding::from_native_parts(
             GpuAllocationIdentity {
