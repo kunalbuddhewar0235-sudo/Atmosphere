@@ -3502,6 +3502,66 @@ mod tests {
     }
 
     #[test]
+    fn managed_process_runtime_is_charged_to_system_core_until_teardown() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let runtime_bytes = core::mem::size_of::<ManagedGuestProcess>() as u64;
+        assert!(runtime_bytes > 0);
+        assert!(runtime_bytes < plan.system_core_bytes);
+
+        let memory = GuestMemory::new_with_pools(
+            (PAGE_SIZE * 4) as u64,
+            pools.clone(),
+        ).unwrap();
+        let coordinator = GuestProcessSessionCoordinator::new();
+        let mut coordinator = coordinator;
+        let _token = coordinator.create_process(memory).unwrap();
+        assert_eq!(pools.snapshot().system_core_used_bytes, runtime_bytes);
+
+        drop(coordinator);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
+    #[test]
+    fn process_creation_fails_cleanly_when_system_core_cannot_reserve_runtime_metadata() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES, SYSTEM_CORE_DISCIPLINE_BYTES,
+        };
+
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let runtime_bytes = core::mem::size_of::<ManagedGuestProcess>() as u64;
+        let filler_bytes = SYSTEM_CORE_DISCIPLINE_BYTES - runtime_bytes + 1;
+        let filler = pools.reserve_system_core(filler_bytes).unwrap();
+
+        let memory = GuestMemory::new_with_pools(
+            (PAGE_SIZE * 4) as u64,
+            pools.clone(),
+        ).unwrap();
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        assert!(matches!(
+            coordinator.create_process(memory),
+            Err(GuestProcessCoordinatorError::OutOfResource),
+        ));
+        assert_eq!(pools.snapshot().system_core_used_bytes, filler_bytes);
+
+        drop(filler);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
+    #[test]
     fn coordinator_reports_a_stable_abi_surface() {
         assert!(GuestProcessSessionCoordinator::abi_self_check());
     }
