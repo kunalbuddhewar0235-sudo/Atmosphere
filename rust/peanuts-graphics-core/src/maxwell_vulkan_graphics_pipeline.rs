@@ -760,6 +760,21 @@ pub fn validate_fragment_output_targets(
     Ok(())
 }
 
+/// The Android presenter currently owns only a swapchain framebuffer. It
+/// cannot treat a captured guest GPU virtual address as that framebuffer:
+/// proper guest VkImage allocation/import and memory writeback are not wired.
+/// Keep this validation independent so it can be exercised without a VkDevice.
+pub fn validate_guest_render_target_binding(
+    snapshot: &MaxwellRenderStateSnapshot,
+) -> Result<(), VulkanGraphicsExecutorError> {
+    let targets = decode_enabled_color_targets(snapshot)
+        .map_err(|_| VulkanGraphicsExecutorError::InvalidGuestRenderTarget)?;
+    if targets.iter().any(Option::is_some) {
+        return Err(VulkanGraphicsExecutorError::GuestRenderTargetNotBound);
+    }
+    Ok(())
+}
+
 /// One compile-time-known bindless TIC reference used by TLD.B.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GuestTextureDescriptorBinding {
@@ -2393,16 +2408,11 @@ impl VulkanGraphicsDrawExecutor {
         let staging_handle = self.upload_buffer.buffer;
         for (draw_index, draw) in batch.draws.iter().enumerate() {
             let guest_pair = draw.guest_shaders.as_deref().or(default_guest_shaders);
-            let guest_targets = decode_enabled_color_targets(&draw.render_state_snapshot)
-                .map_err(|_| VulkanGraphicsExecutorError::InvalidGuestRenderTarget)?;
-            if guest_targets.iter().any(Option::is_some) {
-                // The presenter currently records into the Android swapchain
-                // framebuffer. It does not import the guest target's GPU VA,
-                // allocate the corresponding guest VkImage, or write the
-                // resolved pixels back to Horizon memory. Reject configured
-                // guest targets until that resource path is connected.
-                return Err(VulkanGraphicsExecutorError::GuestRenderTargetNotBound);
-            }
+            // The presenter currently records into the Android swapchain
+            // framebuffer. It does not import the guest target's GPU VA,
+            // allocate the corresponding guest VkImage, or write the
+            // resolved pixels back to Horizon memory.
+            validate_guest_render_target_binding(&draw.render_state_snapshot)?;
             let draw_native_textures = if let Some(groups) = native_textures_per_draw {
                 Some(groups[draw_index].as_slice())
             } else {
@@ -2742,6 +2752,40 @@ mod tests {
         assert_eq!(
             validate_fragment_output_targets(&outputs, false),
             Err(Gm20bShaderCompileError::UnsupportedColorTargetOutput(3)),
+        );
+    }
+
+    #[test]
+    fn rejects_guest_color_targets_until_guest_image_writeback_is_connected() {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        assert_eq!(validate_guest_render_target_binding(&snapshot), Ok(()));
+
+        let valid = |raw| crate::maxwell_render_state::RawMethodValue { raw, valid: 1 };
+        snapshot.color_targets[0] = crate::maxwell_render_state::RawColorTargetState {
+            address_upper: valid(1),
+            address_lower: valid(0x2000),
+            width: valid(1280),
+            height: valid(720),
+            format: valid(0xca),
+            memory_layout: valid(2 << 4),
+            third_dimension: valid(1),
+            array_pitch: valid(0),
+            layer_offset: valid(0),
+        };
+        assert_eq!(
+            validate_guest_render_target_binding(&snapshot),
+            Err(VulkanGraphicsExecutorError::GuestRenderTargetNotBound),
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_guest_color_target_descriptors() {
+        let mut snapshot = MaxwellRenderStateSnapshot::default();
+        snapshot.color_targets[2].format =
+            crate::maxwell_render_state::RawMethodValue { raw: 0xca, valid: 1 };
+        assert_eq!(
+            validate_guest_render_target_binding(&snapshot),
+            Err(VulkanGraphicsExecutorError::InvalidGuestRenderTarget),
         );
     }
 
