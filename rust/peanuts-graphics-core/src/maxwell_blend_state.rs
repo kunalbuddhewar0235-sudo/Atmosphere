@@ -15,6 +15,8 @@ pub enum MaxwellBlendStateError {
     MissingRegister(&'static str),
     InvalidSeparateAlpha(u32),
     InvalidColorWriteMask(u32),
+    InvalidBlendStatePerTargetMode(u32),
+    SharedBlendStateModeUnsupported,
     UnsupportedBlendOperation { field: &'static str, raw: u32 },
     UnsupportedBlendFactor { field: &'static str, raw: u32 },
     IllegalBlendFactorUse { field: &'static str, raw: u32 },
@@ -262,6 +264,20 @@ pub fn decode_guest_blend_attachment(
         disabled.write_mask = write_mask;
         return Ok(disabled);
     }
+
+    // The global B197 mode bit chooses the independent per-target register
+    // bank at 0x1e00+ versus the shared legacy blend registers at 0x1340+.
+    // Until the shared-register bank is translated, do not interpret it as
+    // per-target state or silently render with unrelated defaults.
+    if snapshot.blend_state_per_target.valid == 0 {
+        return Err(MaxwellBlendStateError::MissingRegister("blend_state_per_target"));
+    }
+    match snapshot.blend_state_per_target.raw {
+        0 => return Err(MaxwellBlendStateError::SharedBlendStateModeUnsupported),
+        1 => {}
+        raw => return Err(MaxwellBlendStateError::InvalidBlendStatePerTargetMode(raw)),
+    }
+
     decode_enabled_target(target, write_mask)
 }
 
@@ -282,6 +298,7 @@ mod tests {
 
     fn rgba8_blending_snapshot() -> MaxwellRenderStateSnapshot {
         let mut snapshot = MaxwellRenderStateSnapshot::default();
+        snapshot.blend_state_per_target = value(1);
         snapshot.blend_targets[0] = RawBlendTargetState {
             enable: value(1),
             separate_alpha: value(1),
@@ -388,6 +405,28 @@ mod tests {
                 field: "alpha_operation",
                 raw: 0xdead,
             }),
+        );
+    }
+
+    #[test]
+    fn rejects_shared_blend_register_mode_until_global_bank_is_decoded() {
+        let mut snapshot = rgba8_blending_snapshot();
+        snapshot.blend_state_per_target = value(0);
+        assert_eq!(
+            decode_guest_blend_attachment(&snapshot),
+            Err(MaxwellBlendStateError::SharedBlendStateModeUnsupported),
+        );
+
+        snapshot.blend_state_per_target.valid = 0;
+        assert_eq!(
+            decode_guest_blend_attachment(&snapshot),
+            Err(MaxwellBlendStateError::MissingRegister("blend_state_per_target")),
+        );
+
+        snapshot.blend_state_per_target = value(2);
+        assert_eq!(
+            decode_guest_blend_attachment(&snapshot),
+            Err(MaxwellBlendStateError::InvalidBlendStatePerTargetMode(2)),
         );
     }
 
