@@ -162,9 +162,11 @@ fn load_verified_cnmt_from_pfs0_archive(
     }
 
     verify_cnmt_digest(&bytes).map_err(VerifiedCnmtLoadError::Digest)?;
+    // Preserve the structural parser's established error precedence before
+    // interpreting any known type-specific extended header.
+    let mut parsed: ParsedCnmt = parse_cnmt(&bytes).map_err(VerifiedCnmtLoadError::Parse)?;
     let extended_metadata = parse_cnmt_extended_metadata(&bytes)
         .map_err(VerifiedCnmtLoadError::ExtendedHeader)?;
-    let mut parsed: ParsedCnmt = parse_cnmt(&bytes).map_err(VerifiedCnmtLoadError::Parse)?;
     parsed.summary.trailing_digest_verified = 1;
 
     Ok(VerifiedCnmt {
@@ -220,15 +222,20 @@ mod tests {
     }
 
     fn make_cnmt() -> Vec<u8> {
-        let mut bytes = vec![0u8; CNMT_HEADER_SIZE + CNMT_CONTENT_RECORD_SIZE + CNMT_DIGEST_SIZE];
+        let mut bytes = vec![0u8; CNMT_HEADER_SIZE + 0x10 + CNMT_CONTENT_RECORD_SIZE + CNMT_DIGEST_SIZE];
         put64(&mut bytes, 0, 0x0100_abcd_1234_0000);
         put32(&mut bytes, 8, 42);
         bytes[0x0c] = 0x80;
         bytes[0x0d] = 1;
+        put16(&mut bytes, 0x0e, 0x10);
         put16(&mut bytes, 0x10, 1);
         put16(&mut bytes, 0x12, 0);
+        // ApplicationMetaExtendedHeader: patch_id + required system/application version.
+        put64(&mut bytes, CNMT_HEADER_SIZE, 0);
+        put32(&mut bytes, CNMT_HEADER_SIZE + 8, 0);
+        put32(&mut bytes, CNMT_HEADER_SIZE + 12, 0);
 
-        let record = CNMT_HEADER_SIZE;
+        let record = CNMT_HEADER_SIZE + 0x10;
         for index in 0..32 {
             bytes[record + index] = (index + 1) as u8;
         }
