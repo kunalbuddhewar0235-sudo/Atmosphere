@@ -1494,7 +1494,7 @@ impl AuthenticatedTitleRuntime {
         add_on_backends.try_reserve_exact(resolved.add_ons.len())
             .map_err(|_| AuthenticatedTitleRuntimeError::Memory(MemoryError::AllocationFailure))?;
         for add_on in &resolved.add_ons {
-            add_on_indices.push(add_on_content_index(resolved.application_id, add_on.title_id)?);
+            let add_on_index = add_on_content_index(resolved.application_id, add_on.title_id)?;
             let add_on_source = retained_add_ons.get(add_on.package_index)
                 .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?;
             let add_on_cnmt = discover_verified_cnmt_from_package_source(
@@ -1513,6 +1513,10 @@ impl AuthenticatedTitleRuntime {
                         base_content_id: content_id, update_content_id: None, prod_keys,
                         title_keys: retained_title_keys.clone(), filesystem_index,
                     });
+                // Only advertise an index after its authenticated RomFS
+                // backend exists; otherwise a game could list DLC that FSP
+                // cannot actually open.
+                add_on_indices.push(add_on_index);
                 add_on_backends.push((add_on.title_id, backend));
             }
         }

@@ -5972,6 +5972,12 @@ impl GuestIpcRuntime {
                 }
                 (application_id, 0usize, 0usize)
             }
+            9 => {
+                if !payload.is_empty() || request.receive_count != 0 {
+                    return Err(HorizonIpcError::InvalidMessage);
+                }
+                (application_id, 0usize, 0usize)
+            }
             _ => {
                 *result = RESULT_NOT_SUPPORTED;
                 return Ok(());
@@ -6028,6 +6034,10 @@ impl GuestIpcRuntime {
                 if !self.aoc_add_on_content_indices.contains(&index) {
                     *result = RESULT_APPLICATION_RECORD_NOT_FOUND;
                 }
+            }
+            9 => {
+                write_u64(body, 0, 0);
+                *body_len = 8;
             }
             8 | 10 => {
                 let read_handle = if let Some((_, read_handle)) = self.aoc_change_event {
@@ -14801,8 +14811,12 @@ mod fsp_ipc_tests {
         let mut backend = FspMemoryBackend::new();
         backend.insert_file("dlc.bin", Arc::<[u8]>::from(&b"dlc"[..])).unwrap();
         let backend: Arc<dyn FspReadOnlyBackend> = Arc::new(backend);
-        ipc.mount_add_on_content_filesystems(application_id, vec![2, 1],
-            vec![(application_id + 0x1001, backend)]).unwrap();
+        let mut second_backend = FspMemoryBackend::new();
+        second_backend.insert_file("dlc2.bin", Arc::<[u8]>::from(&b"dlc2"[..])).unwrap();
+        ipc.mount_add_on_content_filesystems(application_id, vec![2, 1], vec![
+            (application_id + 0x1001, backend),
+            (application_id + 0x1002, Arc::new(second_backend) as Arc<dyn FspReadOnlyBackend>),
+        ]).unwrap();
         let mut process = process_with_memory();
         let mut sync_runtime = GuestSyncRuntime::new();
         let mut req = empty_request();
@@ -14812,6 +14826,48 @@ mod fsp_ipc_tests {
         let mut body_len = 0usize;
         let mut handle = None;
         let mut result = RESULT_SUCCESS;
+
+        let by_application_request = empty_request();
+        ipc.dispatch_aoc_cmif(
+            &mut process, &by_application_request, &mut sync_runtime, 0,
+            &application_id.to_le_bytes(), &mut body, &mut body_len, &mut handle, &mut result,
+        ).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        assert_eq!(read_u32(&body, 0), Some(2));
+
+        let mut by_application_list_request = empty_request();
+        by_application_list_request.receive_count = 1;
+        by_application_list_request.receive_buffers[0] =
+            GuestIpcMappedBuffer { address: 0x10_100, size: 8 };
+        let mut by_application_list_payload = [0u8; 16];
+        write_u32(&mut by_application_list_payload, 0, 0);
+        write_u32(&mut by_application_list_payload, 4, 8);
+        write_u64(&mut by_application_list_payload, 8, application_id);
+        ipc.dispatch_aoc_cmif(
+            &mut process, &by_application_list_request, &mut sync_runtime, 1,
+            &by_application_list_payload, &mut body, &mut body_len, &mut handle, &mut result,
+        ).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        assert_eq!(read_u32(&body, 0), Some(2));
+        let by_application_list = read_memory(&process, 0x10_100, 8);
+        assert_eq!(read_u32(&by_application_list, 0), Some(1));
+        assert_eq!(read_u32(&by_application_list, 4), Some(2));
+
+        ipc.dispatch_aoc_cmif(
+            &mut process, &by_application_request, &mut sync_runtime, 4,
+            &application_id.to_le_bytes(), &mut body, &mut body_len, &mut handle, &mut result,
+        ).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        assert_eq!(read_u64(&body, 0), Some(application_id + 0x1000));
+
+        ipc.dispatch_aoc_cmif(
+            &mut process, &by_application_request, &mut sync_runtime, 9,
+            &[], &mut body, &mut body_len, &mut handle, &mut result,
+        ).unwrap();
+        assert_eq!(result, RESULT_SUCCESS);
+        assert_eq!(body_len, 8);
+        assert_eq!(read_u64(&body, 0), Some(0));
+
         ipc.dispatch_aoc_cmif(&mut process, &req, &mut sync_runtime, 2, &application_id.to_le_bytes(),
             &mut body, &mut body_len, &mut handle, &mut result).unwrap();
         assert_eq!(result, RESULT_SUCCESS);
