@@ -947,10 +947,14 @@ fn open_authenticated_romfs_file_from_pfs0(
         .map_err(|error| AuthenticatedTitleRuntimeError::NcaFilesystem(
             NcaFilesystemOpenError::RomFs(error),
         ))?;
+    let file_offset = file.data_offset();
+    let file_size = file.file_size();
+    drop(file);
+    drop(archive);
     Ok(std::sync::Arc::new(AuthenticatedRomFsFileHandle {
         backing,
-        file_offset: file.data_offset(),
-        file_size: file.file_size(),
+        file_offset,
+        file_size,
     }))
 }
 
