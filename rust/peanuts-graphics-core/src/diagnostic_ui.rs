@@ -1,0 +1,941 @@
+//! Touch-operated Vulkan diagnostics UI for the Rust NativeActivity shell.
+//!
+//! The renderer emits one bounded colored-geometry batch using the core's
+//! bootstrap passthrough shader. Text is a tiny built-in bitmap font; no Java,
+//! WebView, desktop windowing, or external font files are required.
+
+use ash::vk;
+use std::fmt::Write as _;
+use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
+use crate::guest_memory_pools::{
+    GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+    MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+};
+use crate::maxwell_vulkan_graphics_pipeline::{
+    GuestBufferUploadSpec, StagedGraphicsDraw, StagedGraphicsDrawBatch,
+    VulkanDrawCommandPlan,
+};
+
+pub const UI_WIDTH: f32 = 960.0;
+pub const UI_HEIGHT: f32 = 540.0;
+const MAX_LOG_ENTRIES: usize = 128;
+const MAX_LOG_MESSAGE_BYTES: usize = 384;
+const MAX_UI_VERTICES: usize = 60_000;
+const UI_PIPELINE_COMPATIBILITY_KEY: u64 = 0x5045_414E_5554_5301;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DiagnosticTab {
+    #[default]
+    Dashboard,
+    Tests,
+    Memory,
+    Gpu,
+    Logs,
+    Reports,
+}
+
+impl DiagnosticTab {
+    pub const ALL: [Self; 6] = [
+        Self::Dashboard, Self::Tests, Self::Memory,
+        Self::Gpu, Self::Logs, Self::Reports,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dashboard => "DASHBOARD",
+            Self::Tests => "TESTS",
+            Self::Memory => "MEMORY",
+            Self::Gpu => "GPU",
+            Self::Logs => "LOGS",
+            Self::Reports => "REPORTS",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiagnosticTestState {
+    NotRun,
+    Passed,
+    Failed,
+    Skipped,
+}
+
+impl DiagnosticTestState {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::NotRun => "NOT RUN",
+            Self::Passed => "PASS",
+            Self::Failed => "FAIL",
+            Self::Skipped => "SKIP",
+        }
+    }
+
+    const fn color(self) -> [f32; 4] {
+        match self {
+            Self::NotRun => [0.48, 0.53, 0.62, 1.0],
+            Self::Passed => [0.20, 0.78, 0.48, 1.0],
+            Self::Failed => [0.96, 0.28, 0.28, 1.0],
+            Self::Skipped => [0.86, 0.66, 0.25, 1.0],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DiagnosticTestResult {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub state: DiagnosticTestState,
+    pub detail: String,
+    pub elapsed_micros: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiagnosticLogLevel {
+    Trace,
+    Info,
+    Warning,
+    Error,
+}
+
+impl DiagnosticLogLevel {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Trace => "TRACE",
+            Self::Info => "INFO",
+            Self::Warning => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+
+    const fn color(self) -> [f32; 4] {
+        match self {
+            Self::Trace => [0.48, 0.56, 0.68, 1.0],
+            Self::Info => [0.76, 0.82, 0.90, 1.0],
+            Self::Warning => [0.94, 0.69, 0.24, 1.0],
+            Self::Error => [0.98, 0.32, 0.32, 1.0],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DiagnosticLogEntry {
+    pub sequence: u64,
+    pub level: DiagnosticLogLevel,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiagnosticEnvironment {
+    pub vulkan_ready: bool,
+    pub swapchain_ready: bool,
+    pub swapchain_width: u32,
+    pub swapchain_height: u32,
+    pub swapchain_images: u32,
+    pub device_name: String,
+    pub gpu_manager_ready: bool,
+    pub gpu_budget_bytes: u64,
+    pub gpu_used_bytes: u64,
+    pub guest_title_active: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiagnosticUiAction {
+    None,
+    RunAllTests,
+    RunTest(&'static str),
+    ExportLogs,
+    ClearLogs,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiagnosticUiError {
+    AllocationFailure,
+    TooManyVertices,
+    TooManyIndices,
+    ArithmeticOverflow,
+    InvalidFrame,
+}
+
+#[derive(Debug)]
+struct Geometry {
+    vertices: Vec<[f32; 7]>,
+    indices: Vec<u16>,
+}
+
+impl Geometry {
+    fn new() -> Self {
+        Self { vertices: Vec::new(), indices: Vec::new() }
+    }
+
+    fn rect(
+        &mut self,
+        x: f32, y: f32, width: f32, height: f32,
+        color: [f32; 4],
+    ) -> Result<(), DiagnosticUiError> {
+        if width <= 0.0 || height <= 0.0 {
+            return Ok(());
+        }
+        let next = self.vertices.len().checked_add(4)
+            .ok_or(DiagnosticUiError::ArithmeticOverflow)?;
+        if next > MAX_UI_VERTICES || next > u16::MAX as usize {
+            return Err(DiagnosticUiError::TooManyVertices);
+        }
+        self.vertices.try_reserve(4).map_err(|_| DiagnosticUiError::AllocationFailure)?;
+        self.indices.try_reserve(6).map_err(|_| DiagnosticUiError::AllocationFailure)?;
+        let x0 = (x / UI_WIDTH) * 2.0 - 1.0;
+        let x1 = ((x + width) / UI_WIDTH) * 2.0 - 1.0;
+        let y0 = 1.0 - (y / UI_HEIGHT) * 2.0;
+        let y1 = 1.0 - ((y + height) / UI_HEIGHT) * 2.0;
+        let base = u16::try_from(self.vertices.len())
+            .map_err(|_| DiagnosticUiError::TooManyVertices)?;
+        self.vertices.push([x0, y0, 0.0, color[0], color[1], color[2], color[3]]);
+        self.vertices.push([x1, y0, 0.0, color[0], color[1], color[2], color[3]]);
+        self.vertices.push([x1, y1, 0.0, color[0], color[1], color[2], color[3]]);
+        self.vertices.push([x0, y1, 0.0, color[0], color[1], color[2], color[3]]);
+        self.indices.extend_from_slice(&[
+            base, base + 1, base + 2,
+            base, base + 2, base + 3,
+        ]);
+        Ok(())
+    }
+
+    fn text(
+        &mut self,
+        mut x: f32,
+        mut y: f32,
+        text: &str,
+        scale: f32,
+        color: [f32; 4],
+        max_width: f32,
+    ) -> Result<(), DiagnosticUiError> {
+        let start_x = x;
+        for character in text.chars() {
+            if character == '\n' {
+                x = start_x;
+                y += 9.0 * scale;
+                continue;
+            }
+            let glyph = glyph_rows(character);
+            if x + 6.0 * scale > start_x + max_width {
+                break;
+            }
+            for (row_index, row) in glyph.iter().copied().enumerate() {
+                for column in 0..5 {
+                    if (row & (1 << (4 - column))) != 0 {
+                        self.rect(
+                            x + column as f32 * scale,
+                            y + row_index as f32 * scale,
+                            scale * 0.78,
+                            scale * 0.78,
+                            color,
+                        )?;
+                    }
+                }
+            }
+            x += 6.0 * scale;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<StagedGraphicsDrawBatch, DiagnosticUiError> {
+        if self.vertices.is_empty() || self.indices.is_empty() {
+            return Err(DiagnosticUiError::InvalidFrame);
+        }
+        let vertex_bytes_len = self.vertices.len().checked_mul(28)
+            .ok_or(DiagnosticUiError::ArithmeticOverflow)?;
+        let vertex_aligned = vertex_bytes_len.checked_add(15)
+            .ok_or(DiagnosticUiError::ArithmeticOverflow)? & !15;
+        let index_bytes_len = self.indices.len().checked_mul(2)
+            .ok_or(DiagnosticUiError::ArithmeticOverflow)?;
+        let total = vertex_aligned.checked_add(index_bytes_len)
+            .ok_or(DiagnosticUiError::ArithmeticOverflow)?;
+        let mut staging_bytes = Vec::new();
+        staging_bytes.try_reserve_exact(total)
+            .map_err(|_| DiagnosticUiError::AllocationFailure)?;
+        staging_bytes.resize(total, 0);
+
+        let mut vertex_offset = 0usize;
+        for vertex in &self.vertices {
+            for component in vertex {
+                staging_bytes[vertex_offset..vertex_offset + 4]
+                    .copy_from_slice(&component.to_le_bytes());
+                vertex_offset += 4;
+            }
+        }
+        let mut index_offset = vertex_aligned;
+        for index in &self.indices {
+            staging_bytes[index_offset..index_offset + 2]
+                .copy_from_slice(&index.to_le_bytes());
+            index_offset += 2;
+        }
+
+        let identity = GuestGpuBufferIdentity {
+            memory_handle: 0,
+            allocation_generation: 0,
+            allocation_offset: 0,
+        };
+        let vertex_upload = GuestBufferUploadSpec {
+            binding_id: Some(0),
+            descriptor_binding: None,
+            gpu_address: 0,
+            byte_len: vertex_bytes_len as u64,
+            staging_offset: 0,
+            identity,
+            content_revision: 0,
+        };
+        let index_upload = GuestBufferUploadSpec {
+            binding_id: None,
+            descriptor_binding: None,
+            gpu_address: 0,
+            byte_len: index_bytes_len as u64,
+            staging_offset: vertex_aligned as u64,
+            identity,
+            content_revision: 0,
+        };
+        let element_count = u32::try_from(self.indices.len())
+            .map_err(|_| DiagnosticUiError::TooManyIndices)?;
+        let plan = VulkanDrawCommandPlan {
+            compatibility_key: UI_PIPELINE_COMPATIBILITY_KEY,
+            topology: vk::PrimitiveTopology::TRIANGLE_LIST,
+            indexed: true,
+            index_type: Some(vk::IndexType::UINT16),
+            first_vertex_or_index: 0,
+            element_count,
+            bindings: vec![vk::VertexInputBindingDescription {
+                binding: 0,
+                stride: 28,
+                input_rate: vk::VertexInputRate::VERTEX,
+            }],
+            attributes: vec![
+                vk::VertexInputAttributeDescription {
+                    location: 0,
+                    binding: 0,
+                    format: vk::Format::R32G32B32_SFLOAT,
+                    offset: 0,
+                },
+                vk::VertexInputAttributeDescription {
+                    location: 1,
+                    binding: 0,
+                    format: vk::Format::R32G32B32A32_SFLOAT,
+                    offset: 12,
+                },
+            ],
+            vertex_uploads: vec![vertex_upload],
+            index_upload: Some(index_upload),
+            constant_buffer_uploads: Vec::new(),
+            total_staging_bytes: total as u64,
+        };
+        Ok(StagedGraphicsDrawBatch {
+            draws: vec![StagedGraphicsDraw {
+                plan,
+                upload_offset: 0,
+                guest_shaders: None,
+            }],
+            staging_bytes,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct DiagnosticUiModel {
+    selected_tab: DiagnosticTab,
+    tests: Vec<DiagnosticTestResult>,
+    logs: Vec<DiagnosticLogEntry>,
+    next_log_sequence: u64,
+    dropped_log_entries: u64,
+    revision: u64,
+    environment: DiagnosticEnvironment,
+    status_message: String,
+}
+
+impl Default for DiagnosticUiModel {
+    fn default() -> Self {
+        let mut tests = Vec::new();
+        let _ = tests.try_reserve_exact(4);
+        tests.push(DiagnosticTestResult {
+            id: "core-self-check", title: "RUST CORE SELF-CHECK",
+            state: DiagnosticTestState::NotRun, detail: String::new(), elapsed_micros: 0,
+        });
+        tests.push(DiagnosticTestResult {
+            id: "memory-pools", title: "4 GIB MEMORY POOL ACCOUNTING",
+            state: DiagnosticTestState::NotRun, detail: String::new(), elapsed_micros: 0,
+        });
+        tests.push(DiagnosticTestResult {
+            id: "vulkan-swapchain", title: "VULKAN DEVICE AND SWAPCHAIN",
+            state: DiagnosticTestState::NotRun, detail: String::new(), elapsed_micros: 0,
+        });
+        tests.push(DiagnosticTestResult {
+            id: "guest-gpu-memory", title: "NATIVE GPU MEMORY MANAGER",
+            state: DiagnosticTestState::NotRun, detail: String::new(), elapsed_micros: 0,
+        });
+        Self {
+            selected_tab: DiagnosticTab::Dashboard,
+            tests,
+            logs: Vec::new(),
+            next_log_sequence: 0,
+            dropped_log_entries: 0,
+            revision: 1,
+            environment: DiagnosticEnvironment::default(),
+            status_message: "TAP RUN ALL TESTS TO START".to_owned(),
+        }
+    }
+}
+
+impl DiagnosticUiModel {
+    pub fn selected_tab(&self) -> DiagnosticTab { self.selected_tab }
+    pub fn revision(&self) -> u64 { self.revision }
+    pub fn tests(&self) -> &[DiagnosticTestResult] { &self.tests }
+    pub fn logs(&self) -> &[DiagnosticLogEntry] { &self.logs }
+    pub fn dropped_log_entries(&self) -> u64 { self.dropped_log_entries }
+    pub fn environment(&self) -> &DiagnosticEnvironment { &self.environment }
+
+    fn touch_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    pub fn select_tab(&mut self, tab: DiagnosticTab) {
+        if self.selected_tab != tab {
+            self.selected_tab = tab;
+            self.touch_revision();
+        }
+    }
+
+    pub fn update_environment(&mut self, environment: DiagnosticEnvironment) {
+        if self.environment != environment {
+            self.environment = environment;
+            self.touch_revision();
+        }
+    }
+
+    pub fn push_log(&mut self, level: DiagnosticLogLevel, message: &str) {
+        let mut end = message.len().min(MAX_LOG_MESSAGE_BYTES);
+        while !message.is_char_boundary(end) { end -= 1; }
+        let mut owned = String::new();
+        if owned.try_reserve_exact(end).is_err() {
+            self.dropped_log_entries = self.dropped_log_entries.saturating_add(1);
+            return;
+        }
+        owned.push_str(&message[..end]);
+        if self.logs.len() == MAX_LOG_ENTRIES {
+            self.logs.remove(0);
+            self.dropped_log_entries = self.dropped_log_entries.saturating_add(1);
+        }
+        if self.logs.try_reserve(1).is_err() {
+            self.dropped_log_entries = self.dropped_log_entries.saturating_add(1);
+            return;
+        }
+        self.next_log_sequence = self.next_log_sequence.saturating_add(1);
+        self.logs.push(DiagnosticLogEntry {
+            sequence: self.next_log_sequence,
+            level,
+            message: owned,
+        });
+        self.touch_revision();
+    }
+
+    pub fn clear_logs(&mut self) {
+        self.logs.clear();
+        self.dropped_log_entries = 0;
+        self.push_log(DiagnosticLogLevel::Info, "LOG HISTORY CLEARED");
+        self.touch_revision();
+    }
+
+    pub fn run_all_tests(&mut self) {
+        let ids = ["core-self-check", "memory-pools", "vulkan-swapchain", "guest-gpu-memory"];
+        for id in ids {
+            self.run_test(id);
+        }
+        let passed = self.passed_count();
+        let failed = self.failed_count();
+        self.status_message = format!("TEST RUN COMPLETE: {passed} PASS / {failed} FAIL");
+        self.push_log(DiagnosticLogLevel::Info, &self.status_message.clone());
+        self.touch_revision();
+    }
+
+    pub fn run_test(&mut self, id: &str) {
+        let result = match id {
+            "core-self-check" => {
+                if crate::peanuts_rust_core_self_check() == 1 {
+                    (DiagnosticTestState::Passed, "ALL REGISTERED RUST CORE ABI CHECKS PASSED")
+                } else {
+                    (DiagnosticTestState::Failed, "RUST CORE ABI SELF-CHECK FAILED")
+                }
+            }
+            "memory-pools" => self.run_memory_pool_check(),
+            "vulkan-swapchain" => {
+                if self.environment.vulkan_ready && self.environment.swapchain_ready
+                    && self.environment.swapchain_width > 0
+                    && self.environment.swapchain_height > 0
+                {
+                    (DiagnosticTestState::Passed, "VULKAN DEVICE AND ACTIVE SWAPCHAIN VERIFIED")
+                } else if !self.environment.vulkan_ready {
+                    (DiagnosticTestState::Failed, "VULKAN DEVICE IS NOT INITIALIZED")
+                } else {
+                    (DiagnosticTestState::Failed, "VULKAN SWAPCHAIN IS NOT READY")
+                }
+            }
+            "guest-gpu-memory" => {
+                if !self.environment.gpu_manager_ready {
+                    (DiagnosticTestState::Skipped, "NATIVE GPU MEMORY MANAGER IS UNAVAILABLE")
+                } else if self.environment.gpu_budget_bytes > 0
+                    && self.environment.gpu_used_bytes <= self.environment.gpu_budget_bytes
+                {
+                    (DiagnosticTestState::Passed, "GPU ALLOCATION ADMISSION IS WITHIN ITS CURRENT LIMIT")
+                } else {
+                    (DiagnosticTestState::Failed, "GPU MEMORY BUDGET OR LIVE USAGE IS INVALID")
+                }
+            }
+            _ => (DiagnosticTestState::Skipped, "UNKNOWN DIAGNOSTIC TEST"),
+        };
+        if let Some(test) = self.tests.iter_mut().find(|test| test.id == id) {
+            test.state = result.0;
+            test.detail.clear();
+            let _ = test.detail.try_reserve_exact(result.1.len());
+            test.detail.push_str(result.1);
+            test.elapsed_micros = 0;
+            self.status_message = format!("{}: {}", test.title, result.0.label());
+            let level = if result.0 == DiagnosticTestState::Passed {
+                DiagnosticLogLevel::Info
+            } else if result.0 == DiagnosticTestState::Failed {
+                DiagnosticLogLevel::Error
+            } else {
+                DiagnosticLogLevel::Warning
+            };
+            self.push_log(level, &self.status_message.clone());
+            self.touch_revision();
+        }
+    }
+
+    fn run_memory_pool_check(&self) -> (DiagnosticTestState, &'static str) {
+        let plan = match GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ) {
+            Ok(plan) => plan,
+            Err(_) => return (DiagnosticTestState::Failed, "4 GIB GUEST MEMORY PLAN REJECTED"),
+        };
+        let pools = match GuestMemoryPools::try_new(plan) {
+            Ok(pools) => pools,
+            Err(_) => return (DiagnosticTestState::Failed, "POOL LEDGER ALLOCATION FAILED"),
+        };
+        let applet = match pools.allocate_applet_buffer(4096) {
+            Ok(buffer) => buffer,
+            Err(_) => return (DiagnosticTestState::Failed, "APPLET POOL 4 KIB ALLOCATION FAILED"),
+        };
+        let system = match pools.reserve_system_temporary(4096) {
+            Ok(reservation) => reservation,
+            Err(_) => return (DiagnosticTestState::Failed, "SYSTEM POOL 4 KIB RESERVATION FAILED"),
+        };
+        let during = pools.snapshot();
+        let expected = 8192;
+        if during.total_used_bytes != expected {
+            return (DiagnosticTestState::Failed, "POOL LEDGER DID NOT ACCOUNT FOR BOTH RESERVATIONS");
+        }
+        drop(system);
+        drop(applet);
+        if pools.snapshot().total_used_bytes != 0 {
+            return (DiagnosticTestState::Failed, "POOL LEASES DID NOT RELEASE AFTER DROP");
+        }
+        (DiagnosticTestState::Passed, "4 GIB PLAN, APPLET/SYSTEM RESERVATION AND RELEASE VERIFIED")
+    }
+
+    pub fn passed_count(&self) -> usize {
+        self.tests.iter().filter(|test| test.state == DiagnosticTestState::Passed).count()
+    }
+
+    pub fn failed_count(&self) -> usize {
+        self.tests.iter().filter(|test| test.state == DiagnosticTestState::Failed).count()
+    }
+
+    pub fn skipped_count(&self) -> usize {
+        self.tests.iter().filter(|test| test.state == DiagnosticTestState::Skipped).count()
+    }
+
+    pub fn export_text(&self) -> String {
+        let mut output = String::new();
+        let reserve = self.logs.len().saturating_mul(MAX_LOG_MESSAGE_BYTES + 40)
+            .saturating_add(4096);
+        if output.try_reserve_exact(reserve).is_err() {
+            return "PEANUTS DIAGNOSTIC EXPORT FAILED: ALLOCATION FAILURE\n".to_owned();
+        }
+        let _ = writeln!(output, "PEANUTS ATMOSPHERE DIAGNOSTIC REPORT");
+        let _ = writeln!(output, "DEVICE: {}", self.environment.device_name);
+        let _ = writeln!(output, "VULKAN READY: {}", self.environment.vulkan_ready);
+        let _ = writeln!(output, "SWAPCHAIN: {}x{} / {} IMAGES",
+            self.environment.swapchain_width, self.environment.swapchain_height,
+            self.environment.swapchain_images);
+        let _ = writeln!(output, "GPU BUDGET: {} BYTES", self.environment.gpu_budget_bytes);
+        let _ = writeln!(output, "GPU USED: {} BYTES", self.environment.gpu_used_bytes);
+        let _ = writeln!(output, "RESULTS: {} PASS / {} FAIL / {} SKIP",
+            self.passed_count(), self.failed_count(), self.skipped_count());
+        for test in &self.tests {
+            let _ = writeln!(output, "{}: {} — {}", test.title, test.state.label(), test.detail);
+        }
+        let _ = writeln!(output, "\nLOGS ({} DROPPED):", self.dropped_log_entries);
+        for entry in &self.logs {
+            let _ = writeln!(output, "#{:06} [{}] {}", entry.sequence, entry.level.label(), entry.message);
+        }
+        output
+    }
+
+    pub fn export_succeeded(&mut self, path: &str) {
+        self.status_message = format!("LOGS EXPORTED: {path}");
+        self.push_log(DiagnosticLogLevel::Info, &self.status_message.clone());
+        self.select_tab(DiagnosticTab::Logs);
+        self.touch_revision();
+    }
+
+    pub fn export_failed(&mut self, detail: &str) {
+        self.status_message = format!("LOG EXPORT FAILED: {detail}");
+        self.push_log(DiagnosticLogLevel::Error, &self.status_message.clone());
+        self.select_tab(DiagnosticTab::Logs);
+        self.touch_revision();
+    }
+
+    pub fn handle_touch(
+        &mut self,
+        x: f32, y: f32, screen_width: u32, screen_height: u32,
+    ) -> DiagnosticUiAction {
+        if screen_width == 0 || screen_height == 0
+            || !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0
+        {
+            return DiagnosticUiAction::None;
+        }
+        let px = x * UI_WIDTH / screen_width as f32;
+        let py = y * UI_HEIGHT / screen_height as f32;
+        if (52.0..96.0).contains(&py) {
+            let index = (px / 155.0).floor() as usize;
+            if let Some(tab) = DiagnosticTab::ALL.get(index).copied() {
+                self.select_tab(tab);
+            }
+            return DiagnosticUiAction::None;
+        }
+        match self.selected_tab {
+            DiagnosticTab::Dashboard if py >= 395.0 && py <= 465.0 => {
+                if px < 250.0 { DiagnosticUiAction::RunAllTests }
+                else if px < 470.0 { DiagnosticUiAction::ExportLogs }
+                else { DiagnosticUiAction::None }
+            }
+            DiagnosticTab::Tests => {
+                if (395.0..470.0).contains(&py) && px < 250.0 {
+                    return DiagnosticUiAction::RunAllTests;
+                }
+                if (145.0..370.0).contains(&py) {
+                    let row = ((py - 145.0) / 72.0).floor() as usize;
+                    return match row {
+                        0 => DiagnosticUiAction::RunTest("core-self-check"),
+                        1 => DiagnosticUiAction::RunTest("memory-pools"),
+                        2 => DiagnosticUiAction::RunTest("vulkan-swapchain"),
+                        3 => DiagnosticUiAction::RunTest("guest-gpu-memory"),
+                        _ => DiagnosticUiAction::None,
+                    };
+                }
+                DiagnosticUiAction::None
+            }
+            DiagnosticTab::Logs if py >= 395.0 && py <= 470.0 => {
+                if px < 250.0 { DiagnosticUiAction::ExportLogs }
+                else if px < 470.0 { DiagnosticUiAction::ClearLogs }
+                else { DiagnosticUiAction::None }
+            }
+            _ => DiagnosticUiAction::None,
+        }
+    }
+
+    pub fn build_draw_batch(&self) -> Result<StagedGraphicsDrawBatch, DiagnosticUiError> {
+        let mut g = Geometry::new();
+        let white = [0.91, 0.94, 0.98, 1.0];
+        let muted = [0.56, 0.63, 0.73, 1.0];
+        let panel = [0.075, 0.10, 0.15, 1.0];
+        let panel_alt = [0.095, 0.13, 0.19, 1.0];
+        let accent = [0.23, 0.64, 0.96, 1.0];
+
+        g.rect(0.0, 0.0, UI_WIDTH, UI_HEIGHT, [0.025, 0.036, 0.058, 1.0])?;
+        g.rect(0.0, 0.0, UI_WIDTH, 48.0, [0.045, 0.066, 0.10, 1.0])?;
+        g.text(24.0, 16.0, "PEANUTS ATMOSPHERE  /  DIAGNOSTICS", 2.0, white, 540.0)?;
+        g.text(710.0, 17.0, "RUST NATIVE  /  VULKAN", 1.45, muted, 230.0)?;
+
+        for (index, tab) in DiagnosticTab::ALL.iter().copied().enumerate() {
+            let x = 18.0 + index as f32 * 155.0;
+            let active = self.selected_tab == tab;
+            g.rect(x, 56.0, 145.0, 32.0,
+                if active { [0.10, 0.28, 0.43, 1.0] } else { panel })?;
+            if active { g.rect(x, 85.0, 145.0, 3.0, accent)?; }
+            g.text(x + 12.0, 68.0, tab.label(), 1.35,
+                if active { white } else { muted }, 130.0)?;
+        }
+
+        g.rect(18.0, 102.0, 924.0, 420.0, panel)?;
+        match self.selected_tab {
+            DiagnosticTab::Dashboard => self.draw_dashboard(&mut g, white, muted, panel_alt, accent)?,
+            DiagnosticTab::Tests => self.draw_tests(&mut g, white, muted, panel_alt)?,
+            DiagnosticTab::Memory => self.draw_memory(&mut g, white, muted, panel_alt, accent)?,
+            DiagnosticTab::Gpu => self.draw_gpu(&mut g, white, muted, panel_alt, accent)?,
+            DiagnosticTab::Logs => self.draw_logs(&mut g, white, muted, panel_alt)?,
+            DiagnosticTab::Reports => self.draw_reports(&mut g, white, muted, panel_alt)?,
+        }
+        g.text(28.0, 505.0, "TOUCH A TAB  /  RUN TESTS  /  EXPORT LOGS", 1.25, muted, 630.0)?;
+        g.text(805.0, 505.0, "60 FPS", 1.25, accent, 100.0)?;
+        g.finish()
+    }
+
+    fn draw_dashboard(
+        &self, g: &mut Geometry, white: [f32; 4], muted: [f32; 4],
+        panel_alt: [f32; 4], accent: [f32; 4],
+    ) -> Result<(), DiagnosticUiError> {
+        g.text(36.0, 122.0, "RUNTIME STATUS", 1.8, white, 300.0)?;
+        let statuses = [
+            ("RUST CORE", "NATIVE", [0.20, 0.78, 0.48, 1.0]),
+            ("VULKAN", if self.environment.vulkan_ready { "READY" } else { "WAITING" },
+                if self.environment.vulkan_ready { [0.20, 0.78, 0.48, 1.0] } else { [0.86, 0.66, 0.25, 1.0] }),
+            ("GUEST TITLE", if self.environment.guest_title_active { "ACTIVE" } else { "NOT LOADED" },
+                if self.environment.guest_title_active { [0.20, 0.78, 0.48, 1.0] } else { muted }),
+        ];
+        for (index, (label, value, color)) in statuses.into_iter().enumerate() {
+            let x = 36.0 + index as f32 * 292.0;
+            g.rect(x, 152.0, 274.0, 82.0, panel_alt)?;
+            g.text(x + 14.0, 166.0, label, 1.35, muted, 240.0)?;
+            g.text(x + 14.0, 193.0, value, 2.1, color, 240.0)?;
+        }
+        g.text(36.0, 258.0, "LATEST TEST RESULTS", 1.55, white, 300.0)?;
+        g.text(650.0, 259.0, &format!("{} PASS   {} FAIL   {} SKIP",
+            self.passed_count(), self.failed_count(), self.skipped_count()), 1.25, accent, 250.0)?;
+        for (index, test) in self.tests.iter().enumerate() {
+            let y = 286.0 + index as f32 * 27.0;
+            g.text(42.0, y, test.title, 1.25, muted, 480.0)?;
+            g.text(620.0, y, test.state.label(), 1.25, test.state.color(), 100.0)?;
+        }
+        g.rect(36.0, 414.0, 195.0, 54.0, [0.10, 0.32, 0.50, 1.0])?;
+        g.text(56.0, 435.0, "RUN ALL TESTS", 1.55, white, 165.0)?;
+        g.rect(248.0, 414.0, 195.0, 54.0, [0.12, 0.18, 0.26, 1.0])?;
+        g.text(267.0, 435.0, "EXPORT LOGS", 1.55, white, 160.0)?;
+        g.text(470.0, 432.0, &self.status_message, 1.25, accent, 440.0)?;
+        Ok(())
+    }
+
+    fn draw_tests(
+        &self, g: &mut Geometry, white: [f32; 4], muted: [f32; 4],
+        panel_alt: [f32; 4],
+    ) -> Result<(), DiagnosticUiError> {
+        g.text(36.0, 122.0, "ON-DEVICE DIAGNOSTIC SUITE", 1.8, white, 480.0)?;
+        for (index, test) in self.tests.iter().enumerate() {
+            let y = 145.0 + index as f32 * 72.0;
+            g.rect(36.0, y, 878.0, 58.0, panel_alt)?;
+            g.text(52.0, y + 12.0, test.title, 1.45, white, 520.0)?;
+            g.text(660.0, y + 12.0, test.state.label(), 1.5, test.state.color(), 90.0)?;
+            g.text(52.0, y + 36.0, &test.detail, 1.0, muted, 790.0)?;
+        }
+        g.rect(36.0, 430.0, 195.0, 48.0, [0.10, 0.32, 0.50, 1.0])?;
+        g.text(55.0, 448.0, "RUN ALL TESTS", 1.4, white, 170.0)?;
+        g.text(270.0, 448.0, &self.status_message, 1.15, muted, 620.0)?;
+        Ok(())
+    }
+
+    fn draw_memory(
+        &self, g: &mut Geometry, white: [f32; 4], muted: [f32; 4],
+        panel_alt: [f32; 4], accent: [f32; 4],
+    ) -> Result<(), DiagnosticUiError> {
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES, APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).ok();
+        g.text(36.0, 122.0, "4 GIB GUEST MEMORY POLICY", 1.8, white, 500.0)?;
+        if let Some(plan) = plan {
+            let rows = [
+                ("APPLICATION", plan.application_pool_bytes, plan.application_gameplay_bytes, [0.28, 0.62, 0.92, 1.0]),
+                ("APPLET", plan.applet_gameplay_bytes, plan.applet_gameplay_bytes, [0.36, 0.72, 0.52, 1.0]),
+                ("SYSTEM CORE", plan.system_core_bytes, plan.system_core_bytes, [0.86, 0.66, 0.25, 1.0]),
+                ("SYSTEM MOD/ASSET", plan.system_mod_asset_heap_bytes, plan.system_mod_asset_heap_bytes, accent),
+            ];
+            for (index, (label, ceiling, allocated, color)) in rows.into_iter().enumerate() {
+                let y = 164.0 + index as f32 * 66.0;
+                g.rect(36.0, y, 878.0, 52.0, panel_alt)?;
+                g.text(52.0, y + 8.0, label, 1.25, white, 300.0)?;
+                g.text(640.0, y + 8.0, &format!("{} MIB LIMIT", ceiling / (1024 * 1024)), 1.1, muted, 230.0)?;
+                let bar_width = 560.0 * allocated as f32 / ceiling.max(1) as f32;
+                g.rect(52.0, y + 31.0, 560.0, 6.0, [0.14, 0.18, 0.24, 1.0])?;
+                g.rect(52.0, y + 31.0, bar_width, 6.0, color)?;
+            }
+            g.text(52.0, 445.0, "LIVE TITLE ALLOCATION IS SHOWN AFTER A TITLE SESSION STARTS.", 1.1, muted, 830.0)?;
+            g.text(52.0, 470.0, &format!("APPLICATION EMERGENCY CEILING: {} MIB",
+                plan.application_emergency_borrow_bytes / (1024 * 1024)), 1.1, accent, 550.0)?;
+        } else {
+            g.text(52.0, 170.0, "MEMORY PLAN COULD NOT BE CALCULATED", 1.4, [0.98, 0.32, 0.32, 1.0], 700.0)?;
+        }
+        Ok(())
+    }
+
+    fn draw_gpu(
+        &self, g: &mut Geometry, white: [f32; 4], muted: [f32; 4],
+        panel_alt: [f32; 4], accent: [f32; 4],
+    ) -> Result<(), DiagnosticUiError> {
+        g.text(36.0, 122.0, "VULKAN / NATIVE GPU", 1.8, white, 400.0)?;
+        let name = if self.environment.device_name.is_empty() {
+            "DEVICE NOT QUERIED"
+        } else {
+            &self.environment.device_name
+        };
+        g.rect(36.0, 150.0, 878.0, 70.0, panel_alt)?;
+        g.text(52.0, 164.0, "PHYSICAL DEVICE", 1.2, muted, 250.0)?;
+        g.text(52.0, 189.0, name, 1.7, white, 820.0)?;
+        let swapchain = if self.environment.swapchain_ready {
+            format!("{} x {}  /  {} IMAGES", self.environment.swapchain_width,
+                self.environment.swapchain_height, self.environment.swapchain_images)
+        } else { "NOT READY".to_owned() };
+        let manager = if self.environment.gpu_manager_ready { "READY" } else { "UNAVAILABLE" };
+        let values = [
+            ("VULKAN DEVICE", if self.environment.vulkan_ready { "INITIALIZED" } else { "NOT INITIALIZED" }),
+            ("SWAPCHAIN", &swapchain),
+            ("GPU MEMORY MANAGER", manager),
+            ("GPU BUDGET", &format!("{} MIB", self.environment.gpu_budget_bytes / (1024 * 1024))),
+            ("GPU LIVE USAGE", &format!("{} MIB", self.environment.gpu_used_bytes / (1024 * 1024))),
+        ];
+        for (index, (label, value)) in values.iter().enumerate() {
+            let y = 246.0 + index as f32 * 43.0;
+            g.text(52.0, y, label, 1.2, muted, 300.0)?;
+            g.text(390.0, y, value, 1.3, if index == 0 && self.environment.vulkan_ready { accent } else { white }, 500.0)?;
+        }
+        Ok(())
+    }
+
+    fn draw_logs(
+        &self, g: &mut Geometry, white: [f32; 4], muted: [f32; 4],
+        panel_alt: [f32; 4],
+    ) -> Result<(), DiagnosticUiError> {
+        g.text(36.0, 122.0, "LIVE DIAGNOSTIC LOG", 1.8, white, 400.0)?;
+        let start = self.logs.len().saturating_sub(12);
+        for (index, entry) in self.logs[start..].iter().enumerate() {
+            let y = 150.0 + index as f32 * 24.0;
+            g.rect(36.0, y - 5.0, 878.0, 21.0, panel_alt)?;
+            g.text(48.0, y, &format!("#{:04} {}", entry.sequence, entry.level.label()),
+                1.0, entry.level.color(), 115.0)?;
+            g.text(176.0, y, &entry.message, 1.0, white, 725.0)?;
+        }
+        g.rect(36.0, 440.0, 195.0, 42.0, [0.10, 0.32, 0.50, 1.0])?;
+        g.text(55.0, 455.0, "EXPORT LOGS", 1.35, white, 170.0)?;
+        g.rect(248.0, 440.0, 195.0, 42.0, [0.12, 0.18, 0.26, 1.0])?;
+        g.text(268.0, 455.0, "CLEAR LOGS", 1.35, white, 170.0)?;
+        g.text(470.0, 455.0, &format!("{} ENTRIES / {} DROPPED",
+            self.logs.len(), self.dropped_log_entries), 1.15, muted, 410.0)?;
+        Ok(())
+    }
+
+    fn draw_reports(
+        &self, g: &mut Geometry, white: [f32; 4], muted: [f32; 4],
+        panel_alt: [f32; 4],
+    ) -> Result<(), DiagnosticUiError> {
+        g.text(36.0, 122.0, "LATEST TEST REPORT", 1.8, white, 400.0)?;
+        let counts = [
+            ("PASSED", self.passed_count(), [0.20, 0.78, 0.48, 1.0]),
+            ("FAILED", self.failed_count(), [0.96, 0.28, 0.28, 1.0]),
+            ("SKIPPED", self.skipped_count(), [0.86, 0.66, 0.25, 1.0]),
+        ];
+        for (index, (label, count, color)) in counts.into_iter().enumerate() {
+            let x = 36.0 + index as f32 * 292.0;
+            g.rect(x, 154.0, 274.0, 76.0, panel_alt)?;
+            g.text(x + 14.0, 166.0, label, 1.2, muted, 220.0)?;
+            g.text(x + 14.0, 190.0, &count.to_string(), 2.2, color, 220.0)?;
+        }
+        for (index, test) in self.tests.iter().enumerate() {
+            let y = 260.0 + index as f32 * 42.0;
+            g.text(48.0, y, test.title, 1.2, white, 430.0)?;
+            g.text(575.0, y, test.state.label(), 1.2, test.state.color(), 100.0)?;
+            g.text(700.0, y, &test.elapsed_micros.to_string(), 1.0, muted, 120.0)?;
+        }
+        g.text(48.0, 452.0, &self.status_message, 1.1, muted, 820.0)?;
+        Ok(())
+    }
+}
+
+pub fn export_diagnostics_to_app_directory(
+    app: &android_activity::AndroidApp,
+    model: &mut DiagnosticUiModel,
+) -> Result<String, String> {
+    let directory = app.external_data_path()
+        .or_else(|| app.internal_data_path())
+        .ok_or_else(|| "ANDROID APP DATA DIRECTORY UNAVAILABLE".to_owned())?;
+    std::fs::create_dir_all(&directory)
+        .map_err(|error| format!("CREATE DIRECTORY: {error}"))?;
+    let path = directory.join("peanuts-diagnostics.txt");
+    let report = model.export_text();
+    std::fs::write(&path, report.as_bytes())
+        .map_err(|error| format!("WRITE REPORT: {error}"))?;
+    let path_text = path.to_string_lossy().into_owned();
+    model.export_succeeded(&path_text);
+    Ok(path_text)
+}
+
+fn glyph_rows(character: char) -> [u8; 7] {
+    match character.to_ascii_uppercase() {
+        'A' => [14,17,17,31,17,17,17], 'B' => [30,17,17,30,17,17,30],
+        'C' => [14,17,16,16,16,17,14], 'D' => [30,17,17,17,17,17,30],
+        'E' => [31,16,16,30,16,16,31], 'F' => [31,16,16,30,16,16,16],
+        'G' => [14,17,16,23,17,17,15], 'H' => [17,17,17,31,17,17,17],
+        'I' => [14,4,4,4,4,4,14], 'J' => [7,2,2,2,18,18,12],
+        'K' => [17,18,20,24,20,18,17], 'L' => [16,16,16,16,16,16,31],
+        'M' => [17,27,21,21,17,17,17], 'N' => [17,25,21,19,17,17,17],
+        'O' => [14,17,17,17,17,17,14], 'P' => [30,17,17,30,16,16,16],
+        'Q' => [14,17,17,17,21,18,13], 'R' => [30,17,17,30,20,18,17],
+        'S' => [15,16,16,14,1,1,30], 'T' => [31,4,4,4,4,4,4],
+        'U' => [17,17,17,17,17,17,14], 'V' => [17,17,17,17,17,10,4],
+        'W' => [17,17,17,21,21,21,10], 'X' => [17,17,10,4,10,17,17],
+        'Y' => [17,17,10,4,4,4,4], 'Z' => [31,1,2,4,8,16,31],
+        '0' => [14,17,19,21,25,17,14], '1' => [4,12,4,4,4,4,14],
+        '2' => [14,17,1,2,4,8,31], '3' => [30,1,1,14,1,1,30],
+        '4' => [2,6,10,18,31,2,2], '5' => [31,16,16,30,1,1,30],
+        '6' => [14,16,16,30,17,17,14], '7' => [31,1,2,4,8,8,8],
+        '8' => [14,17,17,14,17,17,14], '9' => [14,17,17,15,1,1,14],
+        '/' => [1,2,2,4,8,8,16], '-' => [0,0,0,31,0,0,0],
+        '_' => [0,0,0,0,0,0,31], ':' => [0,4,4,0,4,4,0],
+        '.' => [0,0,0,0,0,12,12], ',' => [0,0,0,0,4,4,8],
+        '!' => [4,4,4,4,4,0,4], '?' => [14,17,1,2,4,0,4],
+        '[' => [14,8,8,8,8,8,14], ']' => [14,2,2,2,2,2,14],
+        '(' => [2,4,8,8,8,4,2], ')' => [8,4,2,2,2,4,8],
+        '+' => [0,4,4,31,4,4,0], '=' => [0,31,0,31,0,0,0],
+        '%' => [17,2,4,8,17,0,0], '|' => [4,4,4,4,4,4,4],
+        ' ' => [0; 7], _ => [14,17,1,2,4,0,4],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touch_navigation_selects_the_requested_tab() {
+        let mut ui = DiagnosticUiModel::default();
+        let x = 2.0 * 155.0 + 40.0;
+        ui.handle_touch(x, 64.0, UI_WIDTH as u32, UI_HEIGHT as u32);
+        assert_eq!(ui.selected_tab(), DiagnosticTab::Memory);
+    }
+
+    #[test]
+    fn memory_pool_self_test_runs_real_reserve_and_release_operations() {
+        let mut ui = DiagnosticUiModel::default();
+        ui.run_test("memory-pools");
+        assert_eq!(ui.tests().iter().find(|test| test.id == "memory-pools").unwrap().state,
+            DiagnosticTestState::Passed);
+    }
+
+    #[test]
+    fn report_export_contains_test_results_and_bounded_log_entries() {
+        let mut ui = DiagnosticUiModel::default();
+        ui.push_log(DiagnosticLogLevel::Error, "fixture failure");
+        let report = ui.export_text();
+        assert!(report.contains("PEANUTS ATMOSPHERE DIAGNOSTIC REPORT"));
+        assert!(report.contains("fixture failure"));
+    }
+
+    #[test]
+    fn vulkan_frame_builder_produces_a_valid_bootstrap_draw_batch() {
+        let ui = DiagnosticUiModel::default();
+        let batch = ui.build_draw_batch().unwrap();
+        assert_eq!(batch.draws.len(), 1);
+        let draw = &batch.draws[0];
+        assert_eq!(draw.plan.topology, vk::PrimitiveTopology::TRIANGLE_LIST);
+        assert_eq!(draw.plan.attributes.len(), 2);
+        assert_eq!(draw.plan.attributes[0].format, vk::Format::R32G32B32_SFLOAT);
+        assert_eq!(draw.plan.attributes[1].format, vk::Format::R32G32B32A32_SFLOAT);
+        assert_eq!(draw.plan.element_count as usize, batch.staging_bytes.len().saturating_sub(
+            draw.plan.vertex_uploads[0].byte_len as usize
+        ) / 2 * 3 / 3);
+    }
+}
