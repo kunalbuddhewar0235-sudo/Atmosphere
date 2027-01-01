@@ -1,9 +1,12 @@
 //! Rust-only Android NativeActivity entry point.
 //!
 //! This shell owns Activity lifecycle, native input and Vulkan presentation.
-//! The current idle surface is deliberately non-interactive; the launcher,
-//! Android document picker and authenticated title selection remain separate
-//! integration stages and are not replaced by production diagnostic content.
+//! Launcher policy is Rust-owned and host-testable. Android SAF remains
+//! unavailable under the no-JNI application constraint; the library model
+//! accepts files from an app-controlled directory until a compliant picker
+//! transport is available.
+
+pub mod launcher;
 
 #[cfg(target_os = "android")]
 use android_activity::{
@@ -13,8 +16,14 @@ use android_activity::{
 #[cfg(target_os = "android")]
 use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
+mod launcher_framebuffer;
+#[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, apply_title_memory_pressure_sample,
+    peanuts_title_session_create_from_pfs0_owned_fd,
+    peanuts_title_session_run_slice, peanuts_title_session_stop_and_release,
+    PeanutsTitleSessionCreateReport, PeanutsTitleSessionStepReport,
+    MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE, TITLE_SESSION_OK,
     reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
     update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
 };
@@ -54,6 +63,8 @@ use peanuts_graphics_core::tegra_gpu_memory::{
     GpuMemoryBackend, GpuMemoryError, TegraGpuMemoryManager,
 };
 use std::time::{Duration, Instant};
+#[cfg(target_os = "android")]
+use std::{fs, os::fd::IntoRawFd, path::PathBuf};
 use peanuts_graphics_core::guest_memory_budget::{
     calculate_guest_memory_budget, split_guest_memory_backing_budget,
     GuestMemoryBudgetSample, GuestMemoryBudgetStatus,
@@ -131,6 +142,10 @@ impl Default for FramePacer {
 const GUEST_GPU_MEMORY_HARD_CAP_BYTES: u64 = 1024 * 1024 * 1024;
 const MINIMUM_GUEST_GPU_MEMORY_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 const DEVICE_GUEST_PAGE_BYTES: u64 = 4096;
+/// Bounded interpreter work per rendered frame. This is a bring-up budget,
+/// not a claim of full Switch CPU throughput.
+#[cfg(target_os = "android")]
+const GUEST_INSTRUCTIONS_PER_FRAME: u64 = 100_000;
 
 /// Read MemTotal/MemAvailable from Linux procfs without JNI or platform FFI.
 fn meminfo_field_bytes(meminfo: &str, field_name: &str) -> Option<u64> {
@@ -1039,6 +1054,269 @@ fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>)
     drop(active_vulkan_window.take());
 }
 
+
+#[cfg(target_os = "android")]
+fn create_active_vulkan_window(window: NativeWindow) -> Result<ActiveVulkanWindow, String> {
+    let mut gpu = unsafe { VulkanAndroidDevice::create(window.ptr().cast()) }
+        .map_err(|error| format!("Vulkan initialization failed: {error:?}"))?;
+
+    match current_guest_gpu_budget() {
+        Some(guest_gpu_budget) => {
+            eprintln!(
+                "Peanuts native GPU backing budget: {} MiB",
+                guest_gpu_budget / (1024 * 1024),
+            );
+            if let Err(error) = gpu.create_owned_tegra_gpu_memory_manager(
+                0x4000_0000,
+                4096,
+                guest_gpu_budget / 4096,
+                guest_gpu_budget,
+            ) {
+                eprintln!("Peanuts native guest GPU memory manager unavailable: {error:?}");
+            }
+        }
+        None => eprintln!(
+            "Peanuts native guest GPU allocations disabled: insufficient or invalid Android memory headroom"
+        ),
+    }
+
+    #[cfg(feature = "bringup-diagnostics")]
+    if !GPU_MEMORY_DIAGNOSTIC_RAN.swap(true, Ordering::AcqRel) {
+        if let Err(error) = smoke_test_tegra_gpu_memory_ownership(&gpu) {
+            eprintln!("Peanuts Rust Tegra GPU backing/VA lifecycle smoke failed: {error}");
+            GPU_MEMORY_DIAGNOSTIC_RAN.store(false, Ordering::Release);
+        }
+    }
+    #[cfg(feature = "bringup-diagnostics")]
+    if !SM53_BATCH_DIAGNOSTIC_RAN.swap(true, Ordering::AcqRel) {
+        if let Err(error) = smoke_test_sm53_fadd_batched_compute(&gpu).map(|summary| {
+            eprintln!(
+                "Peanuts Rust persistent SM53 executor passed: {} batches, {} lanes, {} workgroups, peak in-flight {}, R3 first=0x{:08x}, last=0x{:08x}",
+                summary.batches_submitted,
+                summary.lane_count,
+                summary.workgroup_count_x,
+                summary.peak_in_flight,
+                summary.first_lane_r3_bits,
+                summary.last_lane_r3_bits
+            );
+        }) {
+            eprintln!("Peanuts Rust SM53 batched Vulkan dispatch failed: {error}");
+            SM53_BATCH_DIAGNOSTIC_RAN.store(false, Ordering::Release);
+        }
+    }
+
+    let width = window.width().max(0) as u32;
+    let height = window.height().max(0) as u32;
+    match gpu.create_or_resize_swapchain(width, height) {
+        Ok(swapchain) => eprintln!(
+            "Peanuts Vulkan initialized: {}; swapchain {}x{} with {} images",
+            gpu.physical_device_name(),
+            swapchain.extent.width,
+            swapchain.extent.height,
+            swapchain.image_count
+        ),
+        Err(error) => eprintln!("Peanuts Vulkan swapchain initialization failed: {error:?}"),
+    }
+
+    let graphics_limits = gpu.graphics_device_limits();
+    #[cfg(feature = "bringup-diagnostics")]
+    let bringup_batch = {
+        let result = MaxwellBringupTriangleFixture::try_new()
+            .map_err(|error| format!("{error:?}"))
+            .and_then(|fixture| {
+                fixture.decode_and_stage(&graphics_limits)
+                    .map_err(|error| error.to_string())
+            });
+        match result {
+            Ok(batch) => Some(batch),
+            Err(error) => {
+                eprintln!("Peanuts optional Maxwell diagnostic fixture unavailable: {error}");
+                None
+            }
+        }
+    };
+    #[cfg(not(feature = "bringup-diagnostics"))]
+    let bringup_batch: Option<StagedGraphicsDrawBatch> = None;
+
+    let initial_upload = bringup_batch
+        .as_ref()
+        .map_or(4096, |batch| batch.staging_bytes.len() as u64);
+    let graphics_executor = match gpu.create_graphics_draw_executor(initial_upload) {
+        Ok(executor) => Some(executor),
+        Err(error) => {
+            eprintln!("Peanuts Vulkan graphics executor init failed: {error:?}");
+            None
+        }
+    };
+
+    Ok(ActiveVulkanWindow {
+        frame_coordinator: LiveTitleFrameCoordinator::new(),
+        graphics_executor,
+        bringup_batch,
+        guest_buffer_upload_cache: GuestGpuUploadCache::default(),
+        next_gpu_memory_submission_serial: 1,
+        pending_gpu_memory_submission_serial: None,
+        pending_gpu_memory_session_handle: None,
+        in_flight_gpu_memory_submission_serial: None,
+        _gpu: gpu,
+        _window: window,
+    })
+}
+
+#[cfg(target_os = "android")]
+fn read_bounded_key_file(path: &std::path::Path, maximum_bytes: usize, required: bool) -> Result<Option<Vec<u8>>, String> {
+    match fs::metadata(path) {
+        Ok(metadata) => {
+            let length = usize::try_from(metadata.len())
+                .map_err(|_| format!("key file is too large: {}", path.display()))?;
+            if length == 0 || length > maximum_bytes {
+                return Err(format!("key file size is invalid: {}", path.display()));
+            }
+            let bytes = fs::read(path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            if bytes.len() != length {
+                return Err(format!("key file changed while reading: {}", path.display()));
+            }
+            Ok(Some(bytes))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !required => Ok(None),
+        Err(error) => Err(format!("cannot access {}: {error}", path.display())),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn launch_selected_nsp(app: &AndroidApp, launcher: &mut crate::launcher::LauncherState) -> Result<(), String> {
+    let Some(selected) = launcher.selected_game() else {
+        return Err("Select an NSP package first.".to_owned());
+    };
+    if !selected.container.can_launch_with_current_loader() {
+        return Err("XCI inspection is available, but XCI title startup is not implemented yet.".to_owned());
+    }
+    let package_path = selected.path.clone();
+    let internal_root = app.internal_data_path()
+        .ok_or_else(|| "Android internal app-data path is unavailable.".to_owned())?;
+    let key_root = internal_root.join("keys");
+    let prod_keys = read_bounded_key_file(&key_root.join("prod.keys"), 1024 * 1024, true)?
+        .ok_or_else(|| "Missing keys/prod.keys in app-private storage.".to_owned())?;
+    let title_keys = read_bounded_key_file(&key_root.join("title.keys"), 4 * 1024 * 1024, false)?;
+
+    let sample = current_guest_memory_sample()
+        .ok_or_else(|| "Unable to read Android memory headroom from /proc/meminfo.".to_owned())?;
+    let plan = calculate_guest_memory_budget(sample);
+    if plan.status != GuestMemoryBudgetStatus::Ready.code() {
+        return Err(format!(
+            "Title load refused by Android memory policy (status {}).",
+            plan.status
+        ));
+    }
+
+    let file = fs::File::open(&package_path)
+        .map_err(|error| format!("Cannot open {}: {error}", package_path.display()))?;
+    let owned_fd = file.into_raw_fd();
+    let title_keys_ptr = title_keys
+        .as_ref()
+        .map_or(core::ptr::null(), |bytes| bytes.as_ptr());
+    let title_keys_len = title_keys.as_ref().map_or(0, Vec::len);
+    let mut report = PeanutsTitleSessionCreateReport::default();
+    let status = unsafe {
+        peanuts_title_session_create_from_pfs0_owned_fd(
+            owned_fd,
+            prod_keys.as_ptr(),
+            prod_keys.len(),
+            title_keys_ptr,
+            title_keys_len,
+            plan.guest_memory_budget_bytes,
+            &mut report,
+        )
+    };
+    if status != TITLE_SESSION_OK {
+        return Err(format!("Authenticated NSP title load failed (status {status})."));
+    }
+    launcher.set_status(format!("Loaded title {:016X}; preparing Vulkan.", report.program_id));
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+fn handle_launcher_input_event(
+    input: &InputEvent<'_>,
+    launcher: &mut crate::launcher::LauncherState,
+    frame_pacer: &mut FramePacer,
+    surface_width: u32,
+    surface_height: u32,
+) -> (InputStatus, bool) {
+    use crate::launcher::LauncherAction;
+
+    let action = match input {
+        InputEvent::KeyEvent(key) if key.action() == KeyAction::Down => {
+            match u32::from(key.key_code()) {
+                19 => {
+                    launcher.move_selection(-1);
+                    return (InputStatus::Handled, false);
+                }
+                20 => {
+                    launcher.move_selection(1);
+                    return (InputStatus::Handled, false);
+                }
+                21 | 22 => LauncherAction::ToggleFrameRate,
+                66 | 96 | 108 => LauncherAction::LaunchSelected,
+                82 => LauncherAction::RefreshLibrary,
+                _ => return (InputStatus::Unhandled, false),
+            }
+        }
+        InputEvent::MotionEvent(motion)
+            if motion.source().is_pointer_class() && motion.action() == MotionAction::Down =>
+        {
+            if surface_width == 0 || surface_height == 0 {
+                return (InputStatus::Unhandled, false);
+            }
+            let Some(pointer) = motion.pointers().next() else {
+                return (InputStatus::Unhandled, false);
+            };
+            let Some(viewport) = crate::launcher::Viewport16x9::fit(surface_width, surface_height) else {
+                return (InputStatus::Unhandled, false);
+            };
+            let Some((x, y)) = viewport.map_touch_to_1280x720(pointer.x(), pointer.y()) else {
+                return (InputStatus::Handled, false);
+            };
+            launcher.action_at_design_point(x, y)
+        }
+        _ => return (InputStatus::Unhandled, false),
+    };
+
+    match action {
+        LauncherAction::None => (InputStatus::Unhandled, false),
+        LauncherAction::Select(index) => {
+            launcher.select(index);
+            (InputStatus::Handled, false)
+        }
+        LauncherAction::ToggleFrameRate => {
+            let fps = launcher.toggle_target_fps();
+            frame_pacer.set_target_fps(fps);
+            launcher.set_status(format!("Frame pacing set to {fps} FPS."));
+            (InputStatus::Handled, false)
+        }
+        LauncherAction::RefreshLibrary => {
+            match launcher.scan() {
+                Ok(count) => launcher.set_status(format!("Library refreshed: {count} package(s).")),
+                Err(_) => launcher.set_status("Unable to scan the games folder."),
+            }
+            (InputStatus::Handled, false)
+        }
+        LauncherAction::LaunchSelected => {
+            match launcher.selected_game() {
+                Some(game) if game.container.can_launch_with_current_loader() => {
+                    (InputStatus::Handled, true)
+                }
+                Some(_) => {
+                    launcher.set_status("XCI inspection is present; authenticated XCI loading is still pending.");
+                    (InputStatus::Handled, false)
+                }
+                None => (InputStatus::Unhandled, false),
+            }
+        }
+    }
+}
+
 /// Android NativeActivity calls this exported Rust-ABI entry point on its
 /// dedicated app thread. Rendering is initialized only while a native window
 /// is available; Vulkan objects are destroyed on TerminateWindow before the
@@ -1058,6 +1336,24 @@ pub fn android_main(app: AndroidApp) {
     let mut input_events_seen = 0_u64;
     let mut active_vulkan_window: Option<ActiveVulkanWindow> = None;
     let mut frame_pacer = FramePacer::default();
+    let library_root = app.external_data_path()
+        .or_else(|| app.internal_data_path())
+        .unwrap_or_else(PathBuf::new);
+    let library_directory = library_root.join("games");
+    if let Err(error) = fs::create_dir_all(&library_directory) {
+        eprintln!("Peanuts launcher games directory unavailable: {error}");
+    }
+    let mut launcher = crate::launcher::LauncherState::new(library_directory.clone());
+    match launcher.scan() {
+        Ok(count) => launcher.set_status(format!(
+            "Found {count} package(s) in {}. Keys: app-private/keys/prod.keys",
+            library_directory.display()
+        )),
+        Err(_) => launcher.set_status(format!(
+            "Add NSP/XCI files to {}. Keys: app-private/keys/prod.keys",
+            library_directory.display()
+        )),
+    }
     let mut last_memory_policy_update: Option<Instant> = None;
     let memory_policy_interval = Duration::from_secs(5);
 
@@ -1071,132 +1367,6 @@ pub fn android_main(app: AndroidApp) {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     shutdown_active_window(&mut active_vulkan_window);
                     native_window_available = app.native_window().is_some();
-                    if let Some(window) = app.native_window() {
-                        // SAFETY: window is an acquired NativeWindow retained in ActiveVulkanWindow.
-                        match unsafe { VulkanAndroidDevice::create(window.ptr().cast()) } {
-                            Ok(mut gpu) => {
-                                // Adreno shares the phone's system RAM. Derive the
-                                // native GPU backing cap from current host headroom instead
-                                // of committing a fixed 1 GiB allowance on every launch.
-                                match current_guest_gpu_budget() {
-                                    Some(guest_gpu_budget) => {
-                                        eprintln!(
-                                            "Peanuts native GPU backing budget: {} MiB",
-                                            guest_gpu_budget / (1024 * 1024),
-                                        );
-                                        if let Err(error) = gpu.create_owned_tegra_gpu_memory_manager(
-                                            0x4000_0000,
-                                            4096,
-                                            guest_gpu_budget / 4096,
-                                            guest_gpu_budget,
-                                        ) {
-                                            eprintln!("Peanuts native guest GPU memory manager unavailable: {error:?}");
-                                        }
-                                    }
-                                    None => {
-                                        eprintln!(
-                                            "Peanuts native guest GPU allocations disabled: insufficient or invalid Android memory headroom"
-                                        );
-                                    }
-                                }
-                                // These expensive Vulkan ownership/compute checks
-                                // are opt-in diagnostics, never part of a normal
-                                // game startup or Activity resume.
-                                #[cfg(feature = "bringup-diagnostics")]
-                                if !GPU_MEMORY_DIAGNOSTIC_RAN.swap(true, Ordering::AcqRel) {
-                                    if let Err(error) = smoke_test_tegra_gpu_memory_ownership(&gpu) {
-                                        eprintln!(
-                                            "Peanuts Rust Tegra GPU backing/VA lifecycle smoke failed: {error}"
-                                        );
-                                        GPU_MEMORY_DIAGNOSTIC_RAN.store(false, Ordering::Release);
-                                    }
-                                }
-                                #[cfg(feature = "bringup-diagnostics")]
-                                if !SM53_BATCH_DIAGNOSTIC_RAN.swap(true, Ordering::AcqRel) {
-                                    if let Err(error) = smoke_test_sm53_fadd_batched_compute(&gpu)
-                                        .map(|summary| {
-                                            eprintln!(
-                                                "Peanuts Rust persistent SM53 executor passed: {} batches, {} lanes, {} workgroups, peak in-flight {}, R3 first=0x{:08x}, last=0x{:08x}",
-                                                summary.batches_submitted,
-                                                summary.lane_count,
-                                                summary.workgroup_count_x,
-                                                summary.peak_in_flight,
-                                                summary.first_lane_r3_bits,
-                                                summary.last_lane_r3_bits
-                                            );
-                                        })
-                                    {
-                                        eprintln!(
-                                            "Peanuts Rust SM53 batched Vulkan dispatch failed: {error}"
-                                        );
-                                        SM53_BATCH_DIAGNOSTIC_RAN.store(false, Ordering::Release);
-                                    }
-                                }
-                                let width = window.width().max(0) as u32;
-                                let height = window.height().max(0) as u32;
-                                match gpu.create_or_resize_swapchain(width, height) {
-                                    Ok(swapchain) => {
-                                        eprintln!(
-                                            "Peanuts Vulkan initialized: {}; swapchain {}x{} with {} images",
-                                            gpu.physical_device_name(),
-                                            swapchain.extent.width,
-                                            swapchain.extent.height,
-                                            swapchain.image_count
-                                        );
-                                    }
-                                    Err(error) => {
-                                        eprintln!("Peanuts Vulkan swapchain initialization failed: {error:?}");
-                                    }
-                                }
-                                let graphics_limits = gpu.graphics_device_limits();
-                                #[cfg(feature = "bringup-diagnostics")]
-                                let bringup_batch = {
-                                    let result = MaxwellBringupTriangleFixture::try_new()
-                                        .map_err(|error| format!("{error:?}"))
-                                        .and_then(|fixture| {
-                                            fixture.decode_and_stage(&graphics_limits)
-                                                .map_err(|error| error.to_string())
-                                        });
-                                    match result {
-                                        Ok(batch) => Some(batch),
-                                        Err(error) => {
-                                            eprintln!("Peanuts optional Maxwell diagnostic fixture unavailable: {error}");
-                                            None
-                                        }
-                                    }
-                                };
-                                #[cfg(not(feature = "bringup-diagnostics"))]
-                                let bringup_batch: Option<StagedGraphicsDrawBatch> = None;
-                                let initial_upload = bringup_batch
-                                    .as_ref()
-                                    .map_or(4096, |batch| batch.staging_bytes.len() as u64);
-                                let graphics_executor = match gpu.create_graphics_draw_executor(initial_upload) {
-                                    Ok(executor) => Some(executor),
-                                    Err(error) => {
-                                        eprintln!("Peanuts Vulkan graphics executor init failed: {error:?}");
-                                        None
-                                    }
-                                };
-                                // Keep the device/window pair alive even when initial
-                                // swapchain negotiation fails; a later resize may retry.
-                                active_vulkan_window = Some(ActiveVulkanWindow {
-                                    frame_coordinator: LiveTitleFrameCoordinator::new(),
-                                    graphics_executor,
-                                    bringup_batch,
-                                    guest_buffer_upload_cache: GuestGpuUploadCache::default(),
-                                    next_gpu_memory_submission_serial: 1,
-                                    pending_gpu_memory_submission_serial: None,
-                                    pending_gpu_memory_session_handle: None,
-                                    in_flight_gpu_memory_submission_serial: None,
-                                    _gpu: gpu,
-                                    _window: window,
-                                });
-                            }
-                            Err(error) => {
-                                eprintln!("Peanuts Vulkan initialization failed: {error:?}");
-                            }
-                        }
-                    }
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
                     // Release held controller/touch state so a suspended
@@ -1248,16 +1418,60 @@ pub fn android_main(app: AndroidApp) {
                             window.height().max(0) as u32,
                         ),
                     );
+                    let mut launch_requested = false;
+                    let mut stop_title_requested = false;
                     if let Ok(mut input_events) = app.input_events_iter() {
                         while input_events.next(|input| {
                             input_events_seen = input_events_seen.saturating_add(1);
-                            handle_android_input_event(
-                                input,
-                                input_session,
-                                touch_width,
-                                touch_height,
-                            )
+                            if input_session.is_some() {
+                                if matches!(
+                                    input,
+                                    InputEvent::KeyEvent(key)
+                                        if key.action() == KeyAction::Down
+                                            && u32::from(key.key_code()) == 4
+                                ) {
+                                    stop_title_requested = true;
+                                    InputStatus::Handled
+                                } else {
+                                    handle_android_input_event(
+                                        input,
+                                        input_session,
+                                        touch_width,
+                                        touch_height,
+                                    )
+                                }
+                            } else {
+                                let (status, should_launch) = handle_launcher_input_event(
+                                    input,
+                                    &mut launcher,
+                                    &mut frame_pacer,
+                                    touch_width,
+                                    touch_height,
+                                );
+                                launch_requested |= should_launch;
+                                status
+                            }
                         }) {}
+                    }
+                    if stop_title_requested {
+                        if let Some(handle) = input_session {
+                            // Retire Vulkan work before releasing the runtime
+                            // that owns guest resources pinned by those submissions.
+                            shutdown_active_window(&mut active_vulkan_window);
+                            let status = unsafe { peanuts_title_session_stop_and_release(handle) };
+                            if status == TITLE_SESSION_OK {
+                                launcher.set_status("Title stopped. Select another NSP package.");
+                            } else {
+                                launcher.set_status(format!("Title stop failed (status {status})."));
+                            }
+                        }
+                    }
+                    if launch_requested && active_title_session_handle().is_none() {
+                        if let Err(error) = launch_selected_nsp(&app, &mut launcher) {
+                            launcher.set_status(error);
+                        } else {
+                            frame_pacer.set_target_fps(launcher.target_fps());
+                        }
                     }
                 }
                 PollEvent::Main(MainEvent::LostFocus | MainEvent::Pause | MainEvent::Stop) => {
@@ -1317,12 +1531,77 @@ pub fn android_main(app: AndroidApp) {
             last_memory_policy_update = Some(now);
         }
 
+
+        // Build the Vulkan presentation device only after an authenticated NSP
+        // title session is active. While the launcher is visible, the NativeWindow
+        // is software-rendered and is not owned by a Vulkan swapchain.
+        if active_vulkan_window.is_none() && active_title_session_handle().is_some() {
+            if let Some(window) = app.native_window() {
+                match create_active_vulkan_window(window) {
+                    Ok(active) => active_vulkan_window = Some(active),
+                    Err(error) => {
+                        eprintln!("Peanuts Vulkan title-window creation failed: {error}");
+                        if let Some(handle) = active_title_session_handle() {
+                            let _ = unsafe { peanuts_title_session_stop_and_release(handle) };
+                        }
+                        launcher.set_status(format!("Vulkan startup failed: {error}"));
+                    }
+                }
+            }
+        }
+
         if !frame_pacer.should_render(Instant::now()) {
             continue;
         }
 
-        // Android event polling remains responsive, but rendering is paced at
-        // 60 FPS by default (or 30 FPS when the title policy selects it). On
+
+        if active_vulkan_window.is_none() {
+            if let Some(window) = app.native_window() {
+                if let Err(error) = launcher_framebuffer::render(&window, &launcher) {
+                    eprintln!("Peanuts launcher render failed: {error}");
+                }
+            }
+            frame_pacer.frame_rendered(Instant::now());
+            continue;
+        }
+
+        // Advance the authenticated guest scheduler once per paced frame.
+        // A fixed instruction budget keeps UI input, Vulkan presentation and
+        // Android low-memory callbacks responsive while the CPU backend is still
+        // a bring-up interpreter rather than a full-speed Switch CPU core.
+        if let Some(session_handle) = active_title_session_handle() {
+            let mut step = PeanutsTitleSessionStepReport::default();
+            let budget = GUEST_INSTRUCTIONS_PER_FRAME
+                .min(MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE);
+            let status = unsafe {
+                peanuts_title_session_run_slice(session_handle, budget, &mut step)
+            };
+            if status != TITLE_SESSION_OK {
+                eprintln!("Peanuts guest CPU slice failed (status {status}); stopping the title session.");
+                shutdown_active_window(&mut active_vulkan_window);
+                let _ = unsafe { peanuts_title_session_stop_and_release(session_handle) };
+                launcher.set_status(format!("Guest execution stopped (status {status})."));
+                continue;
+            }
+            if step.process_state == 6 || step.process_state == 7 {
+                eprintln!(
+                    "Peanuts guest process reached terminal state {} after {} slices.",
+                    step.process_state,
+                    step.slices_completed
+                );
+                shutdown_active_window(&mut active_vulkan_window);
+                let _ = unsafe { peanuts_title_session_stop_and_release(session_handle) };
+                launcher.set_status(if step.process_state == 7 {
+                    "Guest process faulted. Check the runtime log."
+                } else {
+                    "Guest process exited."
+                });
+                continue;
+            }
+        }
+
+        // Android event polling remains responsive, and the launcher selection
+        // controls the fixed native 30/60 FPS render cadence. On
         // the 120 Hz Phone (3a) display, 60 FPS uses every second refresh and
         // avoids the previous ~120 FPS render loop while preserving FIFO vsync.
         if let Some(active) = active_vulkan_window.as_mut() {
