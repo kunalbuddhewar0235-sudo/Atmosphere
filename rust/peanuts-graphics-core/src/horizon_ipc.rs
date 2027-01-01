@@ -13966,6 +13966,35 @@ mod registered_service_request_reply_tests {
         owner_runtime.release_process_services(&mut owner_process);
     }
 
+
+    #[test]
+    fn process_ipc_runtime_charges_hid_shared_memory_to_title_system_pool() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let mut runtime = GuestIpcRuntime::new_with_memory_pools(pools.clone());
+
+        let object_id = runtime.ensure_hid_shared_memory().unwrap();
+        assert_eq!(
+            runtime.hid_shared_memory.as_ref().map(HidSharedMemory::object_id),
+            Some(object_id),
+        );
+        assert_eq!(
+            pools.snapshot().system_core_used_bytes,
+            (HID_SHARED_MEMORY_SIZE as u64) * 2,
+        );
+
+        runtime.hid_shared_memory = None;
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
 }
 
 /// Module-level core-initialization ABI guard.
