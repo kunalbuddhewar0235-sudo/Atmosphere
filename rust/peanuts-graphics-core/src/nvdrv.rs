@@ -542,7 +542,7 @@ impl NvMapDevice {
         self.objects[index].address = address;
         self.objects[index].identity = Some(identity);
 
-        let mut output = input.to_vec();
+        let mut output = try_clone_input(input)?;
         write_u32(&mut output, 12, align)?;
         Ok(output)
     }
@@ -598,7 +598,7 @@ impl NvMapDevice {
         }
         let index = self.object_index_by_handle(handle)?;
         let object = self.objects[index];
-        let mut output = input.to_vec();
+        let mut output = try_clone_input(input)?;
         write_u64(&mut output, 8, 0)?;
         write_u32(&mut output, 16, object.size)?;
         write_u32(&mut output, 20, 0)?;
@@ -644,7 +644,7 @@ impl NvMapDevice {
             6 => 0,                                   // Compression parameter is unused.
             _ => return Err(NvDrvError::InvalidArgument),
         };
-        let mut output = input.to_vec();
+        let mut output = try_clone_input(input)?;
         write_u32(&mut output, 8, value)?;
         Ok(output)
     }
@@ -804,14 +804,14 @@ impl NvHostAsGpuDevice {
             base: split, page_size: big_page_size, pages: big_pages,
         });
         self.initialized = true;
-        Ok(input.to_vec())
+        try_clone_input(input)
     }
 
     fn get_va_regions(&self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 64)?;
         let small = self.small_region.ok_or(NvDrvError::InvalidState)?;
         let big = self.big_region.ok_or(NvDrvError::InvalidState)?;
-        let mut output = input.to_vec();
+        let mut output = try_clone_input(input)?;
         write_u32(&mut output, 8, 0x30)?;
         write_u32(&mut output, 12, 0)?;
         encode_va_region(&mut output, 16, small)?;
@@ -854,7 +854,7 @@ impl NvHostAsGpuDevice {
             memory.reserve_gpu_va(pages, page_size, alignment)?
         };
         self.reservations.push(NvGpuReservation { base: gpu_va, pages, page_size });
-        let mut output = input.to_vec();
+        let mut output = try_clone_input(input)?;
         write_u64(&mut output, 16, gpu_va)?;
         Ok(output)
     }
@@ -872,7 +872,7 @@ impl NvHostAsGpuDevice {
         }).ok_or(NvDrvError::InvalidAddress)?;
         memory.free_gpu_va(gpu_va, pages, page_size)?;
         self.reservations.remove(index);
-        Ok(input.to_vec())
+        try_clone_input(input)
     }
 
     /// Legacy Switch MAP_BUFFER maps the complete NvMap allocation. Its
@@ -910,7 +910,7 @@ impl NvHostAsGpuDevice {
         let mapped = self.map_buffer_ex(&extended, nvmap, memory)?;
         let gpu_va = read_u64(&mapped, 32)?;
         let page_size = read_u32(&mapped, 12)?;
-        let mut output = input.to_vec();
+        let mut output = try_clone_input(input)?;
         write_u32(&mut output, 12, page_size)?;
         write_u64(&mut output, 16, gpu_va)?;
         Ok(output)
@@ -936,7 +936,7 @@ impl NvHostAsGpuDevice {
             return Err(NvDrvError::NotSupported);
         }
         let mapped = self.map_buffer_ex(&input[..40], nvmap, memory)?;
-        let mut output = input.to_vec();
+        let mut output = try_clone_input(input)?;
         output[..40].copy_from_slice(&mapped);
         Ok(output)
     }
@@ -1131,7 +1131,7 @@ impl NvHostAsGpuDevice {
             }
             return Err(error);
         }
-        let mut output = input.to_vec();
+        let mut output = try_clone_input(input)?;
         write_u32(&mut output, 12, page_size)?;
         write_u64(&mut output, 32, gpu_va as i64 as u64)?;
         Ok(output)
@@ -1160,7 +1160,7 @@ impl NvHostAsGpuDevice {
             }
         }
         self.mappings.remove(index);
-        Ok(input.to_vec())
+        try_clone_input(input)
     }
 
     fn close<M: NvDrvMemoryApi>(
@@ -1219,7 +1219,7 @@ impl NvHostAsGpuDevice {
             if existing != fd { return Err(NvDrvError::Busy); }
         }
         self.channel_fd = Some(fd);
-        Ok(input.to_vec())
+        try_clone_input(input)
     }
 }
 
@@ -1302,7 +1302,7 @@ impl NvHostGpuDevice {
             }
         }
         self.nvmap_fd = Some(fd);
-        Ok(input.to_vec())
+        try_clone_input(input)
     }
 
     fn set_timeout(&self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
@@ -1341,14 +1341,14 @@ impl NvHostGpuDevice {
         // dereferenced by this ioctl.
         let notifier_memory = read_u32(input, 16)?;
         self.error_notifier_enabled = notifier_memory != 0;
-        Ok(input.to_vec())
+        try_clone_input(input)
     }
 
     fn get_zero_module_value(input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 8)?;
         // Switch documents GET_WAITBASE as always zero and GET_MODMUTEX as a
         // stub that returns zero. Preserve the caller's module identifier.
-        let mut output = input.to_vec();
+        let mut output = try_clone_input(input)?;
         write_u32(&mut output, 4, 0)?;
         Ok(output)
     }
@@ -1368,7 +1368,7 @@ impl NvHostGpuDevice {
         let value = syncpoints.read_min(
             crate::nvhost_syncpoint::DEFAULT_GRAPHICS_CHANNEL_SYNCPOINT_ID,
         ).map_err(|_| NvDrvError::InvalidArgument)?;
-        let mut output = input.to_vec();
+        let mut output = try_clone_input(input)?;
         write_u32(&mut output, 4, value)?;
         Ok(output)
     }
@@ -1395,7 +1395,7 @@ impl NvHostGpuDevice {
         // decodes the GPFIFO SetObject method. The object-context allocation
         // ioctl is accepted for the common initialization sequence and
         // returns the compatibility object id used by libnx (zero).
-        let mut output = input.to_vec();
+        let mut output = try_clone_input(input)?;
         write_u64(&mut output, 8, 0)?;
         Ok(output)
     }
@@ -1416,7 +1416,7 @@ impl NvHostGpuDevice {
             2 => {}
             _ => return Err(NvDrvError::InvalidArgument),
         }
-        Ok(input.to_vec())
+        try_clone_input(input)
     }
 
     fn event_id_enabled(&self, event_id: u32) -> bool {
@@ -1428,7 +1428,7 @@ impl NvHostGpuDevice {
         // The guest address is opaque metadata here. The emulator does not
         // dereference guest notifier storage through this legacy ioctl.
         self.user_data_address = read_u64(input, 0)?;
-        Ok(input.to_vec())
+        try_clone_input(input)
     }
 
     fn get_user_data(&self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
@@ -1471,7 +1471,7 @@ impl NvHostGpuDevice {
             return Err(NvDrvError::NotSupported);
         }
         self.gpfifo_capacity = entries;
-        Ok(input.to_vec())
+        try_clone_input(input)
     }
 
     fn alloc_gpfifo_ex2(
@@ -1502,7 +1502,7 @@ impl NvHostGpuDevice {
         let fence_value = syncpoints.read_min(
             crate::nvhost_syncpoint::DEFAULT_GRAPHICS_CHANNEL_SYNCPOINT_ID,
         ).map_err(|_| NvDrvError::InvalidState)?;
-        let mut output = input.to_vec();
+        let mut output = try_clone_input(input)?;
         write_u32(&mut output, 12,
             crate::nvhost_syncpoint::DEFAULT_GRAPHICS_CHANNEL_SYNCPOINT_ID)?;
         write_u32(&mut output, 16, fence_value)?;
@@ -1630,7 +1630,7 @@ impl NvHostGpuDevice {
             .allocate_submission_id()
             .map_err(|_| NvDrvError::CounterExhausted)?;
 
-        let mut output = input.to_vec();
+        let mut output = try_clone_input(input)?;
         if wants_fence_get {
             // Only `max_value` advances here. `min_value` stays at the last
             // real GPU-completed threshold until `complete_gpu_submission`
@@ -1697,7 +1697,7 @@ impl NvHostCtrlDevice {
             signaled: false,
             wait: None,
         };
-        Ok(input.to_vec())
+        try_clone_input(input)
     }
 
     fn unregister_event(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
@@ -1709,7 +1709,7 @@ impl NvHostCtrlDevice {
             return Err(NvDrvError::InvalidHandle);
         }
         *event = NvHostUserEvent::default();
-        Ok(input.to_vec())
+        try_clone_input(input)
     }
 
     fn signal_event(&mut self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
@@ -1722,7 +1722,7 @@ impl NvHostCtrlDevice {
         }
         event.signaled = true;
         event.wait = None;
-        Ok(input.to_vec())
+        try_clone_input(input)
     }
 
     /// Legacy synchronous EVENT_WAIT. If the fence is already reached it
@@ -1755,7 +1755,7 @@ impl NvHostCtrlDevice {
             id: syncpoint_id,
             value: threshold,
         }).map_err(|_| NvDrvError::InvalidArgument)?;
-        let mut output = input.to_vec();
+        let mut output = try_clone_input(input)?;
         self.last_wait_timed_out = !reached;
         if reached {
             if requested_event_id != 0 {
@@ -1830,7 +1830,7 @@ impl NvHostCtrlDevice {
             threshold,
         });
         self.refresh_events(syncpoints);
-        Ok(input.to_vec())
+        try_clone_input(input)
     }
 
     fn refresh_events(&mut self, syncpoints: &NvHostSyncpointTable) {
@@ -1854,12 +1854,12 @@ impl NvHostCtrlDevice {
                 *event = NvHostUserEvent::default();
             }
         }
-        Ok(input.to_vec())
+        try_clone_input(input)
     }
 
     fn max_event_fifo_channel(&self, input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
         require_len(input, 4)?;
-        let mut output = input.to_vec();
+        let mut output = try_clone_input(input)?;
         // The Switch application event FIFO is disabled in this backend.
         write_u32(&mut output, 0, 0)?;
         Ok(output)
@@ -2151,7 +2151,10 @@ impl NvDrvManager {
                 if reply.output.len() != 24 {
                     return NvDrvReply::failure(NvResultCode::InvalidSize);
                 }
-                let mut output = input.to_vec();
+                let mut output = match try_clone_input(input) {
+                    Ok(output) => output,
+                    Err(error) => return NvDrvReply::failure(error.result()),
+                };
                 output[16..24].copy_from_slice(&reply.output[16..24]);
                 reply.output = output;
             }
@@ -2197,7 +2200,10 @@ impl NvDrvManager {
             && raw_command == NVHOST_IOCTL_CTRL_MODULE_MUTEX
         {
             return match self.ioctl_nvhost_ctrl_module_mutex(fd, input) {
-                Ok(()) => NvDrvReply::success(input.to_vec()),
+                Ok(()) => match try_clone_input(input) {
+                    Ok(output) => NvDrvReply::success(output),
+                    Err(error) => NvDrvReply::failure(error.result()),
+                },
                 Err(error) => NvDrvReply::failure(error.result()),
             };
         }
@@ -2374,7 +2380,7 @@ impl NvDrvManager {
             NVMAP_IOC_CREATE => {
                 require_len(input, 8)?;
                 let handle = nvmap.create(read_u32(input, 0)?)?;
-                let mut output = input.to_vec();
+                let mut output = try_clone_input(input)?;
                 write_u32(&mut output, 4, handle)?;
                 Ok(output)
             }
@@ -2389,7 +2395,7 @@ impl NvDrvManager {
                 }
                 nvmap.objects[index].ref_count = nvmap.objects[index].ref_count
                     .checked_add(1).ok_or(NvDrvError::CounterExhausted)?;
-                let mut output = input.to_vec();
+                let mut output = try_clone_input(input)?;
                 write_u32(&mut output, 4, nvmap.objects[index].handle)?;
                 Ok(output)
             }
@@ -2402,7 +2408,7 @@ impl NvDrvManager {
                 let index = nvmap.object_index_by_handle(handle)?;
                 // GET_ID is valid for a newly-created object too; FROM_ID and
                 // PARAM still require an allocated NvMap object.
-                let mut output = input.to_vec();
+                let mut output = try_clone_input(input)?;
                 write_u32(&mut output, 0, nvmap.objects[index].id)?;
                 Ok(output)
             }
@@ -2482,7 +2488,7 @@ impl NvDrvManager {
             NVHOST_CTRL_GPU_PMU_GET_LOAD => Err(NvDrvError::NotSupported),
             NVHOST_CTRL_GPU_GET_GPU_TIME => {
                 require_len(input, 16)?;
-                let mut output = input.to_vec();
+                let mut output = try_clone_input(input)?;
                 write_u64(&mut output, 0, monotonic_gpu_timestamp_ns())?;
                 write_u64(&mut output, 8, 0)?;
                 Ok(output)
@@ -2496,7 +2502,7 @@ impl NvDrvManager {
                 {
                     return Err(NvDrvError::InvalidArgument);
                 }
-                let mut output = input.to_vec();
+                let mut output = try_clone_input(input)?;
                 write_u64(&mut output, 0, GM20B_GPU_CHARACTERISTICS_SIZE as u64)?;
                 let base = 16;
                 // Switch returns this fixed 0xA0 GM20B structure inline.
@@ -2541,7 +2547,7 @@ impl NvDrvManager {
                 // returns the first mask through inline_output; legacy Ioctl1
                 // receives it in the trailing tcp_mask field.
                 let _ignored_buffer_address = address;
-                let mut output = input.to_vec();
+                let mut output = try_clone_input(input)?;
                 output[16..24].fill(0);
                 write_u32(&mut output, 16, if size == 0 { 0 } else { GM20B_GPU_TPC_MASKS })?;
                 Ok(output)
@@ -2569,7 +2575,7 @@ impl NvDrvManager {
                 require_len(input, 8)?;
                 let id = read_u32(input, 0)?;
                 let value = syncpoints.read_min(id).map_err(map_err)?;
-                let mut output = input.to_vec();
+                let mut output = try_clone_input(input)?;
                 write_u32(&mut output, 4, value)?;
                 Ok(output)
             }
@@ -2577,7 +2583,7 @@ impl NvDrvManager {
                 require_len(input, 8)?;
                 let id = read_u32(input, 0)?;
                 let value = syncpoints.read_max(id).map_err(map_err)?;
-                let mut output = input.to_vec();
+                let mut output = try_clone_input(input)?;
                 write_u32(&mut output, 4, value)?;
                 Ok(output)
             }
@@ -2586,7 +2592,7 @@ impl NvDrvManager {
                 let id = read_u32(input, 0)?;
                 syncpoints.increment_cpu(id).map_err(map_err)?;
                 device.refresh_events(syncpoints);
-                Ok(input.to_vec())
+                try_clone_input(input)
             }
             NVHOST_IOCTL_CTRL_SYNCPT_WAIT => {
                 require_len(input, 12)?;
@@ -2601,12 +2607,12 @@ impl NvDrvManager {
                     if syncpoints.is_reached(NvHostFence { id, value: thresh })
                         .map_err(map_err)?
                     {
-                        return Ok(input.to_vec());
+                        return try_clone_input(input);
                     }
                     return Err(NvDrvError::NotSupported);
                 }
                 syncpoints.poll_wait_zero_timeout(id, thresh).map_err(map_err)?;
-                Ok(input.to_vec())
+                try_clone_input(input)
             }
             NVHOST_IOCTL_CTRL_SYNCPT_WAITEX => {
                 require_len(input, 16)?;
@@ -2624,7 +2630,7 @@ impl NvDrvManager {
                 } else {
                     syncpoints.poll_wait_zero_timeout(id, thresh).map_err(map_err)?
                 };
-                let mut output = input.to_vec();
+                let mut output = try_clone_input(input)?;
                 write_u32(&mut output, 12, value)?;
                 Ok(output)
             }
@@ -4428,6 +4434,14 @@ fn monotonic_gpu_timestamp_ns() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
+fn try_clone_input(input: &[u8]) -> Result<Vec<u8>, NvDrvError> {
+    let mut output = Vec::new();
+    output.try_reserve_exact(input.len())
+        .map_err(|_| NvDrvError::AllocationFailure)?;
+    output.extend_from_slice(input);
+    Ok(output)
+}
+
 fn ioctl_fixed_output(input: &[u8], expected: usize) -> Result<Vec<u8>, NvDrvError> {
     if input.is_empty() {
         let mut output = Vec::new();
@@ -4436,7 +4450,7 @@ fn ioctl_fixed_output(input: &[u8], expected: usize) -> Result<Vec<u8>, NvDrvErr
         Ok(output)
     } else {
         require_len(input, expected)?;
-        Ok(input.to_vec())
+        try_clone_input(input)
     }
 }
 

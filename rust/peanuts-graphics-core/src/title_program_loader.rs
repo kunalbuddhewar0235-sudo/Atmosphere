@@ -15,10 +15,13 @@ use crate::{
     },
     cnmt_title_loader::VerifiedCnmt,
     guest_memory::GuestMemory,
+    guest_memory_pools::GuestMemoryPools,
     nca_filesystem::{
         with_authenticated_nca_filesystem, with_authenticated_nca_filesystem_with_title_keys,
         with_authenticated_nca_filesystem_with_decrypted_header,
         with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header,
+        with_authenticated_nca_filesystem_with_decrypted_header_and_memory_pools,
+        with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header_and_memory_pools,
         NcaFilesystemOpenError,
     },
     npdm::AuthenticatedNpdmMetadata,
@@ -329,6 +332,66 @@ pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title(
     memory: &mut GuestMemory,
     module_base: u64,
 ) -> Result<LoadedAuthenticatedProgramNso, AuthenticatedProgramNsoLoadError> {
+    load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
+        package,
+        cnmt,
+        catalog,
+        prod_keys_contents,
+        title_keys_contents,
+        program_id_offset,
+        filesystem_index,
+        npdm_entry_name,
+        nso_entry_name,
+        memory,
+        module_base,
+        None,
+    )
+}
+
+pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools(
+    package: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    program_id_offset: u8,
+    filesystem_index: usize,
+    npdm_entry_name: &str,
+    nso_entry_name: &str,
+    memory: &mut GuestMemory,
+    module_base: u64,
+    memory_pools: &GuestMemoryPools,
+) -> Result<LoadedAuthenticatedProgramNso, AuthenticatedProgramNsoLoadError> {
+    load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
+        package,
+        cnmt,
+        catalog,
+        prod_keys_contents,
+        title_keys_contents,
+        program_id_offset,
+        filesystem_index,
+        npdm_entry_name,
+        nso_entry_name,
+        memory,
+        module_base,
+        Some(memory_pools),
+    )
+}
+
+fn load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
+    package: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    program_id_offset: u8,
+    filesystem_index: usize,
+    npdm_entry_name: &str,
+    nso_entry_name: &str,
+    memory: &mut GuestMemory,
+    module_base: u64,
+    memory_pools: Option<&GuestMemoryPools>,
+) -> Result<LoadedAuthenticatedProgramNso, AuthenticatedProgramNsoLoadError> {
     let matched = verify_program_nca(package, cnmt, catalog, program_id_offset)
         .map_err(AuthenticatedProgramNsoLoadError::Program)?;
 
@@ -364,24 +427,51 @@ pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title(
         })
     };
 
-    let loaded = match title_keys_contents {
-        Some(title_keys) => with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header(
-            &matched,
-            prod_keys_contents,
-            title_keys,
-            filesystem_index,
-            |verified_data, nca_header, _, decrypted_main_header| {
-                load_from_verified_data(verified_data, nca_header, decrypted_main_header)
-            },
-        ),
-        None => with_authenticated_nca_filesystem_with_decrypted_header(
-            &matched,
-            prod_keys_contents,
-            filesystem_index,
-            |verified_data, nca_header, _, decrypted_main_header| {
-                load_from_verified_data(verified_data, nca_header, decrypted_main_header)
-            },
-        ),
+    let loaded = match (title_keys_contents, memory_pools) {
+        (Some(title_keys), Some(pools)) => {
+            with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header_and_memory_pools(
+                &matched,
+                prod_keys_contents,
+                title_keys,
+                filesystem_index,
+                pools,
+                |verified_data, nca_header, _, decrypted_main_header| {
+                    load_from_verified_data(verified_data, nca_header, decrypted_main_header)
+                },
+            )
+        }
+        (Some(title_keys), None) => {
+            with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header(
+                &matched,
+                prod_keys_contents,
+                title_keys,
+                filesystem_index,
+                |verified_data, nca_header, _, decrypted_main_header| {
+                    load_from_verified_data(verified_data, nca_header, decrypted_main_header)
+                },
+            )
+        }
+        (None, Some(pools)) => {
+            with_authenticated_nca_filesystem_with_decrypted_header_and_memory_pools(
+                &matched,
+                prod_keys_contents,
+                filesystem_index,
+                pools,
+                |verified_data, nca_header, _, decrypted_main_header| {
+                    load_from_verified_data(verified_data, nca_header, decrypted_main_header)
+                },
+            )
+        }
+        (None, None) => {
+            with_authenticated_nca_filesystem_with_decrypted_header(
+                &matched,
+                prod_keys_contents,
+                filesystem_index,
+                |verified_data, nca_header, _, decrypted_main_header| {
+                    load_from_verified_data(verified_data, nca_header, decrypted_main_header)
+                },
+            )
+        }
     }
     .map_err(AuthenticatedProgramNsoLoadError::NcaFilesystem)?;
 

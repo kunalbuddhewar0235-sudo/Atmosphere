@@ -6,13 +6,18 @@
 //! NCA filesystem's hierarchical SHA-256 verification before its unique CNMT
 //! entry is accepted after its own trailing digest and structural checks.
 
+use crate::guest_memory_pools::GuestMemoryPools;
+
 use crate::{
     cnmt_catalog::is_canonical_nca_entry_name,
     cnmt_title_loader::{
-        load_verified_cnmt_from_nca_pfs0_auto, VerifiedCnmt, VerifiedCnmtLoadError,
+        load_verified_cnmt_from_nca_pfs0_auto,
+        load_verified_cnmt_from_nca_pfs0_auto_with_memory_pools,
+        VerifiedCnmt, VerifiedCnmtLoadError,
     },
     nca_filesystem::{
         inspect_nca_content_type, with_authenticated_metadata_nca_filesystem_from_package_entry,
+        with_authenticated_metadata_nca_filesystem_from_package_entry_with_memory_pools,
         NcaFilesystemOpenError, NCA_CONTENT_TYPE_META,
     },
     package::{
@@ -58,6 +63,39 @@ pub fn discover_verified_cnmt_from_pfs0_package(
     title_keys_contents: Option<&[u8]>,
     filesystem_index: usize,
 ) -> Result<VerifiedCnmt, MetadataNcaDiscoveryError> {
+    discover_verified_cnmt_from_pfs0_package_inner(
+        source,
+        prod_keys_contents,
+        title_keys_contents,
+        filesystem_index,
+        None,
+    )
+}
+
+/// Pool-aware metadata discovery for production title loading.
+pub fn discover_verified_cnmt_from_pfs0_package_with_memory_pools(
+    source: &dyn ReadAt,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    memory_pools: &GuestMemoryPools,
+) -> Result<VerifiedCnmt, MetadataNcaDiscoveryError> {
+    discover_verified_cnmt_from_pfs0_package_inner(
+        source,
+        prod_keys_contents,
+        title_keys_contents,
+        filesystem_index,
+        Some(memory_pools),
+    )
+}
+
+fn discover_verified_cnmt_from_pfs0_package_inner(
+    source: &dyn ReadAt,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    memory_pools: Option<&GuestMemoryPools>,
+) -> Result<VerifiedCnmt, MetadataNcaDiscoveryError> {
     let package = Pfs0Archive::parse(source).map_err(MetadataNcaDiscoveryError::Pfs0)?;
     let mut candidates_scanned = 0usize;
     let mut first_header_error = None;
@@ -88,15 +126,27 @@ pub fn discover_verified_cnmt_from_pfs0_package(
             continue;
         }
 
-        let cnmt = with_authenticated_metadata_nca_filesystem_from_package_entry(
-            &entry_source,
-            prod_keys_contents,
-            title_keys_contents,
-            filesystem_index,
-            |verified_data, _metadata, _filesystem| {
-                load_verified_cnmt_from_nca_pfs0_auto(verified_data)
-            },
-        )
+        let cnmt = match memory_pools {
+            Some(pools) => with_authenticated_metadata_nca_filesystem_from_package_entry_with_memory_pools(
+                &entry_source,
+                prod_keys_contents,
+                title_keys_contents,
+                filesystem_index,
+                pools,
+                |verified_data, _metadata, _filesystem| {
+                    load_verified_cnmt_from_nca_pfs0_auto_with_memory_pools(verified_data, pools)
+                },
+            ),
+            None => with_authenticated_metadata_nca_filesystem_from_package_entry(
+                &entry_source,
+                prod_keys_contents,
+                title_keys_contents,
+                filesystem_index,
+                |verified_data, _metadata, _filesystem| {
+                    load_verified_cnmt_from_nca_pfs0_auto(verified_data)
+                },
+            ),
+        }
         .map_err(MetadataNcaDiscoveryError::NcaFilesystem)?
         .map_err(MetadataNcaDiscoveryError::Cnmt)?;
 
@@ -124,6 +174,39 @@ pub fn discover_verified_cnmt_from_xci_package(
     prod_keys_contents: &[u8],
     title_keys_contents: Option<&[u8]>,
     filesystem_index: usize,
+) -> Result<VerifiedCnmt, MetadataNcaDiscoveryError> {
+    discover_verified_cnmt_from_xci_package_inner(
+        source,
+        prod_keys_contents,
+        title_keys_contents,
+        filesystem_index,
+        None,
+    )
+}
+
+/// Pool-aware XCI metadata discovery used by production title loading.
+pub fn discover_verified_cnmt_from_xci_package_with_memory_pools(
+    source: &dyn ReadAt,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    memory_pools: &GuestMemoryPools,
+) -> Result<VerifiedCnmt, MetadataNcaDiscoveryError> {
+    discover_verified_cnmt_from_xci_package_inner(
+        source,
+        prod_keys_contents,
+        title_keys_contents,
+        filesystem_index,
+        Some(memory_pools),
+    )
+}
+
+fn discover_verified_cnmt_from_xci_package_inner(
+    source: &dyn ReadAt,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    memory_pools: Option<&GuestMemoryPools>,
 ) -> Result<VerifiedCnmt, MetadataNcaDiscoveryError> {
     let inspection = XciReader::parse(source).map_err(MetadataNcaDiscoveryError::Xci)?;
     let mut candidates_scanned = 0usize;
@@ -155,15 +238,27 @@ pub fn discover_verified_cnmt_from_xci_package(
             continue;
         }
 
-        let cnmt = with_authenticated_metadata_nca_filesystem_from_package_entry(
-            &entry_source,
-            prod_keys_contents,
-            title_keys_contents,
-            filesystem_index,
-            |verified_data, _metadata, _filesystem| {
-                load_verified_cnmt_from_nca_pfs0_auto(verified_data)
-            },
-        )
+        let cnmt = match memory_pools {
+            Some(pools) => with_authenticated_metadata_nca_filesystem_from_package_entry_with_memory_pools(
+                &entry_source,
+                prod_keys_contents,
+                title_keys_contents,
+                filesystem_index,
+                pools,
+                |verified_data, _metadata, _filesystem| {
+                    load_verified_cnmt_from_nca_pfs0_auto_with_memory_pools(verified_data, pools)
+                },
+            ),
+            None => with_authenticated_metadata_nca_filesystem_from_package_entry(
+                &entry_source,
+                prod_keys_contents,
+                title_keys_contents,
+                filesystem_index,
+                |verified_data, _metadata, _filesystem| {
+                    load_verified_cnmt_from_nca_pfs0_auto(verified_data)
+                },
+            ),
+        }
         .map_err(MetadataNcaDiscoveryError::NcaFilesystem)?
         .map_err(MetadataNcaDiscoveryError::Cnmt)?;
 
