@@ -528,4 +528,87 @@ mod tests {
             Err(VerifiedCnmtLoadError::Pfs0(Pfs0Error::EntryNotFound))
         );
     }
+
+    #[test]
+    fn pool_aware_cnmt_loader_charges_retained_metadata_until_last_owner_drops() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+
+        let cnmt = make_cnmt();
+        let (fs_header, storage, info) = make_verified_nca_fixture(&cnmt);
+        let section = SliceSource::new(&storage[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE]);
+        let verified = verify_nca_section_and_open_pfs0(
+            &fs_header,
+            info,
+            storage.len() as u64,
+            &section,
+            false,
+        ).unwrap();
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+
+        let parsed = load_verified_cnmt_from_nca_pfs0_with_memory_pools(
+            &verified,
+            CNMT_ENTRY_NAME,
+            &pools,
+        ).unwrap();
+        assert_eq!(parsed.summary().title_id, 0x0100_abcd_1234_0000);
+        let retained = pools.snapshot().system_core_used_bytes;
+        assert!(retained > 0);
+
+        let clone = parsed.clone();
+        drop(parsed);
+        assert_eq!(pools.snapshot().system_core_used_bytes, retained);
+        drop(clone);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
+    #[test]
+    fn pool_aware_cnmt_loader_refuses_input_when_system_temporary_budget_is_full() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES, SYSTEM_CORE_DISCIPLINE_BYTES,
+        };
+
+        let cnmt = make_cnmt();
+        let (fs_header, storage, info) = make_verified_nca_fixture(&cnmt);
+        let section = SliceSource::new(&storage[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE]);
+        let verified = verify_nca_section_and_open_pfs0(
+            &fs_header,
+            info,
+            storage.len() as u64,
+            &section,
+            false,
+        ).unwrap();
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let filler = pools.reserve_system_core(SYSTEM_CORE_DISCIPLINE_BYTES).unwrap();
+
+        assert!(matches!(
+            load_verified_cnmt_from_nca_pfs0_with_memory_pools(
+                &verified,
+                CNMT_ENTRY_NAME,
+                &pools,
+            ),
+            Err(VerifiedCnmtLoadError::MemoryPool(
+                GuestMemoryPoolError::PoolExhausted,
+            )),
+        ));
+        assert_eq!(
+            pools.snapshot().system_core_used_bytes,
+            SYSTEM_CORE_DISCIPLINE_BYTES,
+        );
+
+        drop(filler);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
 }
