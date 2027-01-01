@@ -698,11 +698,11 @@ fn prepare_guest_color_target_for_batch(
     if batch.draws.is_empty() {
         if guest_color_target.is_some() {
             cancel_prepared_native_gpu_submission(
-                &mut pending_serial,
-                &mut pending_session,
-                &mut pending_resource_ids,
-                &mut pending_write_resource_ids,
-                &mut next_serial,
+                pending_serial,
+                pending_session,
+                pending_resource_ids,
+                pending_write_resource_ids,
+                next_serial,
                 manager,
             )?;
             *guest_color_target = None;
@@ -737,11 +737,11 @@ fn prepare_guest_color_target_for_batch(
     let Some(descriptor) = selected else {
         if guest_color_target.is_some() {
             cancel_prepared_native_gpu_submission(
-                &mut pending_serial,
-                &mut pending_session,
-                &mut pending_resource_ids,
-                &mut pending_write_resource_ids,
-                &mut next_serial,
+                pending_serial,
+                pending_session,
+                pending_resource_ids,
+                pending_write_resource_ids,
+                next_serial,
                 manager,
             )?;
             *guest_color_target = None;
@@ -772,11 +772,11 @@ fn prepare_guest_color_target_for_batch(
     });
     if !already_bound {
         cancel_prepared_native_gpu_submission(
-                &mut pending_serial,
-                &mut pending_session,
-                &mut pending_resource_ids,
-                &mut pending_write_resource_ids,
-                &mut next_serial,
+                pending_serial,
+                pending_session,
+                pending_resource_ids,
+                pending_write_resource_ids,
+                next_serial,
                 manager,
             )?;
         let target = gpu.create_guest_color_target(manager, descriptor)
