@@ -114,20 +114,12 @@ pub fn choose_swapchain_image_count(minimum: u32, maximum: u32) -> Option<u32> {
 
 /// Prefer identity presentation so Android's compositor applies the
 /// current display rotation. Selecting currentTransform is a pre-rotation
-/// contract: the application must rotate every rendered vertex itself.
-/// This renderer does not yet pre-rotate guest and UI shaders, so claiming
-/// that transform produced sideways landscape UI on portrait-native devices.
+/// contract and is unsafe until every guest and UI vertex shader pre-rotates.
 pub fn choose_surface_pre_transform(
     supported: vk::SurfaceTransformFlagsKHR,
-    current: vk::SurfaceTransformFlagsKHR,
 ) -> Option<vk::SurfaceTransformFlagsKHR> {
-    if supported.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
-        return Some(vk::SurfaceTransformFlagsKHR::IDENTITY);
-    }
-    if !current.is_empty() && supported.contains(current) {
-        return Some(current);
-    }
-    None
+    supported.contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
+        .then_some(vk::SurfaceTransformFlagsKHR::IDENTITY)
 }
 
 pub fn choose_composite_alpha(
@@ -251,6 +243,7 @@ mod android {
         NoColorAttachmentUsage,
         InvalidWindowExtent,
         NoCompositeAlphaMode,
+        NoIdentitySurfaceTransform,
         InitializationInvariant,
     }
 
@@ -890,8 +883,7 @@ mod android {
                 .ok_or(VulkanAndroidBootstrapError::NoCompositeAlphaMode)?;
             let pre_transform = choose_surface_pre_transform(
                 capabilities.supported_transforms,
-                capabilities.current_transform,
-            ).ok_or(VulkanAndroidBootstrapError::InvalidWindowExtent)?;
+            ).ok_or(VulkanAndroidBootstrapError::NoIdentitySurfaceTransform)?;
 
             if self.swapchain.is_some() {
                 unsafe { self.device.device_wait_idle()?; }
@@ -1603,32 +1595,16 @@ mod tests {
         let supported = vk::SurfaceTransformFlagsKHR::IDENTITY
             | vk::SurfaceTransformFlagsKHR::ROTATE_90;
         assert_eq!(
-            choose_surface_pre_transform(
-                supported,
-                vk::SurfaceTransformFlagsKHR::ROTATE_90,
-            ),
+            choose_surface_pre_transform(supported),
             Some(vk::SurfaceTransformFlagsKHR::IDENTITY),
         );
     }
 
     #[test]
-    fn falls_back_to_current_transform_only_when_identity_is_unavailable() {
+    fn rejects_surfaces_that_require_unimplemented_application_prerotation() {
         let supported = vk::SurfaceTransformFlagsKHR::ROTATE_90
             | vk::SurfaceTransformFlagsKHR::ROTATE_270;
-        assert_eq!(
-            choose_surface_pre_transform(
-                supported,
-                vk::SurfaceTransformFlagsKHR::ROTATE_90,
-            ),
-            Some(vk::SurfaceTransformFlagsKHR::ROTATE_90),
-        );
-        assert_eq!(
-            choose_surface_pre_transform(
-                vk::SurfaceTransformFlagsKHR::ROTATE_90,
-                vk::SurfaceTransformFlagsKHR::ROTATE_270,
-            ),
-            None,
-        );
+        assert_eq!(choose_surface_pre_transform(supported), None);
     }
 
     #[test]
