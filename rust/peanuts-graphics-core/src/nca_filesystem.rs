@@ -189,6 +189,41 @@ fn read_and_decrypt_nca_header(
     Ok(decrypted)
 }
 
+/// Authenticates and decodes the NCA main header and selected filesystem
+/// header, without exposing section data or claiming that its inner integrity
+/// tree was verified. Callers must already have authenticated the containing
+/// CNMT and matched the complete NCA payload hash.
+pub fn inspect_authenticated_nca_filesystem_header(
+    entry: &dyn ReadAt,
+    prod_keys_contents: &[u8],
+    filesystem_index: usize,
+) -> Result<(NcaMainHeaderMetadataFfi, NcaFsHeaderMetadata), NcaFilesystemOpenError> {
+    let decrypted = read_and_decrypt_nca_header(entry, prod_keys_contents)?;
+    let _sign1 = crate::nca_header_signature::verify_production_nca_header_sign1(
+        &decrypted.plaintext[..0x400],
+    )
+    .map_err(NcaFilesystemOpenError::HeaderSign1)?;
+    let info = *decrypted.metadata.file_systems.get(filesystem_index)
+        .ok_or(NcaFilesystemOpenError::FileSystemIndexOutOfRange)?;
+    if info.start_sector == 0 || info.end_sector <= info.start_sector {
+        return Err(NcaFilesystemOpenError::FileSystemMissing);
+    }
+    let header_start = SECTION_HEADER_OFFSET.checked_add(
+        filesystem_index.checked_mul(SECTION_HEADER_SIZE)
+            .ok_or(NcaFilesystemOpenError::FileSystemIndexOutOfRange)?
+    ).ok_or(NcaFilesystemOpenError::FileSystemIndexOutOfRange)?;
+    let header_end = header_start.checked_add(SECTION_HEADER_SIZE)
+        .ok_or(NcaFilesystemOpenError::FileSystemIndexOutOfRange)?;
+    let header = decrypted.plaintext.get(header_start..header_end)
+        .ok_or(NcaFilesystemOpenError::FileSystemIndexOutOfRange)?;
+    let filesystem = parse_nca_fs_header(header)
+        .map_err(NcaFilesystemOpenError::FileSystemHeader)?;
+    if !entry.is_stable() {
+        return Err(NcaFilesystemOpenError::SourceChanged);
+    }
+    Ok((decrypted.metadata, filesystem))
+}
+
 /// Read the decrypted NCA content type for candidate filtering only.
 /// This is structural metadata, not authentication; callers must subsequently
 /// use the authenticated filesystem opener before trusting any NCA contents.

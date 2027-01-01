@@ -68,7 +68,7 @@ use crate::metadata_nca_loader::{
     MetadataNcaDiscoveryError,
 };
 use crate::nca_filesystem::{
-    read_authenticated_nca_romfs_file,
+    inspect_authenticated_nca_filesystem_header, read_authenticated_nca_romfs_file,
     with_authenticated_nca_filesystem_auto,
     with_authenticated_nca_filesystem_auto_with_title_keys,
     NcaFilesystemOpenError,
@@ -266,6 +266,7 @@ fn validate_content_package_catalog(
     source: &dyn ReadAt,
     cnmt: &VerifiedCnmt,
     verify_filesystems: bool,
+    allow_bktr_update_metadata: bool,
     prod_keys_contents: &[u8],
     title_keys_contents: Option<&[u8]>,
     filesystem_index: usize,
@@ -277,7 +278,7 @@ fn validate_content_package_catalog(
     if &magic == b"PFS0" {
         let package = Pfs0Archive::parse(source).map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
         return validate_pfs0_catalog(
-            &package, cnmt, verify_filesystems,
+            &package, cnmt, verify_filesystems, allow_bktr_update_metadata,
             prod_keys_contents, title_keys_contents, filesystem_index,
         );
     }
@@ -293,7 +294,7 @@ fn validate_content_package_catalog(
     let package = Pfs0Archive::parse(&secure_source)
         .map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
     validate_pfs0_catalog(
-        &package, cnmt, verify_filesystems,
+        &package, cnmt, verify_filesystems, allow_bktr_update_metadata,
         prod_keys_contents, title_keys_contents, filesystem_index,
     )
 }
@@ -302,6 +303,7 @@ fn validate_pfs0_catalog(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
     verify_filesystems: bool,
+    allow_bktr_update_metadata: bool,
     prod_keys_contents: &[u8],
     title_keys_contents: Option<&[u8]>,
     filesystem_index: usize,
@@ -312,29 +314,48 @@ fn validate_pfs0_catalog(
         for record in cnmt.content_records() {
             let matched = catalog.verify_nca_content_hash_default(package, &record.content_id)
                 .map_err(AuthenticatedTitleRuntimeError::NcaContentHash)?;
-            let actual_content_type = match title_keys_contents {
+            let authenticated_filesystem = match title_keys_contents {
                 Some(title_keys) => with_authenticated_nca_filesystem_auto_with_title_keys(
-                    &matched,
-                    prod_keys_contents,
-                    title_keys,
-                    filesystem_index,
-                    |_verified_data, metadata, _filesystem| metadata.content_type,
+                    &matched, prod_keys_contents, title_keys, filesystem_index,
+                    |_verified_data, metadata, filesystem| (metadata.content_type, filesystem),
                 ),
                 None => with_authenticated_nca_filesystem_auto(
-                    &matched,
-                    prod_keys_contents,
-                    filesystem_index,
-                    |_verified_data, metadata, _filesystem| metadata.content_type,
+                    &matched, prod_keys_contents, filesystem_index,
+                    |_verified_data, metadata, filesystem| (metadata.content_type, filesystem),
                 ),
-            }
-            .map_err(AuthenticatedTitleRuntimeError::NcaFilesystem)?;
-
+            };
+            let (actual_content_type, filesystem_metadata) = match authenticated_filesystem {
+                Ok(value) => value,
+                Err(NcaFilesystemOpenError::FileSystemHeader(
+                    crate::nca_fs_header::NcaFsHeaderError::UnsupportedStorageTransform,
+                )) if allow_bktr_update_metadata => {
+                    // The complete NCA already matched the authenticated CNMT
+                    // content hash. Accept only its signed BKTR RomFS metadata;
+                    // never treat its relocated section as a flat IVFC mount.
+                    let (metadata, filesystem) = inspect_authenticated_nca_filesystem_header(
+                        &matched, prod_keys_contents, filesystem_index,
+                    ).map_err(AuthenticatedTitleRuntimeError::NcaFilesystem)?;
+                    if !filesystem.has_patch_layer
+                        || filesystem.fs_type != crate::nca_fs_header::NcaFsType::RomFs
+                        || filesystem.hash_type != crate::nca_fs_header::NcaHashType::HierarchicalIntegrity
+                    {
+                        return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(
+                            NcaFilesystemOpenError::FileSystemHeader(
+                                crate::nca_fs_header::NcaFsHeaderError::UnsupportedStorageTransform,
+                            ),
+                        ));
+                    }
+                    (metadata.content_type, filesystem)
+                }
+                Err(error) => return Err(AuthenticatedTitleRuntimeError::NcaFilesystem(error)),
+            };
             if actual_content_type != record.content_type {
                 return Err(AuthenticatedTitleRuntimeError::NcaContentTypeMismatch {
                     expected: record.content_type,
                     actual: actual_content_type,
                 });
             }
+            let _ = filesystem_metadata;
         }
     }
     Ok(())
@@ -601,6 +622,7 @@ impl AuthenticatedTitleRuntime {
             base_source,
             &base_cnmt,
             true,
+            false,
             prod_keys_contents,
             title_keys_contents,
             config.filesystem_index,
@@ -621,7 +643,7 @@ impl AuthenticatedTitleRuntime {
             // Updates may replace more than the executable NCA. Verify every
             // payload so a corrupt patch cannot be partially accepted.
             validate_content_package_catalog(
-                *source, &cnmt, true,
+                *source, &cnmt, true, true,
                 prod_keys_contents, title_keys_contents, config.filesystem_index,
             )?;
             update_cnmt_values.push(cnmt);
@@ -642,7 +664,7 @@ impl AuthenticatedTitleRuntime {
             // DLC content is not considered available until every package NCA
             // matches its authenticated CNMT SHA-256 and declared size.
             validate_content_package_catalog(
-                *source, &cnmt, true,
+                *source, &cnmt, true, false,
                 prod_keys_contents, title_keys_contents, config.filesystem_index,
             )?;
             add_on_cnmt_values.push(cnmt);
