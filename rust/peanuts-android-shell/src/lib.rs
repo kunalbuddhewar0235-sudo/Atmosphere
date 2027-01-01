@@ -1239,20 +1239,98 @@ fn export_diagnostic_logs(ui: &mut DiagnosticUiModel) {
 }
 
 #[cfg(target_os = "android")]
+fn run_native_gpu_memory_probe(
+    gpu: Option<&VulkanAndroidDevice>,
+    initialization_detail: &str,
+) -> Result<String, String> {
+    let gpu = gpu.ok_or_else(|| "NO ACTIVE VULKAN DEVICE; INITIALIZATION DETAIL: ".to_owned()
+        + initialization_detail)?;
+    let manager = gpu.tegra_gpu_memory_manager().ok_or_else(|| {
+        format!("NATIVE GPU MEMORY MANAGER IS UNAVAILABLE; INITIALIZATION DETAIL: {initialization_detail}")
+    })?;
+    let before = manager.stats();
+    let payload = [0x50u8, 0x45, 0x41, 0x4E, 0x55, 0x54, 0x53, 0x21];
+    let allocation = manager.allocate(
+        DEVICE_GUEST_PAGE_BYTES,
+        DEVICE_GUEST_PAGE_BYTES,
+        ResourceAccess::ReadWrite,
+    ).map_err(|error| format!("4 KIB VULKAN BACKING ALLOCATION FAILED: {error:?}"))?;
+
+    let operation = (|| -> Result<(), String> {
+        manager.write_cpu(allocation, 0, &payload)
+            .map_err(|error| format!("MAPPED CPU WRITE FAILED: {error:?}"))?;
+        manager.flush_cpu_writes(allocation, 0, payload.len() as u64)
+            .map_err(|error| format!("VULKAN HOST WRITE FLUSH FAILED: {error:?}"))?;
+        let readback = manager.read_cpu(allocation, 0, payload.len())
+            .map_err(|error| format!("VULKAN MAPPED READBACK FAILED: {error:?}"))?;
+        if readback.as_slice() != payload {
+            return Err(format!("VULKAN READBACK MISMATCH: expected={payload:02x?}; actual={readback:02x?}"));
+        }
+        Ok(())
+    })();
+
+    let release = manager.release(allocation);
+    let after = manager.stats();
+    if let Err(error) = release {
+        return Err(format!("GPU BUFFER PROBE CLEANUP FAILED; allocation remains registered: {error:?}; operation={operation:?}"));
+    }
+    if let Err(error) = operation {
+        return Err(format!("{error}; probe allocation was released"));
+    }
+    if after.allocation_count != before.allocation_count
+        || after.used_bytes != before.used_bytes
+    {
+        return Err(format!(
+            "GPU BUFFER PROBE DID NOT RESTORE LIVE ACCOUNTING: allocations {} -> {}; used {} -> {} bytes",
+            before.allocation_count,
+            after.allocation_count,
+            before.used_bytes,
+            after.used_bytes,
+        ));
+    }
+    let backing_pool = manager.backing_pool_stats();
+    Ok(format!(
+        "4 KIB VULKAN BUFFER ALLOCATED, CPU-WRITTEN, FLUSHED, READ BACK AND VERIFIED; RELEASE RESTORED LIVE ACCOUNTING; live={} bytes; budget={} bytes; cached_pool_bytes={}",
+        after.used_bytes,
+        after.total_budget_bytes,
+        backing_pool.map_or(0, |stats| stats.allocated_bytes),
+    ))
+}
+
+#[cfg(target_os = "android")]
+fn run_and_record_gpu_memory_probe(
+    ui: &mut DiagnosticUiModel,
+    gpu: Option<&VulkanAndroidDevice>,
+    initialization_detail: &str,
+) {
+    let started = Instant::now();
+    let result = run_native_gpu_memory_probe(gpu, initialization_detail);
+    let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    ui.record_gpu_memory_probe(result, elapsed);
+}
+
+#[cfg(target_os = "android")]
 fn dispatch_diagnostic_ui_action(
     action: DiagnosticUiAction,
     ui: &mut DiagnosticUiModel,
+    gpu: Option<&VulkanAndroidDevice>,
+    gpu_initialization_detail: &str,
 ) -> InputStatus {
     match action {
         DiagnosticUiAction::None => InputStatus::Unhandled,
         DiagnosticUiAction::RunAllTests => {
             ui.push_log(DiagnosticLogLevel::Info, "USER STARTED ALL ON-DEVICE DIAGNOSTICS");
             ui.run_all_tests();
+            run_and_record_gpu_memory_probe(ui, gpu, gpu_initialization_detail);
             InputStatus::Handled
         }
         DiagnosticUiAction::RunTest(id) => {
             ui.push_log(DiagnosticLogLevel::Info, "USER STARTED ONE ON-DEVICE DIAGNOSTIC");
-            ui.run_test(id);
+            if id == "guest-gpu-memory" {
+                run_and_record_gpu_memory_probe(ui, gpu, gpu_initialization_detail);
+            } else {
+                ui.run_test(id);
+            }
             InputStatus::Handled
         }
         DiagnosticUiAction::OpenFolderPicker => {
@@ -1275,6 +1353,8 @@ fn dispatch_diagnostic_ui_action(
 fn handle_diagnostic_ui_input(
     input: &InputEvent<'_>,
     ui: &mut DiagnosticUiModel,
+    gpu: Option<&VulkanAndroidDevice>,
+    gpu_initialization_detail: &str,
     surface_width: u32,
     surface_height: u32,
 ) -> InputStatus {
@@ -1293,7 +1373,9 @@ fn handle_diagnostic_ui_input(
     };
     let previous_revision = ui.revision();
     let action = ui.handle_touch(pointer.x(), pointer.y(), surface_width, surface_height);
-    let action_status = dispatch_diagnostic_ui_action(action, ui);
+    let action_status = dispatch_diagnostic_ui_action(
+        action, ui, gpu, gpu_initialization_detail,
+    );
     if ui.revision() != previous_revision && action_status == InputStatus::Unhandled {
         InputStatus::Handled
     } else {
@@ -1546,9 +1628,17 @@ pub fn android_main(app: AndroidApp) {
                     if let Ok(mut input_events) = app.input_events_iter() {
                         while input_events.next(|input| {
                             input_events_seen = input_events_seen.saturating_add(1);
+                            let active_gpu = active_vulkan_window.as_ref()
+                                .map(|active| &active._gpu);
+                            let gpu_initialization_detail = active_vulkan_window.as_ref()
+                                .map_or("VULKAN DEVICE HAS NOT BEEN INITIALIZED", |active| {
+                                    active.gpu_memory_diagnostic.detail.as_str()
+                                });
                             let ui_status = handle_diagnostic_ui_input(
                                 input,
                                 &mut diagnostic_ui,
+                                active_gpu,
+                                gpu_initialization_detail,
                                 touch_width,
                                 touch_height,
                             );
