@@ -2572,16 +2572,33 @@ impl VulkanGraphicsDrawExecutor {
             let (vertex_module, vertex_digest, fragment_module, fragment_digest) =
                 if let Some(pair) = guest_pair {
                     validate_draw_inputs_for_guest_shaders(&draw.plan, pair)?;
+                    validate_dual_source_blend_request(
+                        blend_state,
+                        &self.graphics_limits,
+                        pair.has_secondary_fragment_output,
+                    )?;
                     let (vertex_module, vertex_digest) = self.get_or_create_guest_shader_module(
                         &pair.vertex_spirv,
                         pair.vertex_digest,
                     )?;
-                    let (fragment_module, fragment_digest) = self.get_or_create_guest_shader_module(
-                        &pair.fragment_spirv,
-                        pair.fragment_digest,
-                    )?;
+                    let (fragment_module, fragment_digest) = if blend_state.uses_dual_source() {
+                        let remapped = remap_dual_source_fragment_output(&pair.fragment_spirv)
+                            .map_err(VulkanGraphicsExecutorError::DualSourceOutputRemap)?;
+                        let remapped_digest = spirv_digest(&remapped);
+                        self.get_or_create_guest_shader_module(&remapped, remapped_digest)?
+                    } else {
+                        self.get_or_create_guest_shader_module(
+                            &pair.fragment_spirv,
+                            pair.fragment_digest,
+                        )?
+                    };
                     (vertex_module, vertex_digest, fragment_module, fragment_digest)
                 } else {
+                    validate_dual_source_blend_request(
+                        blend_state,
+                        &self.graphics_limits,
+                        false,
+                    )?;
                     #[cfg(any(test, feature = "bringup-diagnostics"))]
                     {
                         validate_bootstrap_passthrough_inputs(&draw.plan)?;
