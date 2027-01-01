@@ -22,9 +22,9 @@
 //! this path. One single-layer PITCH B197 RT0 target is supported through an
 //! offscreen Vulkan color attachment and native guest-buffer upload/writeback.
 //! General control flow, filtered sampler instructions, block-linear/array
-//! render targets, MRT, depth/stencil, constant-color and dual-source blending,
-//! and full Maxwell viewport/scissor translation remain unsupported and must
-//! fail closed.
+//! render targets, MRT, depth/stencil, constant-color and dual-source blend
+//! factors, logic operations, and full Maxwell viewport/scissor translation
+//! remain unsupported and must fail closed.
 
 use crate::guest_gpu_memory_map::GuestGpuBufferIdentity;
 use crate::maxwell_blend_state::{
