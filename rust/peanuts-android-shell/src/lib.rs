@@ -663,19 +663,23 @@ fn native_bindings_for_batch(
 
 #[cfg(target_os = "android")]
 fn cancel_prepared_native_gpu_submission(
-    active: &mut ActiveVulkanWindow,
+    pending_serial: &mut Option<u64>,
+    pending_session: &mut Option<u64>,
+    pending_resource_ids: &mut Vec<u64>,
+    pending_write_resource_ids: &mut Vec<u64>,
+    next_serial: &mut u64,
     manager: &TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
 ) -> Result<(), String> {
-    let Some(serial) = active.pending_gpu_memory_submission_serial else {
+    let Some(serial) = *pending_serial else {
         return Ok(());
     };
     manager.cancel_submission(serial)
         .map_err(|error| format!("prepared native GPU submission {serial} cancellation failed: {error:?}"))?;
-    active.pending_gpu_memory_submission_serial = None;
-    active.pending_gpu_memory_session_handle = None;
-    active.pending_gpu_memory_resource_ids.clear();
-    active.pending_gpu_memory_write_resource_ids.clear();
-    active.next_gpu_memory_submission_serial = serial.checked_add(1).unwrap_or(0);
+    *pending_serial = None;
+    *pending_session = None;
+    pending_resource_ids.clear();
+    pending_write_resource_ids.clear();
+    *next_serial = serial.checked_add(1).unwrap_or(0);
     Ok(())
 }
 
@@ -687,7 +691,14 @@ fn prepare_guest_color_target_for_batch(
 ) -> Result<Option<GpuAllocationIdentity>, String> {
     if batch.draws.is_empty() {
         if active.guest_color_target.is_some() {
-            cancel_prepared_native_gpu_submission(active, manager)?;
+            cancel_prepared_native_gpu_submission(
+                &mut active.pending_gpu_memory_submission_serial,
+                &mut active.pending_gpu_memory_session_handle,
+                &mut active.pending_gpu_memory_resource_ids,
+                &mut active.pending_gpu_memory_write_resource_ids,
+                &mut active.next_gpu_memory_submission_serial,
+                manager,
+            )?;
             active.guest_color_target = None;
         }
         return Ok(None);
@@ -719,7 +730,14 @@ fn prepare_guest_color_target_for_batch(
 
     let Some(descriptor) = selected else {
         if active.guest_color_target.is_some() {
-            cancel_prepared_native_gpu_submission(active, manager)?;
+            cancel_prepared_native_gpu_submission(
+                &mut active.pending_gpu_memory_submission_serial,
+                &mut active.pending_gpu_memory_session_handle,
+                &mut active.pending_gpu_memory_resource_ids,
+                &mut active.pending_gpu_memory_write_resource_ids,
+                &mut active.next_gpu_memory_submission_serial,
+                manager,
+            )?;
             active.guest_color_target = None;
         }
         return Ok(None);
@@ -747,7 +765,14 @@ fn prepare_guest_color_target_for_batch(
             && target.writeback_byte_len() == byte_len
     });
     if !already_bound {
-        cancel_prepared_native_gpu_submission(active, manager)?;
+        cancel_prepared_native_gpu_submission(
+                &mut active.pending_gpu_memory_submission_serial,
+                &mut active.pending_gpu_memory_session_handle,
+                &mut active.pending_gpu_memory_resource_ids,
+                &mut active.pending_gpu_memory_write_resource_ids,
+                &mut active.next_gpu_memory_submission_serial,
+                manager,
+            )?;
         let target = active._gpu.create_guest_color_target(manager, descriptor)
             .map_err(|error| format!("B197 guest color-target Vulkan allocation failed: {error:?}"))?;
         if target.allocation() != resolved.allocation
@@ -779,7 +804,14 @@ fn prepare_native_gpu_submission(
     if active.pending_gpu_memory_submission_serial.is_some()
         && active.pending_gpu_memory_session_handle != Some(session_handle)
     {
-        cancel_prepared_native_gpu_submission(active, manager)?;
+        cancel_prepared_native_gpu_submission(
+                &mut active.pending_gpu_memory_submission_serial,
+                &mut active.pending_gpu_memory_session_handle,
+                &mut active.pending_gpu_memory_resource_ids,
+                &mut active.pending_gpu_memory_write_resource_ids,
+                &mut active.next_gpu_memory_submission_serial,
+                manager,
+            )?;
     }
 
     active.guest_buffer_upload_cache.retire_other_sessions(session_handle)?;
@@ -834,7 +866,14 @@ fn prepare_native_gpu_submission(
         && active.pending_gpu_memory_resource_ids == resource_ids
         && active.pending_gpu_memory_write_resource_ids == gpu_write_resource_ids;
     if active.pending_gpu_memory_submission_serial.is_some() && !pending_matches {
-        cancel_prepared_native_gpu_submission(active, manager)?;
+        cancel_prepared_native_gpu_submission(
+                &mut active.pending_gpu_memory_submission_serial,
+                &mut active.pending_gpu_memory_session_handle,
+                &mut active.pending_gpu_memory_resource_ids,
+                &mut active.pending_gpu_memory_write_resource_ids,
+                &mut active.next_gpu_memory_submission_serial,
+                manager,
+            )?;
     }
     if active.pending_gpu_memory_submission_serial.is_none() {
         let serial = active.next_gpu_memory_submission_serial;
@@ -1170,7 +1209,14 @@ fn reconcile_guest_gpu_cache_session(
         && active.pending_gpu_memory_session_handle != current_session
     {
         if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
-            if let Err(error) = cancel_prepared_native_gpu_submission(active, manager) {
+            if let Err(error) = cancel_prepared_native_gpu_submission(
+                &mut active.pending_gpu_memory_submission_serial,
+                &mut active.pending_gpu_memory_session_handle,
+                &mut active.pending_gpu_memory_resource_ids,
+                &mut active.pending_gpu_memory_write_resource_ids,
+                &mut active.next_gpu_memory_submission_serial,
+                manager,
+            ) {
                 eprintln!("Stale queued native GPU submission remains pinned: {error}");
             }
         } else {
