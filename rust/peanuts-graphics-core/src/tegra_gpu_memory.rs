@@ -13,6 +13,7 @@ use crate::submission_tracker::SubmissionTracker;
 use crate::tegra_gpu_address_space::{GpuAddressSpaceError, TegraGpuAddressSpace};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 pub const GPU_MEMORY_RESOURCE_KIND: u32 = 1;
@@ -122,7 +123,12 @@ pub struct GpuMemoryStats {
     pub prepared_submission_count: usize,
     pub submitted_resource_references: usize,
     pub used_bytes: u64,
+    /// Admission ceiling for live suballocation bytes after pool reserve.
     pub budget_bytes: u64,
+    /// Aggregate GPU share supplied by the Android guest-memory policy.
+    pub total_budget_bytes: u64,
+    /// Fixed physical shared-block reserve included in total_budget_bytes.
+    pub pool_reserve_bytes: u64,
     pub completed_submission_serial: u64,
 }
 
@@ -188,10 +194,48 @@ pub struct TegraGpuMemoryManager<B: GpuMemoryBackend> {
     submission_tracker: SubmissionTracker,
     vram: VramManager,
     page_size: u32,
+    pool_reserve_bytes: u64,
+    total_budget_bytes: AtomicU64,
     state: Mutex<ManagerState<B::Backing>>,
 }
 impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
-    pub fn new(backend: B, address_space: TegraGpuAddressSpace, page_size: u32, budget_bytes: u64) -> Option<Self> {
+    /// Construct a manager whose full GPU share includes a separately bounded
+    /// physical shared-block reserve. Live suballocations receive only the
+    /// remainder; the two limits can never add up to more than the total share.
+    pub(crate) fn new_with_pool_reserve(
+        backend: B,
+        address_space: TegraGpuAddressSpace,
+        page_size: u32,
+        total_budget_bytes: u64,
+        pool_reserve_bytes: u64,
+    ) -> Option<Self> {
+        if page_size == 0
+            || total_budget_bytes == 0
+            || pool_reserve_bytes >= total_budget_bytes
+        {
+            return None;
+        }
+        let live_budget_bytes = total_budget_bytes.checked_sub(pool_reserve_bytes)?;
+        Some(Self {
+            backend,
+            address_space,
+            resource_registry: ResourceRegistry::new(),
+            submission_tracker: SubmissionTracker::new(),
+            vram: VramManager::new(live_budget_bytes, DEFAULT_SOFT_LIMIT_PERCENT)?,
+            page_size,
+            pool_reserve_bytes,
+            total_budget_bytes: AtomicU64::new(total_budget_bytes),
+            state: Mutex::new(ManagerState::default()),
+        })
+    }
+
+    /// Construct a manager without a separately accounted backend pool reserve.
+    pub fn new(
+        backend: B,
+        address_space: TegraGpuAddressSpace,
+        page_size: u32,
+        budget_bytes: u64,
+    ) -> Option<Self> {
         if page_size == 0 || budget_bytes == 0 { return None; }
         Some(Self {
             backend,
@@ -200,6 +244,8 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             submission_tracker: SubmissionTracker::new(),
             vram: VramManager::new(budget_bytes, DEFAULT_SOFT_LIMIT_PERCENT)?,
             page_size,
+            pool_reserve_bytes: 0,
+            total_budget_bytes: AtomicU64::new(budget_bytes),
             state: Mutex::new(ManagerState::default()),
         })
     }
@@ -905,6 +951,24 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
         Ok(())
     }
 
+    /// Update the aggregate GPU share from Android memory pressure. Keep the
+    /// shared-block reserve inside that total and reduce only future live
+    /// allocation admission. Existing resources and submission pins survive.
+    pub fn set_budget_limit(&self, total_budget_bytes: u64) -> GpuMemoryStats {
+        let live_budget_bytes = total_budget_bytes.saturating_sub(self.pool_reserve_bytes);
+        self.vram.set_budget_limit(live_budget_bytes);
+        self.total_budget_bytes.store(total_budget_bytes, Ordering::Release);
+        self.stats()
+    }
+
+    pub fn total_budget_bytes(&self) -> u64 {
+        self.total_budget_bytes.load(Ordering::Acquire)
+    }
+
+    pub fn pool_reserve_bytes(&self) -> u64 {
+        self.pool_reserve_bytes
+    }
+
     pub fn backing_pool_stats(&self) -> Option<GpuBackingPoolStats> {
         self.backend.backing_pool_stats()
     }
@@ -919,6 +983,8 @@ impl<B: GpuMemoryBackend> TegraGpuMemoryManager<B> {
             submitted_resource_references: state.submissions.values().map(|s| s.resource_ids.len()).sum(),
             used_bytes: vram.used_bytes,
             budget_bytes: vram.budget_bytes,
+            total_budget_bytes: self.total_budget_bytes(),
+            pool_reserve_bytes: self.pool_reserve_bytes,
             completed_submission_serial: tracker.completed_serial,
         }
     }
@@ -1197,6 +1263,73 @@ mod tests {
         manager.release(first).unwrap();
         assert_eq!(manager.stats().used_bytes, 0);
         assert_eq!(backend.allocation_count(), 0);
+    }
+
+    #[test]
+    fn budget_pressure_blocks_new_gpu_backings_but_preserves_live_resource_until_release() {
+        let backend = TestBackend::default();
+        let manager = manager(backend.clone());
+        let existing = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+
+        let reduced = manager.set_budget_limit(0);
+        assert_eq!(reduced.budget_bytes, 0);
+        assert_eq!(reduced.used_bytes, 0x1000);
+        assert_eq!(
+            manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite),
+            Err(GpuMemoryError::VramAccounting(crate::memory::STATUS_HARD_CAP_EXCEEDED)),
+        );
+        assert_eq!(backend.allocation_count(), 1);
+        assert_eq!(manager.stats().allocation_count, 1);
+
+        manager.set_budget_limit(0x2000);
+        let replacement = manager.allocate(0x1000, 0x1000, ResourceAccess::ReadWrite).unwrap();
+        manager.release(existing).unwrap();
+        manager.release(replacement).unwrap();
+        assert_eq!(backend.allocation_count(), 0);
+    }
+
+    #[test]
+    fn aggregate_budget_updates_keep_pool_reserve_inside_the_gpu_share() {
+        let backend = TestBackend::default();
+        let address_space = TegraGpuAddressSpace::new();
+        address_space.add_va_region(0x4000_0000, 4096, 64).unwrap();
+        let manager = TegraGpuMemoryManager::new_with_pool_reserve(
+            backend.clone(),
+            address_space,
+            4096,
+            100 * 1024,
+            20 * 1024,
+        ).unwrap();
+
+        let initial = manager.stats();
+        assert_eq!(initial.total_budget_bytes, 100 * 1024);
+        assert_eq!(initial.pool_reserve_bytes, 20 * 1024);
+        assert_eq!(initial.budget_bytes, 80 * 1024);
+
+        let reduced = manager.set_budget_limit(60 * 1024);
+        assert_eq!(reduced.total_budget_bytes, 60 * 1024);
+        assert_eq!(reduced.pool_reserve_bytes, 20 * 1024);
+        assert_eq!(reduced.budget_bytes, 40 * 1024);
+
+        let live = manager.allocate(40 * 1024, 4096, ResourceAccess::ReadWrite).unwrap();
+        let denied = manager.allocate(1, 4096, ResourceAccess::ReadWrite);
+        assert_eq!(
+            denied,
+            Err(GpuMemoryError::VramAccounting(crate::memory::STATUS_HARD_CAP_EXCEEDED)),
+        );
+        assert_eq!(manager.stats().used_bytes, 40 * 1024);
+
+        let suspended = manager.set_budget_limit(16 * 1024);
+        assert_eq!(suspended.total_budget_bytes, 16 * 1024);
+        assert_eq!(suspended.budget_bytes, 0);
+        assert_eq!(suspended.used_bytes, 40 * 1024);
+        assert_eq!(
+            manager.allocate(1, 4096, ResourceAccess::ReadWrite),
+            Err(GpuMemoryError::VramAccounting(crate::memory::STATUS_HARD_CAP_EXCEEDED)),
+        );
+
+        manager.release(live).unwrap();
+        assert_eq!(manager.stats().used_bytes, 0);
     }
 
     #[test]

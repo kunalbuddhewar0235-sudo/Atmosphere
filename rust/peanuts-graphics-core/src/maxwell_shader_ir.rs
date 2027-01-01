@@ -10,7 +10,7 @@
 //! provenance explicit and makes validation independent of a complicated
 //! cross-block dominance analysis.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 
 pub const SHADER_IR_VERSION: u32 = 1;
 pub const MAX_SHADER_BLOCKS: usize = 16_384;
@@ -18,15 +18,15 @@ pub const MAX_SHADER_INSTRUCTIONS: usize = 1_000_000;
 pub const MAX_SHADER_RESOURCES: usize = 4_096;
 
 #[repr(transparent)]
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BlockId(pub u32);
 
 #[repr(transparent)]
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ValueId(pub u32);
 
 #[repr(transparent)]
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ResourceId(pub u32);
 
 #[repr(u32)]
@@ -255,6 +255,7 @@ pub enum ValidationError {
     BranchArgumentType,
     InvalidConditionType,
     DiscardOutsideFragment,
+    AllocationFailure,
 }
 
 impl ShaderModule {
@@ -272,7 +273,9 @@ impl ShaderModule {
             return Err(ValidationError::TooManyResources);
         }
 
-        let mut blocks = BTreeMap::new();
+        let mut blocks = HashMap::new();
+        blocks.try_reserve(self.blocks.len())
+            .map_err(|_| ValidationError::AllocationFailure)?;
         let mut instruction_count = 0usize;
         for block in &self.blocks {
             if blocks.insert(block.id, block).is_some() {
@@ -295,8 +298,12 @@ impl ShaderModule {
             return Err(ValidationError::EntryBlockHasParameters);
         }
 
-        let mut resources = BTreeMap::new();
-        let mut bindings = BTreeSet::new();
+        let mut resources = HashMap::new();
+        resources.try_reserve(self.resources.len())
+            .map_err(|_| ValidationError::AllocationFailure)?;
+        let mut bindings = HashSet::new();
+        bindings.try_reserve(self.resources.len())
+            .map_err(|_| ValidationError::AllocationFailure)?;
         for resource in &self.resources {
             if resources.insert(resource.id, resource).is_some() {
                 return Err(ValidationError::DuplicateResource(resource.id));
@@ -309,9 +316,19 @@ impl ShaderModule {
             }
         }
 
-        let mut all_values = BTreeSet::new();
+        let value_capacity = self.blocks.iter().try_fold(0usize, |total, block| {
+            total.checked_add(block.parameters.len())
+                .and_then(|count| count.checked_add(block.instructions.len()))
+        }).ok_or(ValidationError::AllocationFailure)?;
+        let mut all_values = HashSet::new();
+        all_values.try_reserve(value_capacity)
+            .map_err(|_| ValidationError::AllocationFailure)?;
         for block in &self.blocks {
-            let mut local_values = BTreeMap::new();
+            let local_capacity = block.parameters.len().checked_add(block.instructions.len())
+                .ok_or(ValidationError::AllocationFailure)?;
+            let mut local_values = HashMap::new();
+            local_values.try_reserve(local_capacity)
+                .map_err(|_| ValidationError::AllocationFailure)?;
             for parameter in &block.parameters {
                 register_value(*parameter, &mut all_values, &mut local_values)?;
             }
@@ -357,8 +374,8 @@ impl ShaderModule {
 
 fn register_value(
     definition: ValueDefinition,
-    all_values: &mut BTreeSet<ValueId>,
-    local_values: &mut BTreeMap<ValueId, ValueType>,
+    all_values: &mut HashSet<ValueId>,
+    local_values: &mut HashMap<ValueId, ValueType>,
 ) -> Result<(), ValidationError> {
     if !definition.ty.is_valid() {
         return Err(ValidationError::InvalidValueType(definition.id));
@@ -372,14 +389,14 @@ fn register_value(
 
 fn get_type(
     value: ValueId,
-    values: &BTreeMap<ValueId, ValueType>,
+    values: &HashMap<ValueId, ValueType>,
 ) -> Result<ValueType, ValidationError> {
     values.get(&value).copied().ok_or(ValidationError::UndefinedValue(value))
 }
 
 fn get_resource<'a>(
     id: ResourceId,
-    resources: &'a BTreeMap<ResourceId, &'a ShaderResource>,
+    resources: &'a HashMap<ResourceId, &'a ShaderResource>,
 ) -> Result<&'a ShaderResource, ValidationError> {
     resources.get(&id).copied().ok_or(ValidationError::MissingResource(id))
 }
@@ -387,8 +404,8 @@ fn get_resource<'a>(
 fn validate_operation(
     operation: &Operation,
     result: Option<ValueDefinition>,
-    values: &BTreeMap<ValueId, ValueType>,
-    resources: &BTreeMap<ResourceId, &ShaderResource>,
+    values: &HashMap<ValueId, ValueType>,
+    resources: &HashMap<ResourceId, &ShaderResource>,
 ) -> Result<(), ValidationError> {
     let result_type = match result {
         Some(definition) if definition.ty.is_valid() => definition.ty,
@@ -558,8 +575,8 @@ fn validate_operation(
 fn validate_edge(
     target: BlockId,
     arguments: &[ValueId],
-    values: &BTreeMap<ValueId, ValueType>,
-    blocks: &BTreeMap<BlockId, &BasicBlock>,
+    values: &HashMap<ValueId, ValueType>,
+    blocks: &HashMap<BlockId, &BasicBlock>,
 ) -> Result<(), ValidationError> {
     let target_block = blocks.get(&target).ok_or(ValidationError::InvalidBranchTarget(target))?;
     if arguments.len() != target_block.parameters.len() {

@@ -362,6 +362,22 @@ impl VulkanFreeRangeAllocator {
         size: u64,
         alignment: u64,
     ) -> Result<Option<u64>, AshVulkanMemoryError> {
+        self.try_allocate_range_with(size, alignment, |ranges, additional| {
+            try_reserve_elements(ranges, additional)
+        })
+    }
+
+    /// Injectable reserve boundary for proving that failed split metadata
+    /// allocation leaves the existing free-range partition unchanged.
+    fn try_allocate_range_with(
+        &mut self,
+        size: u64,
+        alignment: u64,
+        reserve: impl FnOnce(
+            &mut Vec<VulkanMemoryRange>,
+            usize,
+        ) -> Result<(), AshVulkanMemoryError>,
+    ) -> Result<Option<u64>, AshVulkanMemoryError> {
         if size == 0 || alignment == 0 {
             return Ok(None);
         }
@@ -389,7 +405,7 @@ impl VulkanFreeRangeAllocator {
 
         // This is the only allocation point in the allocation path. Reserve
         // every needed partition slot before changing ownership metadata.
-        try_reserve_elements(&mut self.ranges, additional)?;
+        reserve(&mut self.ranges, additional)?;
 
         if prefix != 0 {
             self.ranges[index] = VulkanMemoryRange {
@@ -900,7 +916,7 @@ pub(crate) fn create_ash_vulkan_tegra_gpu_memory_manager(
     // suballocation bytes. Since every shared block is bounded by this reserve
     // and dedicated blocks are charged at their exact rounded size, the sum of
     // physical VkDeviceMemory allocations cannot exceed the caller's budget.
-    let (pool_reserve, live_backing_budget) = split_vulkan_memory_budget(budget_bytes)
+    let (pool_reserve, _live_backing_budget) = split_vulkan_memory_budget(budget_bytes)
         .ok_or(AshVulkanMemoryError::InvalidConfiguration)?;
     let backend = AshVulkanBufferMemoryBackend::default_config(
         device, memory_properties, non_coherent_atom_size,
@@ -908,8 +924,9 @@ pub(crate) fn create_ash_vulkan_tegra_gpu_memory_manager(
     let address_space = TegraGpuAddressSpace::new();
     address_space.add_va_region(gpu_va_base, page_size, page_count)
         .map_err(AshVulkanMemoryError::AddressSpace)?;
-    TegraGpuMemoryManager::new(backend, address_space, page_size, live_backing_budget)
-        .ok_or(AshVulkanMemoryError::ManagerInitializationFailed)
+    TegraGpuMemoryManager::new_with_pool_reserve(
+        backend, address_space, page_size, budget_bytes, pool_reserve,
+    ).ok_or(AshVulkanMemoryError::ManagerInitializationFailed)
 }
 
 impl GpuMemoryBackend for AshVulkanBufferMemoryBackend {
@@ -1462,6 +1479,24 @@ mod tests {
         assert!(allocator.release_range(b, 128));
         assert_eq!(allocator.ranges.capacity(), capacity_before_release);
         assert!(allocator.is_completely_free());
+    }
+
+    #[test]
+    fn free_range_split_metadata_failure_leaves_fragmentation_partition_unchanged() {
+        let mut allocator = VulkanFreeRangeAllocator::new(256);
+        assert_eq!(allocator.try_allocate_range(64, 64).unwrap(), Some(0));
+        assert_eq!(allocator.try_allocate_range(64, 64).unwrap(), Some(64));
+        assert!(allocator.release_range(0, 64));
+        let before = allocator.ranges.clone();
+
+        let result = allocator.try_allocate_range_with(
+            16,
+            64,
+            |_ranges, _additional| Err(AshVulkanMemoryError::MetadataAllocationFailure),
+        );
+        assert_eq!(result, Err(AshVulkanMemoryError::MetadataAllocationFailure));
+        assert_eq!(allocator.ranges, before);
+        assert!(allocator.partition_is_valid());
     }
 
     #[test]

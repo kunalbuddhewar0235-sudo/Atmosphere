@@ -1,6 +1,7 @@
 //! Rust-owned verifier for NCA HierarchicalSha256Hash sections.
 //! Storage reads use a narrow host callback; SHA-256 is computed in Rust.
 use core::{ffi::c_void, mem, ptr};
+use crate::guest_memory_pools::GuestMemoryPools;
 
 const FS_HEADER_SIZE: usize = 0x200;
 const HASH_SIZE: usize = 0x20;
@@ -27,6 +28,7 @@ const ERROR_HASH_REGION_TOO_LARGE: i32 = 15;
 const ERROR_HASH_REGION_TOO_SMALL: i32 = 16;
 const ERROR_ALLOCATION_FAILURE: i32 = 17;
 const ERROR_SOURCE_READ_FAILURE: i32 = 18;
+const ERROR_SYSTEM_MEMORY_BUDGET_EXCEEDED: i32 = 21;
 const ERROR_MASTER_HASH_MISMATCH: i32 = 19;
 const ERROR_DATA_HASH_MISMATCH: i32 = 20;
 const NO_MISMATCH: u64 = u64::MAX;
@@ -259,6 +261,7 @@ fn verify_inner_with_reader<F>(
     nca_entry_size: u64,
     mut read_exact: F,
     aes_ctr_plaintext_reads: bool,
+    memory_pools: Option<&GuestMemoryPools>,
 ) -> NcaSectionIntegrityResultFfi
 where
     F: FnMut(u64, &mut [u8]) -> bool,
@@ -266,6 +269,24 @@ where
     let layout = match parse_layout(header, fs_info, nca_entry_size, aes_ctr_plaintext_reads) {
         Ok(value) => value,
         Err(error) => return failure(error, 0, NO_MISMATCH),
+    };
+
+    // Reserve the exact hash-tree and one-block scratch footprint before
+    // allocating either buffer. The lease is held through the complete
+    // integrity walk and is released on every return path.
+    let scratch_bytes = match layout.hash_size.checked_add(layout.block_size)
+        .and_then(|bytes| bytes.checked_add(2 * 64))
+        .and_then(|bytes| u64::try_from(bytes).ok())
+    {
+        Some(bytes) => bytes,
+        None => return failure(ERROR_SYSTEM_MEMORY_BUDGET_EXCEEDED, 0, NO_MISMATCH),
+    };
+    let _scratch_reservation = match memory_pools {
+        Some(pools) => match pools.reserve_system_temporary(scratch_bytes.max(1)) {
+            Ok(reservation) => Some(reservation),
+            Err(_) => return failure(ERROR_SYSTEM_MEMORY_BUDGET_EXCEEDED, 0, NO_MISMATCH),
+        },
+        None => None,
     };
 
     let mut hash_bytes = Vec::new();
@@ -350,6 +371,26 @@ pub fn verify_nca_section_integrity_from_source(
     plaintext_section: &dyn crate::package::ReadAt,
     aes_ctr_plaintext_reads: bool,
 ) -> NcaSectionIntegrityResultFfi {
+    verify_nca_section_integrity_from_source_with_memory_pools(
+        fs_header,
+        fs_info,
+        nca_entry_size,
+        plaintext_section,
+        aes_ctr_plaintext_reads,
+        None,
+    )
+}
+
+/// Pool-aware variant used by the production title loader. The reserved
+/// System-core scratch budget covers both hash-tree and block-read buffers.
+pub fn verify_nca_section_integrity_from_source_with_memory_pools(
+    fs_header: &[u8],
+    fs_info: NcaFileSystemInfoFfi,
+    nca_entry_size: u64,
+    plaintext_section: &dyn crate::package::ReadAt,
+    aes_ctr_plaintext_reads: bool,
+    memory_pools: Option<&GuestMemoryPools>,
+) -> NcaSectionIntegrityResultFfi {
     if fs_header.len() < FS_HEADER_SIZE {
         return failure(ERROR_HEADER_TOO_SMALL, 0, NO_MISMATCH);
     }
@@ -395,6 +436,7 @@ pub fn verify_nca_section_integrity_from_source(
                 .is_ok()
         },
         aes_ctr_plaintext_reads,
+        memory_pools,
     );
 
     if !plaintext_section.is_stable() || plaintext_section.len() != section_size {
@@ -460,6 +502,7 @@ pub unsafe fn peanuts_nca_section_integrity_verify(
             ) != 0
         },
         aes_ctr_plaintext_reads != 0,
+        None,
     );
     unsafe { ptr::write(output, result) };
     result.error
@@ -619,6 +662,7 @@ mod tests {
             0xC00 + 0x5000,
             |offset, destination| read_memory(&storage, offset, destination),
             false,
+            None,
         );
         assert_eq!(result.error, ERROR_NONE);
         assert_eq!(result.blocks_verified, layout.block_count);
@@ -638,6 +682,7 @@ mod tests {
             0xC00 + 0x5000,
             |offset, destination| read_memory(&storage, offset, destination),
             false,
+            None,
         );
         assert_eq!(master_failure.error, ERROR_MASTER_HASH_MISMATCH);
         assert_eq!(master_failure.blocks_verified, 0);
@@ -650,6 +695,7 @@ mod tests {
             0xC00 + 0x5000,
             |offset, destination| read_memory(&storage, offset, destination),
             false,
+            None,
         );
         assert_eq!(data_failure.error, ERROR_DATA_HASH_MISMATCH);
         assert_eq!(data_failure.mismatch_block_index, 0);
@@ -832,4 +878,73 @@ mod tests {
         assert!(abi_self_check());
         assert_eq!(core::mem::size_of::<NcaSectionIntegrityResultFfi>(), 48);
     }
+
+    #[test]
+    fn pooled_nca_integrity_reserves_and_releases_system_scratch() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+
+        let (header, info, storage, layout) = valid_section_fixture();
+        let section_start = layout.section_offset as usize;
+        let section_end = section_start + 0x5000;
+        let source = SliceSource::new(&storage[section_start..section_end]);
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+
+        let result = verify_nca_section_integrity_from_source_with_memory_pools(
+            &header,
+            info,
+            0xC00 + 0x5000,
+            &source,
+            false,
+            Some(&pools),
+        );
+
+        assert_eq!(result.error, ERROR_NONE);
+        assert_eq!(result.blocks_verified, layout.block_count);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
+    #[test]
+    fn nca_integrity_fails_closed_when_system_scratch_budget_is_exhausted() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES, SYSTEM_CORE_DISCIPLINE_BYTES,
+        };
+
+        let (header, info, storage, layout) = valid_section_fixture();
+        let section_start = layout.section_offset as usize;
+        let section_end = section_start + 0x5000;
+        let source = SliceSource::new(&storage[section_start..section_end]);
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let scratch_bytes = (layout.hash_size + layout.block_size + 128) as u64;
+        let filler_bytes = SYSTEM_CORE_DISCIPLINE_BYTES - scratch_bytes + 1;
+        let filler = pools.reserve_system_core(filler_bytes).unwrap();
+
+        let result = verify_nca_section_integrity_from_source_with_memory_pools(
+            &header,
+            info,
+            0xC00 + 0x5000,
+            &source,
+            false,
+            Some(&pools),
+        );
+
+        assert_eq!(result.error, ERROR_SYSTEM_MEMORY_BUDGET_EXCEEDED);
+        assert_eq!(result.blocks_verified, 0);
+        assert_eq!(pools.snapshot().system_core_used_bytes, filler_bytes);
+
+        drop(filler);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
 }

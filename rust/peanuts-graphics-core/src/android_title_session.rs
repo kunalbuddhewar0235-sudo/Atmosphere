@@ -499,6 +499,28 @@ pub fn title_hid_input_snapshot(session_handle: u64) -> Result<HidInputSnapshot,
     Ok(state.snapshot())
 }
 
+/// Snapshot actual Application/Applet/System pool usage and launch-time ceilings
+/// for the active title. Diagnostic UI uses this instead of estimating live use.
+pub fn title_memory_pool_snapshot(
+    session_handle: u64,
+) -> Result<(
+    crate::guest_memory_pools::GuestMemoryPoolSnapshot,
+    crate::guest_memory_pools::GuestMemoryPoolPlan,
+), i32> {
+    if session_handle == 0 {
+        return Err(TITLE_SESSION_INVALID_ARGUMENT);
+    }
+    let sessions = registry().lock()
+        .map_err(|_| TITLE_SESSION_REGISTRY_POISONED)?;
+    let session = sessions.get(&session_handle)
+        .ok_or(TITLE_SESSION_NOT_FOUND)?;
+    let snapshot = session.runtime.memory_pool_snapshot()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+    let plan = session.runtime.memory_pool_plan()
+        .map_err(|_| TITLE_SESSION_RUNTIME_FAILED)?;
+    Ok((snapshot, plan))
+}
+
 pub unsafe fn peanuts_title_session_hid_update_key(
     session_handle: u64, device_id: i32, android_key_code: i32,
     pressed: u32, output_mapped: *mut u32,
@@ -1038,17 +1060,28 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
         return plan_status;
     }
 
-    unsafe {
+    // Keep the report's total unchanged, but pass only the CPU-side share
+    // into GuestMemoryPools. The Adreno allocator receives the disjoint GPU
+    // quarter from the same plan through the shell's GPU-budget update path.
+    let (cpu_guest_memory_budget_bytes, _) =
+        split_guest_memory_backing_budget(plan.guest_memory_budget_bytes);
+    let status = unsafe {
         peanuts_title_session_create_from_pfs0_owned_fd(
             owned_fd,
             prod_keys,
             prod_keys_size,
             title_keys,
             title_keys_size,
-            plan.guest_memory_budget_bytes,
+            cpu_guest_memory_budget_bytes,
             output,
         )
+    };
+    if status == TITLE_SESSION_OK {
+        if let Some(report) = unsafe { output.as_mut() } {
+            report.guest_memory_budget_bytes = plan.guest_memory_budget_bytes;
+        }
     }
+    status
 }
 
 /// Load a complete NSP/PFS0 title and retain its process runtime.
@@ -1947,6 +1980,37 @@ mod tests {
     fn guest_memory_budget_has_a_device_safe_hard_ceiling() {
         assert_eq!(MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES, 4 * 1024 * 1024 * 1024);
         assert!(DEFAULT_GUEST_MEMORY_BUDGET_BYTES <= MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn title_launch_assigns_disjoint_cpu_gpu_shares_before_pool_planning() {
+        let plan = calculate_guest_memory_budget(GuestMemoryBudgetSample {
+            total_memory_bytes: 8 * 1024 * 1024 * 1024,
+            available_memory_bytes: 7 * 1024 * 1024 * 1024,
+            memory_threshold_bytes: 512 * 1024 * 1024,
+            low_memory: false,
+            low_ram_device: false,
+        });
+        assert_eq!(plan.status, TITLE_SESSION_OK);
+        assert_eq!(plan.guest_memory_budget_bytes, 4 * 1024 * 1024 * 1024);
+
+        let (cpu_budget, gpu_budget) = split_guest_memory_backing_budget(
+            plan.guest_memory_budget_bytes,
+        );
+        assert_eq!(cpu_budget, 3 * 1024 * 1024 * 1024);
+        assert_eq!(gpu_budget, 1024 * 1024 * 1024);
+
+        let pools = crate::guest_memory_pools::GuestMemoryPoolPlan::calculate(
+            cpu_budget,
+            crate::guest_memory_pools::APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let cpu_pool_ceiling = pools.application_gameplay_bytes
+            + pools.application_emergency_borrow_bytes
+            + pools.applet_gameplay_bytes
+            + pools.system_core_bytes
+            + pools.system_mod_asset_heap_bytes;
+        assert_eq!(cpu_pool_ceiling, cpu_budget);
+        assert_eq!(cpu_pool_ceiling + gpu_budget, plan.guest_memory_budget_bytes);
     }
 
     #[test]

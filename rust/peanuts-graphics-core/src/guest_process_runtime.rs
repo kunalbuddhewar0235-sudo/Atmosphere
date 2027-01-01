@@ -5,7 +5,7 @@
 //! This is a bounded bring-up runtime; authenticated Switch titles use the
 //! separate verified Program NCA -> NPDM -> NSO coordinator path.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::a64_cpu::A64State;
 use crate::elf_loader::{load_static_elf64_aarch64, ElfLoadError, STACK_BASE, STACK_SIZE};
@@ -34,6 +34,7 @@ pub enum GuestProcessRuntimeError {
     AddressSpaceUnavailable,
     Destroyed,
     InvariantFailure,
+    AllocationFailure,
 }
 impl From<GuestProcessError> for GuestProcessRuntimeError {
     fn from(value: GuestProcessError) -> Self { Self::Process(value) }
@@ -53,7 +54,7 @@ pub struct GuestProcessRuntime {
     stack_pointer: u64,
     next_thread_id: u64,
     next_stack_base: u64,
-    stack_ranges: BTreeMap<u64, (u64, u64)>,
+    stack_ranges: HashMap<u64, (u64, u64)>,
     destroyed: bool,
 }
 impl GuestProcessRuntime {
@@ -71,6 +72,11 @@ impl GuestProcessRuntime {
 
         let entry_point = loaded.entry_point;
         let stack_pointer = loaded.stack_pointer;
+        let mut stack_ranges = HashMap::new();
+        stack_ranges.try_reserve(1)
+            .map_err(|_| GuestProcessRuntimeError::AllocationFailure)?;
+        stack_ranges.insert(MAIN_THREAD_ID, (STACK_BASE, stack_pointer));
+
         let mut session = GuestProcessSession::new();
         session.create(loaded.memory)?;
         session.bind_address_space_owner(process_id)?;
@@ -99,7 +105,7 @@ impl GuestProcessRuntime {
             sync_runtime: GuestSyncRuntime::new(),
             entry_point, stack_pointer, next_thread_id: MAIN_THREAD_ID + 1,
             next_stack_base: STACK_BASE + STACK_SIZE,
-            stack_ranges: BTreeMap::from([(MAIN_THREAD_ID, (STACK_BASE, stack_pointer))]),
+            stack_ranges,
             destroyed: false,
         })
     }
@@ -160,6 +166,8 @@ impl GuestProcessRuntime {
         let stack_top = context.sp;
         let stack_base = stack_top.checked_sub(STACK_SIZE)
             .ok_or(GuestProcessRuntimeError::InvalidThreadContext)?;
+        self.stack_ranges.try_reserve(1)
+            .map_err(|_| GuestProcessRuntimeError::AllocationFailure)?;
         self.session.add_thread(thread_id, context, GuestThreadState::Ready, priority, ideal_core_id)?;
         match self.scheduler.enqueue_ready_thread(&self.session, thread_id) {
             EnqueueResult::Queued => {

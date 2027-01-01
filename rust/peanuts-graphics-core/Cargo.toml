@@ -11,7 +11,8 @@ name = "peanuts_graphics_core"
 crate-type = ["rlib"]
 
 [features]
-default = []
+default = ["diagnostic-ui"]
+diagnostic-ui = []
 bringup-diagnostics = []
 
 [dependencies]

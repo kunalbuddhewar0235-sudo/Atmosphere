@@ -112,6 +112,16 @@ pub fn choose_swapchain_image_count(minimum: u32, maximum: u32) -> Option<u32> {
     })
 }
 
+/// Prefer identity presentation so Android's compositor applies the
+/// current display rotation. Selecting currentTransform is a pre-rotation
+/// contract and is unsafe until every guest and UI vertex shader pre-rotates.
+pub fn choose_surface_pre_transform(
+    supported: vk::SurfaceTransformFlagsKHR,
+) -> Option<vk::SurfaceTransformFlagsKHR> {
+    supported.contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
+        .then_some(vk::SurfaceTransformFlagsKHR::IDENTITY)
+}
+
 pub fn choose_composite_alpha(
     supported: vk::CompositeAlphaFlagsKHR,
 ) -> Option<vk::CompositeAlphaFlagsKHR> {
@@ -200,7 +210,7 @@ pub fn abi_self_check() -> bool {
 #[cfg(target_os = "android")]
 mod android {
     use super::{
-        choose_composite_alpha, choose_swapchain_image_count,
+        choose_composite_alpha, choose_surface_pre_transform, choose_swapchain_image_count,
         queue_supports_graphics_compute_present, select_surface_extent,
         select_surface_format, SwapchainInfo,
     };
@@ -233,6 +243,7 @@ mod android {
         NoColorAttachmentUsage,
         InvalidWindowExtent,
         NoCompositeAlphaMode,
+        NoIdentitySurfaceTransform,
         InitializationInvariant,
     }
 
@@ -799,6 +810,17 @@ mod android {
             self.gpu_memory_manager.as_ref()
         }
 
+        /// Refresh the GPU backing admission ceiling from Android memory pressure.
+        /// Setting zero suspends new guest GPU allocations without invalidating
+        /// resources that are still referenced by submitted work.
+        pub fn set_tegra_gpu_memory_budget_limit(
+            &self,
+            budget_bytes: u64,
+        ) -> Option<crate::tegra_gpu_memory::GpuMemoryStats> {
+            self.gpu_memory_manager.as_ref()
+                .map(|manager| manager.set_budget_limit(budget_bytes))
+        }
+
         /// Creates or replaces the window swapchain and its image views.
         ///
         /// FIFO is selected explicitly so the presentation queue applies the
@@ -859,6 +881,9 @@ mod android {
             .ok_or(VulkanAndroidBootstrapError::InvalidWindowExtent)?;
             let composite_alpha = choose_composite_alpha(capabilities.supported_composite_alpha)
                 .ok_or(VulkanAndroidBootstrapError::NoCompositeAlphaMode)?;
+            let pre_transform = choose_surface_pre_transform(
+                capabilities.supported_transforms,
+            ).ok_or(VulkanAndroidBootstrapError::NoIdentitySurfaceTransform)?;
 
             if self.swapchain.is_some() {
                 unsafe { self.device.device_wait_idle()?; }
@@ -888,7 +913,7 @@ mod android {
                 .image_usage(vk::ImageUsageFlags::COLOR_ATTACHMENT)
                 .image_sharing_mode(sharing_mode)
                 .queue_family_indices(queue_indices)
-                .pre_transform(capabilities.current_transform)
+                .pre_transform(pre_transform)
                 .composite_alpha(composite_alpha)
                 .present_mode(vk::PresentModeKHR::FIFO)
                 .clipped(true)
@@ -1563,6 +1588,23 @@ mod tests {
         assert_eq!(choose_swapchain_image_count(2, 2), Some(2));
         assert_eq!(choose_swapchain_image_count(0, 0), Some(1));
         assert_eq!(choose_swapchain_image_count(u32::MAX, 0), None);
+    }
+
+    #[test]
+    fn prefers_identity_transform_when_android_can_rotate_the_surface() {
+        let supported = vk::SurfaceTransformFlagsKHR::IDENTITY
+            | vk::SurfaceTransformFlagsKHR::ROTATE_90;
+        assert_eq!(
+            choose_surface_pre_transform(supported),
+            Some(vk::SurfaceTransformFlagsKHR::IDENTITY),
+        );
+    }
+
+    #[test]
+    fn rejects_surfaces_that_require_unimplemented_application_prerotation() {
+        let supported = vk::SurfaceTransformFlagsKHR::ROTATE_90
+            | vk::SurfaceTransformFlagsKHR::ROTATE_270;
+        assert_eq!(choose_surface_pre_transform(supported), None);
     }
 
     #[test]

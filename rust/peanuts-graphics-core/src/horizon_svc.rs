@@ -385,7 +385,8 @@ fn map_guest_thread_transaction_error(
             | GuestProcessError::DuplicateThreadId
             | GuestProcessError::ThreadIncarnationExhausted
             | GuestProcessError::InvalidExit
-            | GuestProcessError::InvalidProcessId,
+            | GuestProcessError::InvalidProcessId
+            | GuestProcessError::AllocationFailure,
         ) => Ordinary(HorizonThreadSvcResult::OutOfResource),
         GuestThreadTransactionError::Resource(
             GuestThreadResourceError::OutOfThreadResources

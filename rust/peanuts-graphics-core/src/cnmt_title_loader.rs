@@ -5,6 +5,8 @@
 //! verifies its own trailing SHA-256 digest, and only then exposes parsed
 //! metadata through fully owned Rust values.
 
+use std::sync::Arc;
+
 use crate::{
     cnmt::{
         parse_cnmt, CnmtContentMetaRecordFfi, CnmtContentRecordFfi, CnmtSummaryFfi,
@@ -16,6 +18,7 @@ use crate::{
         pfs0::{Pfs0Archive, Pfs0Error},
         ReadAt, SourceReadError,
     },
+    guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools, PoolReservation},
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +28,7 @@ pub enum VerifiedCnmtLoadError {
     MultipleCnmtEntries,
     EntryTooLarge,
     AllocationFailure,
+    MemoryPool(GuestMemoryPoolError),
     SourceChanged,
     SourceRead(SourceReadError),
     Digest(i32),
@@ -33,12 +37,25 @@ pub enum VerifiedCnmtLoadError {
 
 /// CNMT data exposed only after both the containing NCA section and the
 /// CNMT trailing SHA-256 digest have passed their respective integrity gates.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct VerifiedCnmt {
     summary: CnmtSummaryFfi,
     content_records: Vec<CnmtContentRecordFfi>,
     content_meta_records: Vec<CnmtContentMetaRecordFfi>,
+    /// Retained parsed-CNMT heap footprint charged to System-core while this
+    /// verified metadata object is live during authenticated title creation.
+    _memory_reservation: Option<Arc<PoolReservation>>,
 }
+
+impl PartialEq for VerifiedCnmt {
+    fn eq(&self, other: &Self) -> bool {
+        self.summary == other.summary
+            && self.content_records == other.content_records
+            && self.content_meta_records == other.content_meta_records
+    }
+}
+
+impl Eq for VerifiedCnmt {}
 
 impl VerifiedCnmt {
     pub fn summary(&self) -> &CnmtSummaryFfi {
@@ -65,6 +82,7 @@ impl VerifiedCnmt {
             summary,
             content_records,
             content_meta_records,
+            _memory_reservation: None,
         }
     }
 }
@@ -83,8 +101,24 @@ pub fn load_verified_cnmt_from_nca_pfs0(
     verified_data: &NcaVerifiedDataSource<'_>,
     entry_name: &str,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
+    load_verified_cnmt_from_nca_pfs0_inner(verified_data, entry_name, None)
+}
+
+pub fn load_verified_cnmt_from_nca_pfs0_with_memory_pools(
+    verified_data: &NcaVerifiedDataSource<'_>,
+    entry_name: &str,
+    memory_pools: &GuestMemoryPools,
+) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
+    load_verified_cnmt_from_nca_pfs0_inner(verified_data, entry_name, Some(memory_pools))
+}
+
+fn load_verified_cnmt_from_nca_pfs0_inner(
+    verified_data: &NcaVerifiedDataSource<'_>,
+    entry_name: &str,
+    memory_pools: Option<&GuestMemoryPools>,
+) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     let pfs0 = Pfs0Archive::parse(verified_data)?;
-    load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name)
+    load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name, memory_pools)
 }
 
 /// Discover the unique CNMT file in a section-integrity-verified metadata-NCA
@@ -92,6 +126,20 @@ pub fn load_verified_cnmt_from_nca_pfs0(
 /// callers must not assume a fixed `meta.cnmt` filename.
 pub fn load_verified_cnmt_from_nca_pfs0_auto(
     verified_data: &NcaVerifiedDataSource<'_>,
+) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
+    load_verified_cnmt_from_nca_pfs0_auto_inner(verified_data, None)
+}
+
+pub fn load_verified_cnmt_from_nca_pfs0_auto_with_memory_pools(
+    verified_data: &NcaVerifiedDataSource<'_>,
+    memory_pools: &GuestMemoryPools,
+) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
+    load_verified_cnmt_from_nca_pfs0_auto_inner(verified_data, Some(memory_pools))
+}
+
+fn load_verified_cnmt_from_nca_pfs0_auto_inner(
+    verified_data: &NcaVerifiedDataSource<'_>,
+    memory_pools: Option<&GuestMemoryPools>,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     let pfs0 = Pfs0Archive::parse(verified_data)?;
     let mut selected: Option<&str> = None;
@@ -106,12 +154,13 @@ pub fn load_verified_cnmt_from_nca_pfs0_auto(
     }
 
     let entry_name = selected.ok_or(VerifiedCnmtLoadError::NoCnmtEntry)?;
-    load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name)
+    load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name, memory_pools)
 }
 
 fn load_verified_cnmt_from_pfs0_archive(
     pfs0: &Pfs0Archive<'_>,
     entry_name: &str,
+    memory_pools: Option<&GuestMemoryPools>,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     let entry = pfs0.entry_source(entry_name)?;
 
@@ -124,6 +173,11 @@ fn load_verified_cnmt_from_pfs0_archive(
     }
     let allocation_len =
         usize::try_from(entry_len).map_err(|_| VerifiedCnmtLoadError::EntryTooLarge)?;
+
+    let _input_reservation = memory_pools
+        .map(|pools| pools.reserve_system_temporary(entry_len.max(1)))
+        .transpose()
+        .map_err(VerifiedCnmtLoadError::MemoryPool)?;
 
     let mut bytes = Vec::new();
     bytes
@@ -141,11 +195,30 @@ fn load_verified_cnmt_from_pfs0_archive(
     verify_cnmt_digest(&bytes).map_err(VerifiedCnmtLoadError::Digest)?;
     let mut parsed: ParsedCnmt = parse_cnmt(&bytes).map_err(VerifiedCnmtLoadError::Parse)?;
     parsed.summary.trailing_digest_verified = 1;
+    drop(bytes);
+    drop(_input_reservation);
+
+    let retained_bytes = core::mem::size_of::<VerifiedCnmt>()
+        .checked_add(parsed.content_records.capacity().checked_mul(
+            core::mem::size_of::<CnmtContentRecordFfi>(),
+        ).ok_or(VerifiedCnmtLoadError::AllocationFailure)?)
+        .and_then(|total| total.checked_add(
+            parsed.content_meta_records.capacity()
+                .checked_mul(core::mem::size_of::<CnmtContentMetaRecordFfi>())?
+        ))
+        .and_then(|total| u64::try_from(total).ok())
+        .ok_or(VerifiedCnmtLoadError::AllocationFailure)?;
+    let memory_reservation = memory_pools
+        .map(|pools| pools.reserve_system_temporary(retained_bytes.max(1)))
+        .transpose()
+        .map_err(VerifiedCnmtLoadError::MemoryPool)?
+        .map(Arc::new);
 
     Ok(VerifiedCnmt {
         summary: parsed.summary,
         content_records: parsed.content_records,
         content_meta_records: parsed.content_meta_records,
+        _memory_reservation: memory_reservation,
     })
 }
 
@@ -455,4 +528,87 @@ mod tests {
             Err(VerifiedCnmtLoadError::Pfs0(Pfs0Error::EntryNotFound))
         );
     }
+
+    #[test]
+    fn pool_aware_cnmt_loader_charges_retained_metadata_until_last_owner_drops() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+
+        let cnmt = make_cnmt();
+        let (fs_header, storage, info) = make_verified_nca_fixture(&cnmt);
+        let section = SliceSource::new(&storage[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE]);
+        let verified = verify_nca_section_and_open_pfs0(
+            &fs_header,
+            info,
+            storage.len() as u64,
+            &section,
+            false,
+        ).unwrap();
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+
+        let parsed = load_verified_cnmt_from_nca_pfs0_with_memory_pools(
+            &verified,
+            CNMT_ENTRY_NAME,
+            &pools,
+        ).unwrap();
+        assert_eq!(parsed.summary().title_id, 0x0100_abcd_1234_0000);
+        let retained = pools.snapshot().system_core_used_bytes;
+        assert!(retained > 0);
+
+        let clone = parsed.clone();
+        drop(parsed);
+        assert_eq!(pools.snapshot().system_core_used_bytes, retained);
+        drop(clone);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
+    #[test]
+    fn pool_aware_cnmt_loader_refuses_input_when_system_temporary_budget_is_full() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES, SYSTEM_CORE_DISCIPLINE_BYTES,
+        };
+
+        let cnmt = make_cnmt();
+        let (fs_header, storage, info) = make_verified_nca_fixture(&cnmt);
+        let section = SliceSource::new(&storage[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE]);
+        let verified = verify_nca_section_and_open_pfs0(
+            &fs_header,
+            info,
+            storage.len() as u64,
+            &section,
+            false,
+        ).unwrap();
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let filler = pools.reserve_system_core(SYSTEM_CORE_DISCIPLINE_BYTES).unwrap();
+
+        assert!(matches!(
+            load_verified_cnmt_from_nca_pfs0_with_memory_pools(
+                &verified,
+                CNMT_ENTRY_NAME,
+                &pools,
+            ),
+            Err(VerifiedCnmtLoadError::MemoryPool(
+                GuestMemoryPoolError::PoolExhausted,
+            )),
+        ));
+        assert_eq!(
+            pools.snapshot().system_core_used_bytes,
+            SYSTEM_CORE_DISCIPLINE_BYTES,
+        );
+
+        drop(filler);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
 }

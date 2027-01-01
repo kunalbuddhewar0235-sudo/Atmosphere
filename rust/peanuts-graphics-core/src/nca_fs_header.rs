@@ -263,6 +263,44 @@ pub fn verify_nca_section_and_open_pfs0<'a>(
     plaintext_section: &'a dyn ReadAt,
     aes_ctr_plaintext_reads: bool,
 ) -> Result<NcaVerifiedDataSource<'a>, NcaFsHeaderError> {
+    verify_nca_section_and_open_pfs0_inner(
+        fs_header,
+        fs_info,
+        nca_entry_size,
+        plaintext_section,
+        aes_ctr_plaintext_reads,
+        None,
+    )
+}
+
+/// Pool-aware verifier used by production authenticated title loading. The
+/// scratch reservation is held only while the hierarchical hash tree is read.
+pub fn verify_nca_section_and_open_pfs0_with_memory_pools<'a>(
+    fs_header: &[u8],
+    fs_info: crate::nca_section_integrity::NcaFileSystemInfoFfi,
+    nca_entry_size: u64,
+    plaintext_section: &'a dyn ReadAt,
+    aes_ctr_plaintext_reads: bool,
+    memory_pools: &crate::guest_memory_pools::GuestMemoryPools,
+) -> Result<NcaVerifiedDataSource<'a>, NcaFsHeaderError> {
+    verify_nca_section_and_open_pfs0_inner(
+        fs_header,
+        fs_info,
+        nca_entry_size,
+        plaintext_section,
+        aes_ctr_plaintext_reads,
+        Some(memory_pools),
+    )
+}
+
+fn verify_nca_section_and_open_pfs0_inner<'a>(
+    fs_header: &[u8],
+    fs_info: crate::nca_section_integrity::NcaFileSystemInfoFfi,
+    nca_entry_size: u64,
+    plaintext_section: &'a dyn ReadAt,
+    aes_ctr_plaintext_reads: bool,
+    memory_pools: Option<&crate::guest_memory_pools::GuestMemoryPools>,
+) -> Result<NcaVerifiedDataSource<'a>, NcaFsHeaderError> {
     let metadata = parse_nca_fs_header(fs_header)?;
     metadata.validate_contiguous_hashed_pfs0()?;
 
@@ -282,12 +320,13 @@ pub fn verify_nca_section_and_open_pfs0<'a>(
         return Err(NcaFsHeaderError::SourceChanged);
     }
 
-    let integrity = crate::nca_section_integrity::verify_nca_section_integrity_from_source(
+    let integrity = crate::nca_section_integrity::verify_nca_section_integrity_from_source_with_memory_pools(
         fs_header,
         fs_info,
         nca_entry_size,
         plaintext_section,
         aes_ctr_plaintext_reads,
+        memory_pools,
     );
     if integrity.error != 0 || integrity.blocks_verified == 0 {
         return Err(NcaFsHeaderError::IntegrityNotVerified);

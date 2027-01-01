@@ -8,10 +8,12 @@
 
 use crate::{
     guest_memory::GuestMemory,
+    guest_memory_pools::GuestMemoryPools,
     nca_fs_header::NcaVerifiedDataSource,
     nso::{NsoArchive, NsoError},
     nso_loader::{
         load_nso_module, load_nso_module_with_mod0_relative_relocations,
+        load_nso_module_with_mod0_relative_relocations_and_memory_pools,
         LoadedNsoModule, NsoLoadError,
     },
     mod0::Mod0RelocationReport,
@@ -68,6 +70,31 @@ pub fn load_nso_entry_with_mod0_from_verified_nca_pfs0(
         module_base,
         mod0.mod0_image_offset,
     )?;
+    Ok(LoadedNsoModuleWithMod0 { module, mod0, relocation_report })
+}
+
+/// Pool-accounted production path for the authenticated title loader.
+/// The PFS0 index and temporary compressed NSO segment output are charged to
+/// the title's live System and Application pool ledgers respectively.
+pub fn load_nso_entry_with_mod0_from_verified_nca_pfs0_and_memory_pools(
+    verified_data: &NcaVerifiedDataSource<'_>,
+    entry_name: &str,
+    memory: &mut GuestMemory,
+    module_base: u64,
+    memory_pools: &GuestMemoryPools,
+) -> Result<LoadedNsoModuleWithMod0, NsoTitleLoadError> {
+    let pfs0 = Pfs0Archive::parse_with_memory_pools(verified_data, memory_pools)?;
+    let entry_source = pfs0.entry_source(entry_name)?;
+    let nso = NsoArchive::parse(&entry_source)?;
+    let mod0 = parse_nso_mod0(&nso).map_err(NsoTitleLoadError::Mod0)?;
+    let (module, relocation_report) =
+        load_nso_module_with_mod0_relative_relocations_and_memory_pools(
+            &nso,
+            memory,
+            module_base,
+            mod0.mod0_image_offset,
+            memory_pools,
+        )?;
     Ok(LoadedNsoModuleWithMod0 { module, mod0, relocation_report })
 }
 

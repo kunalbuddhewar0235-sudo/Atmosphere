@@ -10,6 +10,7 @@
 //! title-key material. It does not derive platform keys from PRODINFO.
 
 use zeroize::Zeroize;
+use crate::guest_memory_pools::GuestMemoryPools;
 
 use crate::{
     cnmt_catalog::CnmtHashMatchedNcaEntry,
@@ -19,7 +20,8 @@ use crate::{
     },
     nca_ctr_reader::{NcaCtrReaderError, NcaCtrSectionSource},
     nca_fs_header::{
-        parse_nca_fs_header, verify_nca_section_and_open_pfs0, NcaEncryptionType,
+        parse_nca_fs_header, verify_nca_section_and_open_pfs0,
+        verify_nca_section_and_open_pfs0_with_memory_pools, NcaEncryptionType,
         NcaFsHeaderError, NcaFsHeaderMetadata, NcaFsType, NcaVerifiedDataSource,
         ENCRYPTION_AES_CTR, ENCRYPTION_NONE,
     },
@@ -222,6 +224,37 @@ pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry<R>(
         true,
         Some(NCA_CONTENT_TYPE_META),
         filesystem_index,
+        None,
+        move |verified, metadata, fs_metadata, _decrypted_main_header| {
+            consume(verified, metadata, fs_metadata)
+        },
+    )
+}
+
+/// Pool-aware metadata-NCA opener. The caller shares the title's memory ledger
+/// with subsequent program loading so scratch admission remains aggregate.
+pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry_with_memory_pools<R>(
+    entry: &dyn ReadAt,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    filesystem_index: usize,
+    memory_pools: &GuestMemoryPools,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        title_keys_contents,
+        None,
+        None,
+        true,
+        Some(NCA_CONTENT_TYPE_META),
+        filesystem_index,
+        Some(memory_pools),
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
         },
@@ -243,6 +276,7 @@ fn verify_and_consume<R>(
     metadata: NcaMainHeaderMetadataFfi,
     fs_metadata: NcaFsHeaderMetadata,
     decrypted_main_header: &[u8],
+    memory_pools: Option<&GuestMemoryPools>,
     consume: impl FnOnce(
         &NcaVerifiedDataSource<'_>,
         NcaMainHeaderMetadataFfi,
@@ -250,13 +284,23 @@ fn verify_and_consume<R>(
         &[u8],
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
-    let verified = verify_nca_section_and_open_pfs0(
-        fs_header,
-        fs_info,
-        entry.len(),
-        section_source,
-        uses_aes_ctr,
-    )
+    let verified = match memory_pools {
+        Some(pools) => verify_nca_section_and_open_pfs0_with_memory_pools(
+            fs_header,
+            fs_info,
+            entry.len(),
+            section_source,
+            uses_aes_ctr,
+            pools,
+        ),
+        None => verify_nca_section_and_open_pfs0(
+            fs_header,
+            fs_info,
+            entry.len(),
+            section_source,
+            uses_aes_ctr,
+        ),
+    }
     .map_err(NcaFilesystemOpenError::FileSystemHeader)?;
 
     if !entry.is_stable() || !section_source.is_stable() {
@@ -303,6 +347,7 @@ fn with_verified_nca_filesystem_inner<R>(
     require_production_sign1: bool,
     expected_content_type: Option<u8>,
     filesystem_index: usize,
+    memory_pools: Option<&GuestMemoryPools>,
     consume: impl FnOnce(
         &NcaVerifiedDataSource<'_>,
         NcaMainHeaderMetadataFfi,
@@ -395,6 +440,7 @@ fn with_verified_nca_filesystem_inner<R>(
                 metadata,
                 fs_metadata,
                 &decrypted.plaintext[..crate::nca_header_signature::NCA_MAIN_HEADER_SIZE],
+                memory_pools,
                 consume,
             )
         }
@@ -447,6 +493,7 @@ fn with_verified_nca_filesystem_inner<R>(
                 metadata,
                 fs_metadata,
                 &decrypted.plaintext[..crate::nca_header_signature::NCA_MAIN_HEADER_SIZE],
+                memory_pools,
                 consume,
             )
         }
@@ -476,6 +523,7 @@ pub fn with_verified_nca_filesystem<R>(
         false,
         None,
         filesystem_index,
+        None,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
         },
@@ -506,6 +554,7 @@ pub fn with_verified_nca_filesystem_with_title_keys<R>(
         false,
         None,
         filesystem_index,
+        None,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
         },
@@ -535,6 +584,7 @@ pub fn with_authenticated_nca_filesystem<R>(
         true,
         None,
         filesystem_index,
+        None,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
         },
@@ -564,6 +614,7 @@ pub fn with_authenticated_nca_filesystem_with_title_keys<R>(
         true,
         None,
         filesystem_index,
+        None,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
         },
@@ -593,6 +644,7 @@ pub fn with_authenticated_nca_filesystem_with_decrypted_header<R>(
         true,
         None,
         filesystem_index,
+        None,
         consume,
     )
 }
@@ -620,6 +672,7 @@ pub fn with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header<R>
         true,
         None,
         filesystem_index,
+        None,
         consume,
     )
 }
@@ -665,9 +718,67 @@ pub fn with_authenticated_nca_filesystem_with_ticket<R>(
         true,
         None,
         filesystem_index,
+        None,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
         },
+    )
+}
+
+/// Production-Sign1 NCA opener which lends the decrypted main header and
+/// charges hierarchical-integrity scratch to the selected title's System pool.
+pub fn with_authenticated_nca_filesystem_with_decrypted_header_and_memory_pools<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    filesystem_index: usize,
+    memory_pools: &GuestMemoryPools,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+        &[u8],
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        None,
+        None,
+        None,
+        true,
+        None,
+        filesystem_index,
+        Some(memory_pools),
+        consume,
+    )
+}
+
+/// Rights-ID variant of the pool-aware production-Sign1 opener which lends
+/// the exact decrypted header for ACID-bound NCA Sign2 verification.
+pub fn with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header_and_memory_pools<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    title_keys_contents: &[u8],
+    filesystem_index: usize,
+    memory_pools: &GuestMemoryPools,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+        &[u8],
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        Some(title_keys_contents),
+        None,
+        None,
+        true,
+        None,
+        filesystem_index,
+        Some(memory_pools),
+        consume,
     )
 }
 

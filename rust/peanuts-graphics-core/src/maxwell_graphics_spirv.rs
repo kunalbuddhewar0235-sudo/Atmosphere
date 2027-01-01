@@ -130,7 +130,7 @@ fn finalize_module(bound: u32, body: Vec<u32>) -> Result<SpirvShaderModule, Spir
 /// - `location = 0`: `vec3<f32>` position (`xyz`, extended with `w = 1.0`)
 /// - `location = 1`: `vec4<f32>` RGBA color
 /// and emitting `BuiltIn Position` (`vec4<f32>`) and `location = 0` color.
-#[cfg(any(test, feature = "bringup-diagnostics"))]
+#[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
 pub fn emit_bootstrap_passthrough_vertex_spirv() -> Result<SpirvShaderModule, SpirvEmitError> {
     let mut next_id = 1u32;
     let mut alloc = || -> Result<u32, SpirvEmitError> {
@@ -216,7 +216,7 @@ pub fn emit_bootstrap_passthrough_vertex_spirv() -> Result<SpirvShaderModule, Sp
 
 /// Emits a SPIR-V 1.3 fragment shader forwarding interpolated `location = 0`
 /// `vec4<f32>` color directly to color attachment `location = 0`.
-#[cfg(any(test, feature = "bringup-diagnostics"))]
+#[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
 pub fn emit_bootstrap_passthrough_fragment_spirv() -> Result<SpirvShaderModule, SpirvEmitError> {
     let mut next_id = 1u32;
     let mut alloc = || -> Result<u32, SpirvEmitError> {
@@ -277,13 +277,13 @@ pub fn emit_bootstrap_passthrough_fragment_spirv() -> Result<SpirvShaderModule, 
 }
 
 /// Paired vertex/fragment SPIR-V modules matching the bootstrap passthrough ABI.
-#[cfg(any(test, feature = "bringup-diagnostics"))]
+#[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
 pub struct BootstrapGraphicsShaderPair {
     pub vertex: SpirvShaderModule,
     pub fragment: SpirvShaderModule,
 }
 
-#[cfg(any(test, feature = "bringup-diagnostics"))]
+#[cfg(any(test, feature = "bringup-diagnostics", feature = "diagnostic-ui"))]
 pub fn emit_bootstrap_graphics_shader_pair() -> Result<BootstrapGraphicsShaderPair, SpirvEmitError> {
     Ok(BootstrapGraphicsShaderPair {
         vertex: emit_bootstrap_passthrough_vertex_spirv()?,
@@ -575,7 +575,12 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
         ShaderStage::Fragment => u32::from(MAXWELL_CBUF_BANKS),
         _ => return Err(SpirvEmitError::UnsupportedStage(ir.stage)),
     };
-    for (&cb_idx, cb_info) in &ir.constant_buffers {
+    // Constant-buffer banks are a fixed 0..18 hardware domain. Walk them in
+    // index order so randomized host-map hashing cannot change emitted SPIR-V.
+    for cb_idx in 0..MAXWELL_CBUF_BANKS {
+        let Some(cb_info) = ir.constant_buffers.get(&cb_idx) else {
+            continue;
+        };
         let descriptor_binding = descriptor_binding_base
             .checked_add(u32::from(cb_idx))
             .ok_or(SpirvEmitError::TooManyIds)?;
@@ -592,7 +597,11 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
 
     match ir.stage {
         ShaderStage::Vertex => {
-            for &loc in ir.vertex_inputs.keys() {
+            for location in 0..crate::maxwell_sph::MAXWELL_GENERIC_ATTR_COUNT {
+                let loc = location as u8;
+                if !ir.vertex_inputs.contains_key(&loc) {
+                    continue;
+                }
                 let ptr_ty = b.ptr_type_in_vec4()?;
                 let var = b.alloc()?;
                 emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_INPUT]);
@@ -610,7 +619,11 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                 b.entry_interface.push(var);
                 out_pos_var = Some(var);
             }
-            for &loc in ir.vertex_generic_outputs.keys() {
+            for location in 0..crate::maxwell_sph::MAXWELL_GENERIC_ATTR_COUNT {
+                let loc = location as u8;
+                if !ir.vertex_generic_outputs.contains_key(&loc) {
+                    continue;
+                }
                 let ptr_ty = b.ptr_type_out_vec4()?;
                 let var = b.alloc()?;
                 emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_OUTPUT]);
@@ -630,7 +643,11 @@ pub fn emit_gm20b_graphics_spirv(ir: &Gm20bGraphicsIr) -> Result<SpirvShaderModu
                 emit(&mut b.body, OP_LOAD, &[b.vec4_ty, vec_val, var]);
                 loaded_frag_coord = Some(vec_val);
             }
-            for (&loc, fs_in) in &ir.fragment_inputs {
+            for location in 0..crate::maxwell_sph::MAXWELL_GENERIC_ATTR_COUNT {
+                let loc = location as u8;
+                let Some(fs_in) = ir.fragment_inputs.get(&loc) else {
+                    continue;
+                };
                 let ptr_ty = b.ptr_type_in_vec4()?;
                 let var = b.alloc()?;
                 emit(&mut b.globals, OP_VARIABLE, &[ptr_ty, var, STORAGE_CLASS_INPUT]);

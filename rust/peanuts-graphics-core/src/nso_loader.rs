@@ -5,6 +5,7 @@
 //! mappings created by the current operation.
 
 use crate::guest_memory::{GuestMemory, MemoryError, Permissions, PAGE_SIZE};
+use crate::guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools};
 use crate::mod0::{apply_mod0_relative_relocations, Mod0Error, Mod0RelocationReport};
 use crate::nso::{NsoArchive, NsoError, NsoSegmentKind};
 use crate::package::{ReadAt, SourceReadError};
@@ -19,6 +20,7 @@ pub enum NsoLoadError {
     SourceRead(SourceReadError),
     AddressOverflow,
     AllocationFailure,
+    MemoryPool(GuestMemoryPoolError),
     InvalidModuleLayout,
     HashMismatch(NsoSegmentKind),
     Mod0(Mod0Error),
@@ -30,6 +32,10 @@ impl From<NsoError> for NsoLoadError {
 
 impl From<MemoryError> for NsoLoadError {
     fn from(value: MemoryError) -> Self { Self::Memory(value) }
+}
+
+impl From<GuestMemoryPoolError> for NsoLoadError {
+    fn from(value: GuestMemoryPoolError) -> Self { Self::MemoryPool(value) }
 }
 
 impl From<Mod0Error> for NsoLoadError {
@@ -171,6 +177,7 @@ fn map_and_populate_segment(
     archive: &NsoArchive<'_>,
     module_base: u64,
     kind: NsoSegmentKind,
+    memory_pools: Option<&GuestMemoryPools>,
 ) -> Result<Option<u64>, NsoLoadError> {
     let segment = archive.segment(kind);
     let address = module_base.checked_add(segment.memory_offset)
@@ -191,6 +198,12 @@ fn map_and_populate_segment(
     )?;
 
     if segment.compressed {
+        // The LZ4 decoder allocates a full transient output buffer. Charge that
+        // allocation before decoding; the lease remains live until the output
+        // Vec has been copied into guest pages and dropped.
+        let _temporary_reservation = memory_pools
+            .map(|pools| pools.reserve_application_temporary(segment.memory_size))
+            .transpose()?;
         let output = archive.decompress_lz4_segment(kind, segment.memory_size)?;
         memory.initialize(address, &output)?;
     } else {
@@ -205,16 +218,17 @@ fn load_nso_module_inner(
     module_base: u64,
     mapped_bases: &mut Vec<u64>,
     mapped_before: u64,
+    memory_pools: Option<&GuestMemoryPools>,
 ) -> Result<LoadedNsoModule, NsoLoadError> {
     let text_address = map_and_populate_segment(
-        memory, mapped_bases, archive, module_base, NsoSegmentKind::Text,
+        memory, mapped_bases, archive, module_base, NsoSegmentKind::Text, memory_pools,
     )?.ok_or(NsoLoadError::InvalidModuleLayout)?;
 
     let rodata_address = map_and_populate_segment(
-        memory, mapped_bases, archive, module_base, NsoSegmentKind::Rodata,
+        memory, mapped_bases, archive, module_base, NsoSegmentKind::Rodata, memory_pools,
     )?;
     let data_address = map_and_populate_segment(
-        memory, mapped_bases, archive, module_base, NsoSegmentKind::Data,
+        memory, mapped_bases, archive, module_base, NsoSegmentKind::Data, memory_pools,
     )?;
 
     let data = archive.segment(NsoSegmentKind::Data);
@@ -277,6 +291,7 @@ fn load_nso_module_transactional(
     archive: &NsoArchive<'_>,
     memory: &mut GuestMemory,
     module_base: u64,
+    memory_pools: Option<&GuestMemoryPools>,
     after_map: impl FnOnce(&LoadedNsoModule, &mut GuestMemory) -> Result<(), NsoLoadError>,
 ) -> Result<LoadedNsoModule, NsoLoadError> {
     let mut mapped_bases = Vec::new();
@@ -291,6 +306,7 @@ fn load_nso_module_transactional(
             module_base,
             &mut mapped_bases,
             mapped_before,
+            memory_pools,
         )?;
         after_map(&loaded, memory)?;
         Ok(loaded)
@@ -313,7 +329,24 @@ pub fn load_nso_module(
     memory: &mut GuestMemory,
     module_base: u64,
 ) -> Result<LoadedNsoModule, NsoLoadError> {
-    load_nso_module_transactional(archive, memory, module_base, |_, _| Ok(()))
+    load_nso_module_transactional(archive, memory, module_base, None, |_, _| Ok(()))
+}
+
+/// Maps an NSO with all temporary compressed segment output charged to the
+/// title's Application-pool ledger.
+pub fn load_nso_module_with_memory_pools(
+    archive: &NsoArchive<'_>,
+    memory: &mut GuestMemory,
+    module_base: u64,
+    memory_pools: &GuestMemoryPools,
+) -> Result<LoadedNsoModule, NsoLoadError> {
+    load_nso_module_transactional(
+        archive,
+        memory,
+        module_base,
+        Some(memory_pools),
+        |_, _| Ok(()),
+    )
 }
 
 /// Maps an NSO and applies supported AArch64 RELATIVE relocations in the same
@@ -329,6 +362,7 @@ pub fn load_nso_module_with_mod0_relative_relocations(
         archive,
         memory,
         module_base,
+        None,
         |loaded, memory| {
             report = Some(apply_mod0_relative_relocations(
                 archive,
@@ -344,6 +378,35 @@ pub fn load_nso_module_with_mod0_relative_relocations(
 }
 
 
+/// Pool-accounted authenticated-title path. Temporary compressed executable
+/// output is charged to Application until it is copied into the guest pages.
+pub fn load_nso_module_with_mod0_relative_relocations_and_memory_pools(
+    archive: &NsoArchive<'_>,
+    memory: &mut GuestMemory,
+    module_base: u64,
+    mod0_offset: u64,
+    memory_pools: &GuestMemoryPools,
+) -> Result<(LoadedNsoModule, Mod0RelocationReport), NsoLoadError> {
+    let mut report = None;
+    let loaded = load_nso_module_transactional(
+        archive,
+        memory,
+        module_base,
+        Some(memory_pools),
+        |loaded, memory| {
+            report = Some(apply_mod0_relative_relocations(
+                archive,
+                loaded,
+                memory,
+                mod0_offset,
+            )?);
+            Ok(())
+        },
+    )?;
+    let report = report.ok_or(NsoLoadError::InvalidModuleLayout)?;
+    Ok((loaded, report))
+}
+
 /// Confirms the loader's bounded initialization contract and page assumptions.
 pub fn abi_self_check() -> bool {
     NSO_LOAD_CHUNK_SIZE == 64 * 1024 && PAGE_SIZE == 4096
@@ -352,7 +415,14 @@ pub fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{guest_memory::Permissions, package::SliceSource};
+    use crate::{
+        guest_memory::Permissions,
+        guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        },
+        package::SliceSource,
+    };
 
     fn put32(bytes: &mut [u8], offset: usize, value: u32) {
         bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
@@ -618,6 +688,68 @@ mod tests {
         assert_eq!(loaded.rodata_address, None);
         assert_eq!(loaded.data_address, None);
         assert_eq!(loaded.bss_address, None);
+    }
+
+    #[test]
+    fn pool_aware_compressed_loader_releases_temporary_output_after_mapping() {
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let bytes = compressed_text_fixture();
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new_with_pools(1024 * 1024, pools.clone()).unwrap();
+
+        let loaded = load_nso_module_with_memory_pools(
+            &archive,
+            &mut memory,
+            0x0240_0000,
+            &pools,
+        ).unwrap();
+
+        assert_eq!(memory.committed_bytes(), PAGE_SIZE as u64);
+        assert_eq!(
+            pools.snapshot().application_gameplay_used_bytes,
+            memory.committed_bytes(),
+            "temporary decompression output must be released after copying",
+        );
+        let mut text = [0u8; 4];
+        memory.read(loaded.text_address, &mut text).unwrap();
+        assert_eq!(&text, b"TEXT");
+        drop(memory);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
+    }
+
+    #[test]
+    fn pool_aware_compressed_loader_rolls_back_when_temporary_output_is_exhausted() {
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let blocker = pools.reserve_application_temporary(
+            pools.plan().application_gameplay_bytes,
+        ).unwrap();
+        let bytes = compressed_text_fixture();
+        let source = SliceSource::new(&bytes);
+        let archive = NsoArchive::parse(&source).unwrap();
+        let mut memory = GuestMemory::new_with_pools(1024 * 1024, pools.clone()).unwrap();
+
+        assert_eq!(
+            load_nso_module_with_memory_pools(
+                &archive,
+                &mut memory,
+                0x0240_0000,
+                &pools,
+            ),
+            Err(NsoLoadError::MemoryPool(GuestMemoryPoolError::PoolExhausted)),
+        );
+        assert!(memory.is_empty());
+        assert_eq!(memory.mapped_bytes(), 0);
+        drop(blocker);
+        assert_eq!(pools.snapshot().application_gameplay_used_bytes, 0);
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! each mapped guest view, never the full 256 KiB block per frame.
 
 use crate::guest_memory::{GuestMemory, GuestMemorySharedRegion, MemoryError, Permissions};
+use crate::guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools, PoolReservation};
 use crate::hid_input::{HidInputSnapshot, MAXIMUM_TOUCH_POINTS};
 
 pub const HID_SHARED_MEMORY_SIZE: usize = 0x40000;
@@ -59,6 +60,7 @@ pub enum HidSharedMemoryError {
     InvalidMapping,
     MappingLimit,
     AllocationFailure,
+    MemoryPool(GuestMemoryPoolError),
     Memory(MemoryError),
 }
 
@@ -74,6 +76,9 @@ impl From<MemoryError> for HidSharedMemoryError {
 pub struct HidSharedMemory {
     object_id: u64,
     bytes: Vec<u8>,
+    /// Persistent accounting for the host-side producer mirror. Shared page
+    /// backing carries separate System-core leases on each committed page.
+    _bytes_reservation: Option<PoolReservation>,
     shared_region: Option<GuestMemorySharedRegion>,
     mapped_bases: [u64; 4],
     mapped_count: usize,
@@ -91,9 +96,27 @@ pub struct HidSharedMemory {
 
 impl HidSharedMemory {
     pub fn new(object_id: u64) -> Result<Self, HidSharedMemoryError> {
+        Self::new_inner(object_id, None)
+    }
+
+    pub(crate) fn new_with_memory_pools(
+        object_id: u64,
+        memory_pools: GuestMemoryPools,
+    ) -> Result<Self, HidSharedMemoryError> {
+        Self::new_inner(object_id, Some(memory_pools))
+    }
+
+    fn new_inner(
+        object_id: u64,
+        memory_pools: Option<GuestMemoryPools>,
+    ) -> Result<Self, HidSharedMemoryError> {
         if object_id == 0 {
             return Err(HidSharedMemoryError::InvalidArgument);
         }
+        let bytes_reservation = memory_pools.as_ref()
+            .map(|pools| pools.reserve_system_core(HID_SHARED_MEMORY_SIZE as u64))
+            .transpose()
+            .map_err(HidSharedMemoryError::MemoryPool)?;
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(HID_SHARED_MEMORY_SIZE)
             .map_err(|_| HidSharedMemoryError::AllocationFailure)?;
@@ -101,6 +124,7 @@ impl HidSharedMemory {
         let mut value = Self {
             object_id,
             bytes,
+            _bytes_reservation: bytes_reservation,
             shared_region: None,
             mapped_bases: [0; 4],
             mapped_count: 0,
@@ -116,8 +140,14 @@ impl HidSharedMemory {
             dirty: true,
         };
         value.initialize_layout();
-        value.shared_region = Some(GuestMemorySharedRegion::try_from_bytes(&value.bytes)
-            .map_err(HidSharedMemoryError::Memory)?);
+        value.shared_region = Some(match memory_pools {
+            Some(pools) => GuestMemorySharedRegion::try_from_bytes_with_system_core_pool(
+                &value.bytes,
+                pools,
+            ).map_err(HidSharedMemoryError::Memory)?,
+            None => GuestMemorySharedRegion::try_from_bytes(&value.bytes)
+                .map_err(HidSharedMemoryError::Memory)?,
+        });
         Ok(value)
     }
 
@@ -125,8 +155,31 @@ impl HidSharedMemory {
         object_id: u64,
         shared_region: GuestMemorySharedRegion,
     ) -> Result<Self, HidSharedMemoryError> {
+        Self::from_shared_region_inner(object_id, shared_region, None)
+    }
+
+    pub(crate) fn from_shared_region_with_memory_pools(
+        object_id: u64,
+        shared_region: GuestMemorySharedRegion,
+        memory_pools: GuestMemoryPools,
+    ) -> Result<Self, HidSharedMemoryError> {
+        Self::from_shared_region_inner(object_id, shared_region, Some(memory_pools))
+    }
+
+    fn from_shared_region_inner(
+        object_id: u64,
+        mut shared_region: GuestMemorySharedRegion,
+        memory_pools: Option<GuestMemoryPools>,
+    ) -> Result<Self, HidSharedMemoryError> {
         if object_id == 0 || shared_region.size() != HID_SHARED_MEMORY_SIZE {
             return Err(HidSharedMemoryError::InvalidArgument);
+        }
+        let bytes_reservation = memory_pools.as_ref()
+            .map(|pools| pools.reserve_system_core(HID_SHARED_MEMORY_SIZE as u64))
+            .transpose()
+            .map_err(HidSharedMemoryError::MemoryPool)?;
+        if let Some(pools) = memory_pools.as_ref() {
+            shared_region.use_system_core_pool(pools.clone());
         }
         let mut bytes = Vec::new();
         bytes.try_reserve_exact(HID_SHARED_MEMORY_SIZE)
@@ -134,9 +187,16 @@ impl HidSharedMemory {
         bytes.resize(HID_SHARED_MEMORY_SIZE, 0);
         shared_region.read_into(0, &mut bytes)
             .map_err(HidSharedMemoryError::Memory)?;
+        if memory_pools.is_some() {
+            // Materialize any sparse imported pages now, so a guest write before
+            // the next HID publish cannot commit an unaccounted/Application page.
+            shared_region.write_all(&bytes)
+                .map_err(HidSharedMemoryError::Memory)?;
+        }
         Ok(Self {
             object_id,
             bytes,
+            _bytes_reservation: bytes_reservation,
             shared_region: Some(shared_region),
             mapped_bases: [0; 4],
             mapped_count: 0,
@@ -665,6 +725,7 @@ pub fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guest_memory::PAGE_SIZE;
 
     #[test]
     fn touch_ring_matches_sixteen_active_slots_and_seventeen_backing_slots() {
@@ -715,4 +776,126 @@ mod tests {
             RING_HEADER_SIZE + RING_STORAGE_SLOT_COUNT * NPAD_STORAGE_SIZE,
         );
     }
+
+    #[test]
+    fn hid_mirror_and_shared_pages_are_charged_to_system_core_until_last_owner_releases() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let shared = HidSharedMemory::new_with_memory_pools(0x77, pools.clone()).unwrap();
+        let expected_total = (HID_SHARED_MEMORY_SIZE as u64) * 2;
+        assert_eq!(pools.snapshot().system_core_used_bytes, expected_total);
+
+        let backing = shared.export_shared_region().unwrap();
+        let mut guest = GuestMemory::new_with_pools(
+            HID_SHARED_MEMORY_SIZE as u64,
+            pools.clone(),
+        ).unwrap();
+        guest.map_shared_region_alias(
+            0x10000,
+            &backing,
+            Permissions::READ_WRITE,
+        ).unwrap();
+
+        drop(backing);
+        drop(shared);
+        // The mirror is gone, but the guest alias still owns the shared pages.
+        assert_eq!(
+            pools.snapshot().system_core_used_bytes,
+            HID_SHARED_MEMORY_SIZE as u64,
+        );
+
+        guest.unmap(0x10000).unwrap();
+        // GuestMemory deliberately retains a bounded recycle cache, so its
+        // System-core page reservations remain charged until that cache trims.
+        assert_eq!(
+            pools.snapshot().system_core_used_bytes,
+            HID_SHARED_MEMORY_SIZE as u64,
+        );
+        assert_eq!(guest.trim_cached_backing_pages(), HID_SHARED_MEMORY_SIZE as u64);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
+    #[test]
+    fn imported_sparse_hid_pages_are_materialized_and_charged_to_receiver_system_pool() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let sparse = GuestMemorySharedRegion::try_zeroed(HID_SHARED_MEMORY_SIZE).unwrap();
+        let imported = HidSharedMemory::from_shared_region_with_memory_pools(
+            0x88,
+            sparse,
+            pools.clone(),
+        ).unwrap();
+
+        assert_eq!(
+            pools.snapshot().system_core_used_bytes,
+            (HID_SHARED_MEMORY_SIZE as u64) * 2,
+        );
+        let backing = imported.export_shared_region().unwrap();
+        drop(imported);
+        // The producer mirror is released, but the exported backing retains
+        // all page leases until the last shared owner disappears.
+        assert_eq!(
+            pools.snapshot().system_core_used_bytes,
+            HID_SHARED_MEMORY_SIZE as u64,
+        );
+        drop(backing);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
+    #[test]
+    fn failed_import_releases_staged_system_core_leases_without_populating_source() {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES, SYSTEM_CORE_DISCIPLINE_BYTES,
+        };
+
+        let plan = GuestMemoryPoolPlan::calculate(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(plan).unwrap();
+        let filler_bytes = SYSTEM_CORE_DISCIPLINE_BYTES
+            - HID_SHARED_MEMORY_SIZE as u64
+            - PAGE_SIZE as u64;
+        let filler = pools.reserve_system_core(filler_bytes).unwrap();
+        let sparse = GuestMemorySharedRegion::try_zeroed(HID_SHARED_MEMORY_SIZE).unwrap();
+
+        let result = HidSharedMemory::from_shared_region_with_memory_pools(
+            0x99,
+            sparse.clone(),
+            pools.clone(),
+        );
+        assert!(matches!(
+            result,
+            Err(HidSharedMemoryError::Memory(MemoryError::BackingBudgetExceeded)),
+        ));
+        assert_eq!(
+            pools.snapshot().system_core_used_bytes,
+            filler_bytes,
+        );
+
+        let mut observed = vec![0xFF; HID_SHARED_MEMORY_SIZE];
+        sparse.read_into(0, &mut observed).unwrap();
+        assert!(observed.iter().all(|byte| *byte == 0));
+
+        drop(filler);
+        assert_eq!(pools.snapshot().system_core_used_bytes, 0);
+    }
+
 }

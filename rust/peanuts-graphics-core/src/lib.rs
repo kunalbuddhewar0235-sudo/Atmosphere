@@ -7,6 +7,7 @@
 //! Kotlin, Java, C++, JNI, or project-owned native-language bridge.
 
 pub mod graphics_batch;
+pub mod diagnostic_ui;
 pub mod memory;
 pub mod diagnostic_input;
 pub mod runtime_policy;

@@ -4,7 +4,7 @@
 //! lifetime. It deliberately does not schedule, execute or preempt threads;
 //! those responsibilities belong to the later cooperative scheduler layer.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_GUEST_ADDRESS_SPACE_ID: AtomicU64 = AtomicU64::new(1);
@@ -98,6 +98,7 @@ pub enum GuestProcessError {
     AddressSpaceStillInUse,
     InvalidTransferMemory,
     InvalidTransferMemoryPermission,
+    AllocationFailure,
 }
 
 /// Exact, generation-qualified source range retained by a process-owned
@@ -126,6 +127,69 @@ pub(crate) struct GuestTransferMemoryTransfer {
     pub(crate) backing: GuestMemorySharedRegion,
 }
 
+/// Sorted per-process thread index with fallible growth. Keeping entries
+/// ordered preserves stable thread-ID enumeration while avoiding infallible
+/// BTreeMap node allocation.
+#[derive(Debug, Default)]
+struct GuestThreadMap<V> {
+    entries: Vec<(u64, V)>,
+}
+
+impl<V> GuestThreadMap<V> {
+    fn new() -> Self { Self { entries: Vec::new() } }
+    fn len(&self) -> usize { self.entries.len() }
+    fn is_empty(&self) -> bool { self.entries.is_empty() }
+    fn clear(&mut self) { self.entries.clear() }
+    fn contains_key(&self, key: &u64) -> bool {
+        self.entries.binary_search_by_key(key, |(id, _)| *id).is_ok()
+    }
+    fn get(&self, key: &u64) -> Option<&V> {
+        let index = self.entries.binary_search_by_key(key, |(id, _)| *id).ok()?;
+        Some(&self.entries[index].1)
+    }
+    fn get_mut(&mut self, key: &u64) -> Option<&mut V> {
+        let index = self.entries.binary_search_by_key(key, |(id, _)| *id).ok()?;
+        Some(&mut self.entries[index].1)
+    }
+    fn try_insert(&mut self, key: u64, value: V) -> Result<(), GuestProcessError> {
+        self.try_insert_with(key, value, |entries, additional| {
+            entries.try_reserve(additional).map_err(|_| ())
+        })
+    }
+
+    fn try_insert_with(
+        &mut self,
+        key: u64,
+        value: V,
+        reserve: impl FnOnce(&mut Vec<(u64, V)>, usize) -> Result<(), ()>,
+    ) -> Result<(), GuestProcessError> {
+        let index = match self.entries.binary_search_by_key(&key, |(id, _)| *id) {
+            Ok(_) => return Err(GuestProcessError::DuplicateThreadId),
+            Err(index) => index,
+        };
+        reserve(&mut self.entries, 1)
+            .map_err(|_| GuestProcessError::AllocationFailure)?;
+        self.entries.insert(index, (key, value));
+        Ok(())
+    }
+    fn remove(&mut self, key: &u64) -> Option<V> {
+        let index = self.entries.binary_search_by_key(key, |(id, _)| *id).ok()?;
+        Some(self.entries.remove(index).1)
+    }
+    fn keys(&self) -> impl Iterator<Item = &u64> {
+        self.entries.iter().map(|(id, _)| id)
+    }
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.entries.iter().map(|(_, value)| value)
+    }
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.entries.iter_mut().map(|(_, value)| value)
+    }
+    fn iter(&self) -> impl Iterator<Item = (&u64, &V)> {
+        self.entries.iter().map(|(id, value)| (id, value))
+    }
+}
+
 /// Single-owner process lifecycle and saved-thread-context table.
 ///
 /// This mirrors the narrow responsibilities of the prior session layer:
@@ -143,10 +207,10 @@ pub struct GuestProcessSession {
     process_started: bool,
     next_thread_incarnation: u64,
     current_thread_id: Option<u64>,
-    threads: BTreeMap<u64, GuestThreadRecord>,
+    threads: GuestThreadMap<GuestThreadRecord>,
     handles: GuestHandleTable,
-    transfer_memories: BTreeMap<u64, GuestTransferMemoryInfo>,
-    transfer_memory_backings: BTreeMap<u64, GuestMemorySharedRegion>,
+    transfer_memories: HashMap<u64, GuestTransferMemoryInfo>,
+    transfer_memory_backings: HashMap<u64, GuestMemorySharedRegion>,
 }
 
 impl Default for GuestProcessSession {
@@ -212,10 +276,10 @@ impl GuestProcessSession {
             process_started: false,
             next_thread_incarnation: 1,
             current_thread_id: None,
-            threads: BTreeMap::new(),
+            threads: GuestThreadMap::new(),
             handles: GuestHandleTable::new(),
-            transfer_memories: BTreeMap::new(),
-            transfer_memory_backings: BTreeMap::new(),
+            transfer_memories: HashMap::new(),
+            transfer_memory_backings: HashMap::new(),
         }
     }
 
@@ -292,6 +356,10 @@ impl GuestProcessSession {
         self.address_space.as_ref()
     }
 
+    pub(crate) fn memory_pools(&self) -> Option<crate::guest_memory_pools::GuestMemoryPools> {
+        self.address_space.as_ref().and_then(GuestMemory::memory_pools)
+    }
+
     pub fn address_space_mut(&mut self) -> Option<&mut GuestMemory> {
         self.address_space.as_mut()
     }
@@ -366,7 +434,7 @@ impl GuestProcessSession {
             .checked_add(1)
             .ok_or(GuestProcessError::ThreadIncarnationExhausted)?;
 
-        self.threads.insert(
+        self.threads.try_insert(
             id,
             GuestThreadRecord {
                 id,
@@ -379,7 +447,7 @@ impl GuestProcessSession {
                 processor_slot: None,
                 thread_local_region: None,
             },
-        );
+        )?;
         Ok(())
     }
 
@@ -651,6 +719,12 @@ impl GuestProcessSession {
         if source_process_id == 0 || source_process_generation == 0 {
             return Err(GuestProcessError::InvalidState);
         }
+        // Reserve both process indexes before exporting shared pages. Once
+        // backing is acquired, publication and rollback must be allocation-free.
+        self.transfer_memories.try_reserve(1)
+            .map_err(|_| GuestProcessError::AllocationFailure)?;
+        self.transfer_memory_backings.try_reserve(1)
+            .map_err(|_| GuestProcessError::AllocationFailure)?;
         let backing = memory.export_shared_region(address, length, region)
             .map_err(|_| GuestProcessError::InvalidTransferMemory)?;
         let object_id = NEXT_GUEST_TRANSFER_MEMORY_ID
@@ -746,6 +820,10 @@ impl GuestProcessSession {
             }
             return self.handles.insert(object).map_err(GuestProcessError::Handle);
         }
+        self.transfer_memories.try_reserve(1)
+            .map_err(|_| GuestProcessError::AllocationFailure)?;
+        self.transfer_memory_backings.try_reserve(1)
+            .map_err(|_| GuestProcessError::AllocationFailure)?;
         self.transfer_memories.insert(transfer.info.object_id, transfer.info);
         self.transfer_memory_backings.insert(transfer.info.object_id, transfer.backing.clone());
         match self.handles.insert(object) {
@@ -2063,3 +2141,34 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+mod guest_thread_map_tests {
+    use super::*;
+
+    #[test]
+    fn thread_map_keeps_sorted_order_and_duplicate_rejection() {
+        let mut map = GuestThreadMap::new();
+        map.try_insert(30, "third").unwrap();
+        map.try_insert(10, "first").unwrap();
+        map.try_insert(20, "second").unwrap();
+
+        assert_eq!(map.keys().copied().collect::<Vec<_>>(), vec![10, 20, 30]);
+        assert_eq!(map.get(&20), Some(&"second"));
+        assert_eq!(map.remove(&20), Some("second"));
+        assert_eq!(map.get(&20), None);
+        assert_eq!(map.try_insert(10, "duplicate"), Err(GuestProcessError::DuplicateThreadId));
+    }
+
+    #[test]
+    fn thread_map_metadata_failure_does_not_publish_a_thread() {
+        let mut map = GuestThreadMap::new();
+        map.try_insert(20, "existing").unwrap();
+        let result = map.try_insert_with(10, "staged", |_entries, _additional| Err(()));
+        assert_eq!(result, Err(GuestProcessError::AllocationFailure));
+        assert_eq!(map.keys().copied().collect::<Vec<_>>(), vec![20]);
+        assert_eq!(map.get(&10), None);
+        assert_eq!(map.get(&20), Some(&"existing"));
+    }
+}
+

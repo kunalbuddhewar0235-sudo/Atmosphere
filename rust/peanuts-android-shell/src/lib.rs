@@ -1,9 +1,8 @@
 //! Rust-only Android NativeActivity entry point.
 //!
-//! This shell owns Activity lifecycle, native input and Vulkan presentation.
-//! The current idle surface is deliberately non-interactive; the launcher,
-//! Android document picker and authenticated title selection remain separate
-//! integration stages and are not replaced by production diagnostic content.
+//! This shell owns Activity lifecycle, touch-operated diagnostics, native input,
+//! and Vulkan presentation. Title/package selection remains a separate integration
+//! stage; the diagnostics screen runs real core and current-device checks.
 
 #[cfg(target_os = "android")]
 use android_activity::{
@@ -15,11 +14,17 @@ use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, apply_title_memory_pressure_sample,
+    title_memory_pool_snapshot,
     reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
     update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_device::{SwapchainPresentStatus, VulkanAndroidDevice};
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::diagnostic_ui::{
+    DiagnosticEnvironment, DiagnosticLogLevel, DiagnosticPoolUsage,
+    DiagnosticUiAction, DiagnosticUiModel,
+};
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
 #[cfg(target_os = "android")]
@@ -53,6 +58,7 @@ use peanuts_graphics_core::parallel_runtime_contracts::{
 use peanuts_graphics_core::tegra_gpu_memory::{
     GpuMemoryBackend, GpuMemoryError, TegraGpuMemoryManager,
 };
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use peanuts_graphics_core::guest_memory_budget::{
     calculate_guest_memory_budget, split_guest_memory_backing_budget,
@@ -132,6 +138,144 @@ const GUEST_GPU_MEMORY_HARD_CAP_BYTES: u64 = 1024 * 1024 * 1024;
 const MINIMUM_GUEST_GPU_MEMORY_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
 const DEVICE_GUEST_PAGE_BYTES: u64 = 4096;
 
+#[derive(Clone, Debug, Default)]
+struct GuestGpuMemoryInitDiagnostic {
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    host_reserve_bytes: u64,
+    requested_budget_bytes: u64,
+    manager_ready: bool,
+    detail: String,
+}
+
+fn guest_gpu_budget_diagnostic_from_sample(
+    sample: GuestMemoryBudgetSample,
+) -> GuestGpuMemoryInitDiagnostic {
+    let plan = calculate_guest_memory_budget(sample);
+    let mut diagnostic = GuestGpuMemoryInitDiagnostic {
+        total_memory_bytes: sample.total_memory_bytes,
+        available_memory_bytes: sample.available_memory_bytes,
+        host_reserve_bytes: plan.host_reserve_bytes,
+        ..GuestGpuMemoryInitDiagnostic::default()
+    };
+    if plan.status != GuestMemoryBudgetStatus::Ready.code() {
+        let reason = if sample.low_memory {
+            "Android reported low memory"
+        } else if sample.total_memory_bytes == 0
+            || sample.available_memory_bytes > sample.total_memory_bytes
+            || sample.memory_threshold_bytes > sample.total_memory_bytes
+        {
+            "meminfo sample is invalid or inconsistent"
+        } else {
+            "available host memory is below the guest-runtime reserve"
+        };
+        diagnostic.detail = format!(
+            "GPU BACKING DISABLED: {reason}; status={}; available={} MiB; reserve={} MiB; total={} MiB",
+            plan.status,
+            sample.available_memory_bytes / (1024 * 1024),
+            plan.host_reserve_bytes / (1024 * 1024),
+            sample.total_memory_bytes / (1024 * 1024),
+        );
+        return diagnostic;
+    }
+    let (_, gpu_share) = split_guest_memory_backing_budget(plan.guest_memory_budget_bytes);
+    let candidate = gpu_share.min(GUEST_GPU_MEMORY_HARD_CAP_BYTES);
+    let aligned = candidate - (candidate % DEVICE_GUEST_PAGE_BYTES);
+    diagnostic.requested_budget_bytes = aligned;
+    if aligned < MINIMUM_GUEST_GPU_MEMORY_BUDGET_BYTES {
+        diagnostic.detail = format!(
+            "GPU BACKING DISABLED: calculated GPU share is below the minimum; guest={} MiB; GPU share={} MiB; minimum={} MiB",
+            plan.guest_memory_budget_bytes / (1024 * 1024),
+            aligned / (1024 * 1024),
+            MINIMUM_GUEST_GPU_MEMORY_BUDGET_BYTES / (1024 * 1024),
+        );
+    } else {
+        diagnostic.detail = format!(
+            "GPU MEMORY BUDGET READY: host available={} MiB; host reserve={} MiB; aggregate guest={} MiB; requested GPU={} MiB",
+            sample.available_memory_bytes / (1024 * 1024),
+            plan.host_reserve_bytes / (1024 * 1024),
+            plan.guest_memory_budget_bytes / (1024 * 1024),
+            aligned / (1024 * 1024),
+        );
+    }
+    diagnostic
+}
+
+fn refresh_gpu_memory_budget_diagnostic(
+    previous: &GuestGpuMemoryInitDiagnostic,
+    sample: GuestMemoryBudgetSample,
+) -> GuestGpuMemoryInitDiagnostic {
+    let mut next = guest_gpu_budget_diagnostic_from_sample(sample);
+    next.manager_ready = previous.manager_ready;
+    if previous.manager_ready {
+        if next.requested_budget_bytes == 0 {
+            next.detail = format!(
+                "{}; existing Vulkan manager retained; new GPU allocations are suspended until headroom recovers",
+                next.detail,
+            );
+        } else {
+            next.detail = format!(
+                "{}; existing Vulkan manager budget refreshed from the latest Android memory sample",
+                next.detail,
+            );
+        }
+    } else if previous.detail.contains("GPU MEMORY MANAGER INITIALIZATION FAILED")
+        || previous.detail.contains("GPU MEMORY MANAGER RETRY FAILED")
+    {
+        next.detail = format!(
+            "{}; native Vulkan manager remains unavailable; last initialization state: {}",
+            next.detail,
+            previous.detail,
+        );
+    }
+    next
+}
+
+#[cfg(target_os = "android")]
+fn initialize_native_gpu_memory_manager(
+    gpu: &mut VulkanAndroidDevice,
+) -> GuestGpuMemoryInitDiagnostic {
+    let meminfo = match std::fs::read_to_string("/proc/meminfo") {
+        Ok(meminfo) => meminfo,
+        Err(error) => return GuestGpuMemoryInitDiagnostic {
+            detail: format!("GPU BACKING DISABLED: cannot read /proc/meminfo: {error}"),
+            ..GuestGpuMemoryInitDiagnostic::default()
+        },
+    };
+    let sample = match guest_memory_sample_from_meminfo(&meminfo) {
+        Some(sample) => sample,
+        None => return GuestGpuMemoryInitDiagnostic {
+            detail: "GPU BACKING DISABLED: MemTotal/MemAvailable are missing or malformed in /proc/meminfo".to_owned(),
+            ..GuestGpuMemoryInitDiagnostic::default()
+        },
+    };
+    let mut diagnostic = guest_gpu_budget_diagnostic_from_sample(sample);
+    if diagnostic.requested_budget_bytes == 0 {
+        return diagnostic;
+    }
+    let page_count = diagnostic.requested_budget_bytes / DEVICE_GUEST_PAGE_BYTES;
+    match gpu.create_owned_tegra_gpu_memory_manager(
+        0x4000_0000,
+        DEVICE_GUEST_PAGE_BYTES as u32,
+        page_count,
+        diagnostic.requested_budget_bytes,
+    ) {
+        Ok(()) => {
+            diagnostic.manager_ready = true;
+            diagnostic.detail.push_str("; native Vulkan-backed manager initialized");
+        }
+        Err(error) => {
+            diagnostic.detail = format!(
+                "GPU MEMORY MANAGER INITIALIZATION FAILED: {error:?}; requested={} MiB; host available={} MiB; host reserve={} MiB",
+                diagnostic.requested_budget_bytes / (1024 * 1024),
+                diagnostic.available_memory_bytes / (1024 * 1024),
+                diagnostic.host_reserve_bytes / (1024 * 1024),
+            );
+        }
+    }
+    diagnostic
+}
+
 /// Read MemTotal/MemAvailable from Linux procfs without JNI or platform FFI.
 fn meminfo_field_bytes(meminfo: &str, field_name: &str) -> Option<u64> {
     let value = meminfo.lines().find_map(|line| {
@@ -163,8 +307,7 @@ pub fn guest_memory_sample_from_meminfo(meminfo: &str) -> Option<GuestMemoryBudg
 
 /// Choose at most 1 GiB of native GPU backing from the GPU quarter of the
 /// aggregate guest-memory plan. CPU-side guest pages receive the other 3/4.
-pub fn guest_gpu_budget_from_meminfo(meminfo: &str) -> Option<u64> {
-    let sample = guest_memory_sample_from_meminfo(meminfo)?;
+pub fn guest_gpu_budget_from_sample(sample: GuestMemoryBudgetSample) -> Option<u64> {
     let plan = calculate_guest_memory_budget(sample);
     if plan.status != GuestMemoryBudgetStatus::Ready.code() {
         return None;
@@ -175,17 +318,28 @@ pub fn guest_gpu_budget_from_meminfo(meminfo: &str) -> Option<u64> {
     (aligned >= MINIMUM_GUEST_GPU_MEMORY_BUDGET_BYTES).then_some(aligned)
 }
 
+pub fn guest_gpu_budget_from_meminfo(meminfo: &str) -> Option<u64> {
+    guest_gpu_budget_from_sample(guest_memory_sample_from_meminfo(meminfo)?)
+}
+
+pub fn write_diagnostic_report(
+    directory: &Path,
+    report: &str,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(directory)
+        .map_err(|error| format!("CREATE DOWNLOAD DIRECTORY: {error}"))?;
+    let path = directory.join("peanuts-diagnostics.txt");
+    std::fs::write(&path, report.as_bytes())
+        .map_err(|error| format!("WRITE DIAGNOSTIC REPORT: {error}"))?;
+    Ok(path)
+}
+
 #[cfg(target_os = "android")]
 fn current_guest_memory_sample() -> Option<GuestMemoryBudgetSample> {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
     guest_memory_sample_from_meminfo(&meminfo)
 }
 
-#[cfg(target_os = "android")]
-fn current_guest_gpu_budget() -> Option<u64> {
-    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
-    guest_gpu_budget_from_meminfo(&meminfo)
-}
 
 #[cfg(test)]
 mod device_memory_policy_tests {
@@ -193,6 +347,65 @@ mod device_memory_policy_tests {
 
     const PHONE_3A_8_GIB_MEMINFO: &str = "MemTotal: 8388608 kB\nMemAvailable: 7000000 kB\n";
     const PHONE_3A_PRESSURE_MEMINFO: &str = "MemTotal: 8388608 kB\nMemAvailable: 3000000 kB\n";
+
+    #[test]
+    fn gpu_budget_refresh_uses_latest_sample_and_preserves_manager_state() {
+        let initial = guest_memory_sample_from_meminfo(
+            "MemTotal: 8388608 kB\nMemAvailable: 7000000 kB\n",
+        ).unwrap();
+        let initial_diagnostic = guest_gpu_budget_diagnostic_from_sample(initial);
+        let later = guest_memory_sample_from_meminfo(
+            "MemTotal: 8388608 kB\nMemAvailable: 6000000 kB\n",
+        ).unwrap();
+        let mut initialized = initial_diagnostic.clone();
+        initialized.manager_ready = true;
+        let refreshed = refresh_gpu_memory_budget_diagnostic(&initialized, later);
+        assert!(refreshed.manager_ready);
+        assert_eq!(refreshed.total_memory_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(refreshed.available_memory_bytes, 6_000_000 * 1024);
+        assert_ne!(refreshed.requested_budget_bytes, initial_diagnostic.requested_budget_bytes);
+        assert!(refreshed.detail.contains("latest Android memory sample"));
+    }
+
+    #[test]
+    fn invalid_latest_gpu_sample_closes_budget_without_claiming_manager_was_destroyed() {
+        let initial = guest_memory_sample_from_meminfo(
+            "MemTotal: 8388608 kB\nMemAvailable: 7000000 kB\n",
+        ).unwrap();
+        let mut initialized = guest_gpu_budget_diagnostic_from_sample(initial);
+        initialized.manager_ready = true;
+        let invalid = GuestMemoryBudgetSample::default();
+        let refreshed = refresh_gpu_memory_budget_diagnostic(&initialized, invalid);
+        assert_eq!(refreshed.requested_budget_bytes, 0);
+        assert!(refreshed.manager_ready);
+        assert!(refreshed.detail.contains("new GPU allocations are suspended"));
+    }
+
+    #[test]
+    fn gpu_budget_diagnostic_records_host_headroom_and_requested_gpu_share() {
+        let sample = guest_memory_sample_from_meminfo(
+            "MemTotal: 8388608 kB\nMemAvailable: 7000000 kB\n",
+        ).unwrap();
+        let diagnostic = guest_gpu_budget_diagnostic_from_sample(sample);
+        assert_eq!(diagnostic.total_memory_bytes, 8 * 1024 * 1024 * 1024);
+        assert_eq!(diagnostic.available_memory_bytes, 7_000_000 * 1024);
+        assert_eq!(diagnostic.host_reserve_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(diagnostic.requested_budget_bytes, 1024 * 1024 * 1024);
+        assert!(diagnostic.detail.contains("requested GPU=1024 MiB"));
+        assert!(!diagnostic.manager_ready, "budget calculation does not itself initialize Vulkan");
+    }
+
+    #[test]
+    fn insufficient_headroom_diagnostic_explains_why_gpu_backing_was_disabled() {
+        let sample = guest_memory_sample_from_meminfo(
+            "MemTotal: 8388608 kB\nMemAvailable: 1500000 kB\n",
+        ).unwrap();
+        let diagnostic = guest_gpu_budget_diagnostic_from_sample(sample);
+        assert_eq!(diagnostic.requested_budget_bytes, 0);
+        assert!(diagnostic.detail.contains("available host memory is below"));
+        assert!(diagnostic.detail.contains("available=1464 MiB"));
+        assert!(diagnostic.detail.contains("reserve=2048 MiB"));
+    }
 
     #[test]
     fn eight_gibibyte_phone_splits_four_gibibytes_between_cpu_and_gpu() {
@@ -231,6 +444,27 @@ mod device_memory_policy_tests {
             "MemTotal: 8388608 kB\nMemAvailable: 1800000 kB\n",
         ).is_none());
     }
+}
+
+#[cfg(test)]
+mod diagnostic_download_tests {
+    use super::*;
+
+    #[test]
+    fn diagnostic_report_is_written_to_a_user_visible_download_folder() {
+        let directory = std::env::temp_dir()
+            .join(format!("peanuts-diagnostics-export-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let report = "PEANUTS TEST REPORT\nRESULTS: 5 PASS / 0 FAIL\n";
+
+        let path = write_diagnostic_report(&directory, report).unwrap();
+
+        assert_eq!(path.file_name().and_then(|name| name.to_str()),
+            Some("peanuts-diagnostics.txt"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), report);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
 }
 
 #[cfg(test)]
@@ -886,6 +1120,9 @@ struct ActiveVulkanWindow {
     frame_coordinator: LiveTitleFrameCoordinator,
     graphics_executor: Option<VulkanGraphicsDrawExecutor>,
     bringup_batch: Option<StagedGraphicsDrawBatch>,
+    diagnostic_ui_batch: Option<StagedGraphicsDrawBatch>,
+    diagnostic_ui_revision: u64,
+    gpu_memory_diagnostic: GuestGpuMemoryInitDiagnostic,
     guest_buffer_upload_cache: GuestGpuUploadCache,
     next_gpu_memory_submission_serial: u64,
     pending_gpu_memory_submission_serial: Option<u64>,
@@ -1030,6 +1267,237 @@ fn handle_android_input_event(
 }
 
 #[cfg(target_os = "android")]
+fn collect_active_title_pool_usage() -> (bool, Option<DiagnosticPoolUsage>) {
+    let Some(handle) = active_title_session_handle() else {
+        return (false, None);
+    };
+    let pools = title_memory_pool_snapshot(handle)
+        .ok()
+        .map(|(snapshot, plan)| DiagnosticPoolUsage {
+            application_used_bytes: snapshot.application_gameplay_used_bytes
+                .saturating_add(snapshot.application_emergency_borrowed_bytes),
+            application_limit_bytes: plan.application_pool_bytes,
+            applet_used_bytes: snapshot.applet_used_bytes,
+            applet_limit_bytes: snapshot.applet_limit_bytes,
+            system_core_used_bytes: snapshot.system_core_used_bytes
+                .saturating_add(snapshot.fatal_crash_buffer_bytes),
+            system_core_limit_bytes: snapshot.system_core_limit_bytes,
+            system_mod_asset_used_bytes: snapshot.system_mod_asset_used_bytes,
+            system_mod_asset_limit_bytes: snapshot.system_mod_asset_limit_bytes,
+            emergency_borrowed_bytes: snapshot.application_emergency_borrowed_bytes,
+            emergency_borrow_limit_bytes: snapshot.application_emergency_borrow_limit_bytes,
+            aggregate_used_bytes: snapshot.total_used_bytes,
+            aggregate_limit_bytes: snapshot.backing_budget_limit_bytes,
+        });
+    (true, pools)
+}
+
+#[cfg(target_os = "android")]
+fn refresh_diagnostic_title_pool_snapshot(ui: &mut DiagnosticUiModel) {
+    let (active, pools) = collect_active_title_pool_usage();
+    let mut environment = ui.environment().clone();
+    environment.guest_title_active = active;
+    environment.guest_memory_pools = pools;
+    ui.update_environment(environment);
+}
+
+#[cfg(target_os = "android")]
+fn collect_diagnostic_environment(
+    gpu: &VulkanAndroidDevice,
+    memory_diagnostic: &GuestGpuMemoryInitDiagnostic,
+) -> DiagnosticEnvironment {
+    let swapchain = gpu.swapchain_info();
+    let stats = gpu.tegra_gpu_memory_manager().map(|manager| manager.stats());
+    let (title_active, guest_memory_pools) = collect_active_title_pool_usage();
+    DiagnosticEnvironment {
+        vulkan_ready: true,
+        swapchain_ready: swapchain.is_some(),
+        swapchain_width: swapchain.map_or(0, |info| info.extent.width),
+        swapchain_height: swapchain.map_or(0, |info| info.extent.height),
+        swapchain_images: swapchain.map_or(0, |info| info.image_count),
+        device_name: gpu.physical_device_name().to_owned(),
+        gpu_manager_ready: stats.is_some() && memory_diagnostic.manager_ready,
+        gpu_budget_bytes: stats.map_or(0, |value| value.total_budget_bytes),
+        gpu_used_bytes: stats.map_or(0, |value| value.used_bytes),
+        gpu_memory_total_bytes: memory_diagnostic.total_memory_bytes,
+        gpu_memory_available_bytes: memory_diagnostic.available_memory_bytes,
+        gpu_memory_host_reserve_bytes: memory_diagnostic.host_reserve_bytes,
+        gpu_requested_budget_bytes: memory_diagnostic.requested_budget_bytes,
+        gpu_manager_detail: memory_diagnostic.detail.clone(),
+        gpu_probe_complete: false,
+        gpu_probe_passed: false,
+        gpu_probe_detail: String::new(),
+        guest_title_active: title_active,
+        guest_memory_pools,
+    }
+}
+
+#[cfg(target_os = "android")]
+fn export_diagnostic_logs(ui: &mut DiagnosticUiModel) {
+    let report = ui.export_text();
+    let directory = ui.selected_export_directory().to_path_buf();
+    match write_diagnostic_report(&directory, &report) {
+        Ok(path) => {
+            let path_text = path.to_string_lossy().into_owned();
+            ui.export_succeeded(&path_text);
+            eprintln!("Peanuts diagnostics exported to {path_text}");
+        }
+        Err(error) => ui.export_failed(&format!(
+            "{error}. Grant All files access in Settings > Apps > Special app access > All files access, then choose an accessible folder.",
+        )),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn run_native_gpu_memory_probe(
+    gpu: Option<&VulkanAndroidDevice>,
+    initialization_detail: &str,
+) -> Result<String, String> {
+    let gpu = gpu.ok_or_else(|| "NO ACTIVE VULKAN DEVICE; INITIALIZATION DETAIL: ".to_owned()
+        + initialization_detail)?;
+    let manager = gpu.tegra_gpu_memory_manager().ok_or_else(|| {
+        format!("NATIVE GPU MEMORY MANAGER IS UNAVAILABLE; INITIALIZATION DETAIL: {initialization_detail}")
+    })?;
+    let before = manager.stats();
+    let payload = [0x50u8, 0x45, 0x41, 0x4E, 0x55, 0x54, 0x53, 0x21];
+    let allocation = manager.allocate(
+        DEVICE_GUEST_PAGE_BYTES,
+        DEVICE_GUEST_PAGE_BYTES,
+        ResourceAccess::ReadWrite,
+    ).map_err(|error| format!("4 KIB VULKAN BACKING ALLOCATION FAILED: {error:?}"))?;
+
+    let operation = (|| -> Result<(), String> {
+        manager.write_cpu(allocation, 0, &payload)
+            .map_err(|error| format!("MAPPED CPU WRITE FAILED: {error:?}"))?;
+        manager.flush_cpu_writes(allocation, 0, payload.len() as u64)
+            .map_err(|error| format!("VULKAN HOST WRITE FLUSH FAILED: {error:?}"))?;
+        let readback = manager.read_cpu(allocation, 0, payload.len())
+            .map_err(|error| format!("VULKAN MAPPED READBACK FAILED: {error:?}"))?;
+        if readback.as_slice() != payload {
+            return Err(format!("VULKAN READBACK MISMATCH: expected={payload:02x?}; actual={readback:02x?}"));
+        }
+        Ok(())
+    })();
+
+    let release = manager.release(allocation);
+    let after = manager.stats();
+    if let Err(error) = release {
+        return Err(format!("GPU BUFFER PROBE CLEANUP FAILED; allocation remains registered: {error:?}; operation={operation:?}"));
+    }
+    if let Err(error) = operation {
+        return Err(format!("{error}; probe allocation was released"));
+    }
+    if after.allocation_count != before.allocation_count
+        || after.used_bytes != before.used_bytes
+    {
+        return Err(format!(
+            "GPU BUFFER PROBE DID NOT RESTORE LIVE ACCOUNTING: allocations {} -> {}; used {} -> {} bytes",
+            before.allocation_count,
+            after.allocation_count,
+            before.used_bytes,
+            after.used_bytes,
+        ));
+    }
+    let backing_pool = manager.backing_pool_stats();
+    Ok(format!(
+        "4 KIB VULKAN BUFFER ALLOCATED, CPU-WRITTEN, FLUSHED, READ BACK AND VERIFIED; RELEASE RESTORED LIVE ACCOUNTING; live={} bytes; budget={} bytes; cached_pool_bytes={}",
+        after.used_bytes,
+        after.total_budget_bytes,
+        backing_pool.map_or(0, |stats| stats.allocated_bytes),
+    ))
+}
+
+#[cfg(target_os = "android")]
+fn run_and_record_gpu_memory_probe(
+    ui: &mut DiagnosticUiModel,
+    gpu: Option<&VulkanAndroidDevice>,
+    initialization_detail: &str,
+) {
+    let started = Instant::now();
+    let result = run_native_gpu_memory_probe(gpu, initialization_detail);
+    let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    ui.record_gpu_memory_probe(result, elapsed);
+}
+
+#[cfg(target_os = "android")]
+fn dispatch_diagnostic_ui_action(
+    action: DiagnosticUiAction,
+    ui: &mut DiagnosticUiModel,
+    gpu: Option<&VulkanAndroidDevice>,
+    gpu_initialization_detail: &str,
+) -> InputStatus {
+    match action {
+        DiagnosticUiAction::None => InputStatus::Unhandled,
+        DiagnosticUiAction::RunAllTests => {
+            ui.push_log(DiagnosticLogLevel::Info, "USER STARTED ALL ON-DEVICE DIAGNOSTICS");
+            refresh_diagnostic_title_pool_snapshot(ui);
+            ui.run_all_tests();
+            run_and_record_gpu_memory_probe(ui, gpu, gpu_initialization_detail);
+            InputStatus::Handled
+        }
+        DiagnosticUiAction::RunTest(id) => {
+            ui.push_log(DiagnosticLogLevel::Info, "USER STARTED ONE ON-DEVICE DIAGNOSTIC");
+            if id == "guest-gpu-memory" {
+                run_and_record_gpu_memory_probe(ui, gpu, gpu_initialization_detail);
+            } else {
+                if id == "active-title-pools" {
+                    refresh_diagnostic_title_pool_snapshot(ui);
+                }
+                ui.run_test(id);
+            }
+            InputStatus::Handled
+        }
+        DiagnosticUiAction::OpenFolderPicker => {
+            ui.open_folder_picker();
+            InputStatus::Handled
+        }
+        DiagnosticUiAction::SaveLogsToFolder => {
+            export_diagnostic_logs(ui);
+            InputStatus::Handled
+        }
+        DiagnosticUiAction::CancelFolderPicker => InputStatus::Handled,
+        DiagnosticUiAction::ClearLogs => {
+            ui.clear_logs();
+            InputStatus::Handled
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+fn handle_diagnostic_ui_input(
+    input: &InputEvent<'_>,
+    ui: &mut DiagnosticUiModel,
+    gpu: Option<&VulkanAndroidDevice>,
+    gpu_initialization_detail: &str,
+    surface_width: u32,
+    surface_height: u32,
+) -> InputStatus {
+    let InputEvent::MotionEvent(motion) = input else {
+        return InputStatus::Unhandled;
+    };
+    if !motion.source().is_pointer_class()
+        || !matches!(motion.action(), MotionAction::Up | MotionAction::PointerUp)
+        || surface_width == 0 || surface_height == 0
+    {
+        return InputStatus::Unhandled;
+    }
+    let pointer_index = motion.pointer_index();
+    let Some(pointer) = motion.pointers().nth(pointer_index) else {
+        return InputStatus::Unhandled;
+    };
+    let previous_revision = ui.revision();
+    let action = ui.handle_touch(pointer.x(), pointer.y(), surface_width, surface_height);
+    let action_status = dispatch_diagnostic_ui_action(
+        action, ui, gpu, gpu_initialization_detail,
+    );
+    if ui.revision() != previous_revision && action_status == InputStatus::Unhandled {
+        InputStatus::Handled
+    } else {
+        action_status
+    }
+}
+
+#[cfg(target_os = "android")]
 fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>) {
     if let Some(active) = active_vulkan_window.as_mut() {
         let mut backend = AndroidTitleSessionDrawBackend;
@@ -1053,6 +1521,8 @@ pub fn android_main(app: AndroidApp) {
     app.enable_motion_axis(Axis::Ltrigger);
     app.enable_motion_axis(Axis::Rtrigger);
 
+    let mut diagnostic_ui = DiagnosticUiModel::default();
+    diagnostic_ui.push_log(DiagnosticLogLevel::Info, "RUST NATIVE DIAGNOSTIC UI STARTED");
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
     let mut input_events_seen = 0_u64;
@@ -1060,6 +1530,8 @@ pub fn android_main(app: AndroidApp) {
     let mut frame_pacer = FramePacer::default();
     let mut last_memory_policy_update: Option<Instant> = None;
     let memory_policy_interval = Duration::from_secs(5);
+    let mut last_diagnostic_environment_update: Option<Instant> = None;
+    let diagnostic_environment_interval = Duration::from_secs(1);
 
     while !destroy_requested {
         let event_wait = frame_pacer.wait_duration(
@@ -1070,35 +1542,26 @@ pub fn android_main(app: AndroidApp) {
             match event {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     shutdown_active_window(&mut active_vulkan_window);
+                    diagnostic_ui.reset_gpu_memory_probe();
                     native_window_available = app.native_window().is_some();
                     if let Some(window) = app.native_window() {
                         // SAFETY: window is an acquired NativeWindow retained in ActiveVulkanWindow.
                         match unsafe { VulkanAndroidDevice::create(window.ptr().cast()) } {
                             Ok(mut gpu) => {
-                                // Adreno shares the phone's system RAM. Derive the
-                                // native GPU backing cap from current host headroom instead
-                                // of committing a fixed 1 GiB allowance on every launch.
-                                match current_guest_gpu_budget() {
-                                    Some(guest_gpu_budget) => {
-                                        eprintln!(
-                                            "Peanuts native GPU backing budget: {} MiB",
-                                            guest_gpu_budget / (1024 * 1024),
-                                        );
-                                        if let Err(error) = gpu.create_owned_tegra_gpu_memory_manager(
-                                            0x4000_0000,
-                                            4096,
-                                            guest_gpu_budget / 4096,
-                                            guest_gpu_budget,
-                                        ) {
-                                            eprintln!("Peanuts native guest GPU memory manager unavailable: {error:?}");
-                                        }
-                                    }
-                                    None => {
-                                        eprintln!(
-                                            "Peanuts native guest GPU allocations disabled: insufficient or invalid Android memory headroom"
-                                        );
-                                    }
-                                }
+                                // Record the memory-policy decision and exact Vulkan
+                                // backend error instead of reporting only "unavailable".
+                                let gpu_memory_diagnostic =
+                                    initialize_native_gpu_memory_manager(&mut gpu);
+                                let gpu_log_level = if gpu_memory_diagnostic.manager_ready {
+                                    DiagnosticLogLevel::Info
+                                } else {
+                                    DiagnosticLogLevel::Error
+                                };
+                                diagnostic_ui.push_log(
+                                    gpu_log_level,
+                                    &gpu_memory_diagnostic.detail,
+                                );
+                                eprintln!("{}", gpu_memory_diagnostic.detail);
                                 // These expensive Vulkan ownership/compute checks
                                 // are opt-in diagnostics, never part of a normal
                                 // game startup or Activity resume.
@@ -1148,7 +1611,31 @@ pub fn android_main(app: AndroidApp) {
                                         eprintln!("Peanuts Vulkan swapchain initialization failed: {error:?}");
                                     }
                                 }
+                                #[cfg(feature = "bringup-diagnostics")]
                                 let graphics_limits = gpu.graphics_device_limits();
+                                diagnostic_ui.update_environment(collect_diagnostic_environment(
+                                    &gpu,
+                                    &gpu_memory_diagnostic,
+                                ));
+                                diagnostic_ui.push_log(
+                                    DiagnosticLogLevel::Info,
+                                    &format!(
+                                        "VULKAN READY: {} / SWAPCHAIN {}X{}",
+                                        gpu.physical_device_name(),
+                                        gpu.swapchain_info().map_or(0, |info| info.extent.width),
+                                        gpu.swapchain_info().map_or(0, |info| info.extent.height),
+                                    ),
+                                );
+                                let diagnostic_ui_batch = match diagnostic_ui.build_draw_batch() {
+                                    Ok(batch) => Some(batch),
+                                    Err(error) => {
+                                        diagnostic_ui.push_log(
+                                            DiagnosticLogLevel::Error,
+                                            &format!("DIAGNOSTICS UI BUILD FAILED: {error:?}"),
+                                        );
+                                        None
+                                    }
+                                };
                                 #[cfg(feature = "bringup-diagnostics")]
                                 let bringup_batch = {
                                     let result = MaxwellBringupTriangleFixture::try_new()
@@ -1167,9 +1654,11 @@ pub fn android_main(app: AndroidApp) {
                                 };
                                 #[cfg(not(feature = "bringup-diagnostics"))]
                                 let bringup_batch: Option<StagedGraphicsDrawBatch> = None;
-                                let initial_upload = bringup_batch
+                                let initial_upload = diagnostic_ui_batch
                                     .as_ref()
-                                    .map_or(4096, |batch| batch.staging_bytes.len() as u64);
+                                    .map_or(4096, |batch| batch.staging_bytes.len() as u64)
+                                    .max(bringup_batch.as_ref()
+                                        .map_or(4096, |batch| batch.staging_bytes.len() as u64));
                                 let graphics_executor = match gpu.create_graphics_draw_executor(initial_upload) {
                                     Ok(executor) => Some(executor),
                                     Err(error) => {
@@ -1183,6 +1672,9 @@ pub fn android_main(app: AndroidApp) {
                                     frame_coordinator: LiveTitleFrameCoordinator::new(),
                                     graphics_executor,
                                     bringup_batch,
+                                    diagnostic_ui_batch,
+                                    diagnostic_ui_revision: diagnostic_ui.revision(),
+                                    gpu_memory_diagnostic,
                                     guest_buffer_upload_cache: GuestGpuUploadCache::default(),
                                     next_gpu_memory_submission_serial: 1,
                                     pending_gpu_memory_submission_serial: None,
@@ -1251,6 +1743,23 @@ pub fn android_main(app: AndroidApp) {
                     if let Ok(mut input_events) = app.input_events_iter() {
                         while input_events.next(|input| {
                             input_events_seen = input_events_seen.saturating_add(1);
+                            let active_gpu = active_vulkan_window.as_ref()
+                                .map(|active| &active._gpu);
+                            let gpu_initialization_detail = active_vulkan_window.as_ref()
+                                .map_or("VULKAN DEVICE HAS NOT BEEN INITIALIZED", |active| {
+                                    active.gpu_memory_diagnostic.detail.as_str()
+                                });
+                            let ui_status = handle_diagnostic_ui_input(
+                                input,
+                                &mut diagnostic_ui,
+                                active_gpu,
+                                gpu_initialization_detail,
+                                touch_width,
+                                touch_height,
+                            );
+                            if ui_status == InputStatus::Handled {
+                                return ui_status;
+                            }
                             handle_android_input_event(
                                 input,
                                 input_session,
@@ -1281,6 +1790,19 @@ pub fn android_main(app: AndroidApp) {
             break;
         }
 
+        let environment_now = Instant::now();
+        if last_diagnostic_environment_update.is_none_or(|last| {
+            environment_now.saturating_duration_since(last) >= diagnostic_environment_interval
+        }) {
+            if let Some(active) = active_vulkan_window.as_ref() {
+                diagnostic_ui.update_environment(collect_diagnostic_environment(
+                    &active._gpu,
+                    &active.gpu_memory_diagnostic,
+                ));
+            }
+            last_diagnostic_environment_update = Some(environment_now);
+        }
+
         // Refresh the process-owned guest backing ceiling after memory pressure
         // samples. Trimming the small recycle cache is serialized with guest
         // execution; already committed or GPU-pinned pages are never evicted.
@@ -1289,11 +1811,13 @@ pub fn android_main(app: AndroidApp) {
             now.saturating_duration_since(previous) >= memory_policy_interval
         });
         if memory_policy_due {
-            if let (Some(session_handle), Some(sample)) = (
-                active_title_session_handle(),
-                current_guest_memory_sample(),
-            ) {
-                match apply_title_memory_pressure_sample(session_handle, sample) {
+            // Reuse one host observation for both CPU and native GPU backing so
+            // the two admission limits always derive from the same aggregate plan.
+            // An unreadable procfs sample is treated as invalid, not as
+            // permission to keep allocating against stale headroom.
+            let memory_sample = current_guest_memory_sample().unwrap_or_default();
+            if let Some(session_handle) = active_title_session_handle() {
+                match apply_title_memory_pressure_sample(session_handle, memory_sample) {
                     Ok((status, released, previous, requested, applied, committed)) => {
                         if status != GuestMemoryBudgetStatus::Ready.code()
                             || previous != applied
@@ -1314,6 +1838,80 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
             }
+
+            // Keep all displayed GPU memory values tied to this same fresh
+            // Android sample. The old UI mixed a live manager limit with the
+            // original startup request, which produced contradictory reports.
+            let requested_gpu_budget = guest_gpu_budget_from_sample(memory_sample).unwrap_or(0);
+            if let Some(active) = active_vulkan_window.as_mut() {
+                let previous_gpu_budget = active._gpu.tegra_gpu_memory_manager()
+                    .map(|manager| manager.total_budget_bytes());
+                if previous_gpu_budget.is_none() && requested_gpu_budget > 0 {
+                    let page_count = requested_gpu_budget / DEVICE_GUEST_PAGE_BYTES;
+                    match active._gpu.create_owned_tegra_gpu_memory_manager(
+                        0x4000_0000,
+                        DEVICE_GUEST_PAGE_BYTES as u32,
+                        page_count,
+                        requested_gpu_budget,
+                    ) {
+                        Ok(()) => {
+                            diagnostic_ui.push_log(
+                                DiagnosticLogLevel::Info,
+                                "NATIVE GPU MEMORY MANAGER RECOVERED AFTER HOST HEADROOM BECAME AVAILABLE",
+                            );
+                        }
+                        Err(error) => {
+                            let message = format!(
+                                "NATIVE GPU MEMORY MANAGER RETRY FAILED: {error:?}; requested={} MiB",
+                                requested_gpu_budget / (1024 * 1024),
+                            );
+                            diagnostic_ui.push_log(DiagnosticLogLevel::Error, &message);
+                            active.gpu_memory_diagnostic.detail = message;
+                        }
+                    }
+                }
+                let previous_gpu_budget = active._gpu.tegra_gpu_memory_manager()
+                    .map(|manager| manager.total_budget_bytes());
+                if let Some(previous) = previous_gpu_budget {
+                    if previous != requested_gpu_budget {
+                        if let Some(updated) = active._gpu
+                            .set_tegra_gpu_memory_budget_limit(requested_gpu_budget)
+                        {
+                            let message = format!(
+                                "GPU MEMORY BUDGET REFRESHED: {} -> {} MiB; live={} MiB / {} MiB{}",
+                                previous / (1024 * 1024),
+                                updated.total_budget_bytes / (1024 * 1024),
+                                updated.used_bytes / (1024 * 1024),
+                                updated.budget_bytes / (1024 * 1024),
+                                if updated.used_bytes > updated.budget_bytes { " (retained live allocations exceed new limit)" } else { "" },
+                            );
+                            diagnostic_ui.push_log(DiagnosticLogLevel::Info, &message);
+                            eprintln!("Peanuts {message}");
+                        }
+                    }
+                }
+
+                let mut current = refresh_gpu_memory_budget_diagnostic(
+                    &active.gpu_memory_diagnostic,
+                    memory_sample,
+                );
+                let manager_stats = active._gpu.tegra_gpu_memory_manager()
+                    .map(|manager| manager.stats());
+                current.manager_ready = manager_stats.is_some();
+                if let Some(stats) = manager_stats {
+                    current.requested_budget_bytes = stats.total_budget_bytes;
+                    let current_sample_detail =
+                        guest_gpu_budget_diagnostic_from_sample(memory_sample).detail;
+                    current.detail = format!(
+                        "{}; native Vulkan-backed manager active; budget={} MiB; live={} MiB; allocatable={} MiB",
+                        current_sample_detail,
+                        stats.total_budget_bytes / (1024 * 1024),
+                        stats.used_bytes / (1024 * 1024),
+                        stats.budget_bytes / (1024 * 1024),
+                    );
+                }
+                active.gpu_memory_diagnostic = current;
+            }
             last_memory_policy_update = Some(now);
         }
 
@@ -1327,6 +1925,22 @@ pub fn android_main(app: AndroidApp) {
         // avoids the previous ~120 FPS render loop while preserving FIFO vsync.
         if let Some(active) = active_vulkan_window.as_mut() {
             if active._gpu.swapchain_info().is_some() {
+                if active.diagnostic_ui_revision != diagnostic_ui.revision() {
+                    match diagnostic_ui.build_draw_batch() {
+                        Ok(batch) => {
+                            active.diagnostic_ui_batch = Some(batch);
+                            active.diagnostic_ui_revision = diagnostic_ui.revision();
+                        }
+                        Err(error) => {
+                            diagnostic_ui.push_log(
+                                DiagnosticLogLevel::Error,
+                                &format!("DIAGNOSTICS UI FRAME BUILD FAILED: {error:?}"),
+                            );
+                            active.diagnostic_ui_batch = None;
+                            active.diagnostic_ui_revision = diagnostic_ui.revision();
+                        }
+                    }
+                }
                 let clear = [0.012, 0.020, 0.035, 1.0];
                 let mut backend = AndroidTitleSessionDrawBackend;
                         log_retire_outcome(retire_active_frame(active, &mut backend));
@@ -1430,7 +2044,7 @@ pub fn android_main(app: AndroidApp) {
                     // Never draw it over a live guest batch that failed staging.
                     let present_result = match (
                         active.graphics_executor.as_mut(),
-                        active.bringup_batch.as_ref(),
+                        active.diagnostic_ui_batch.as_ref(),
                     ) {
                         (Some(executor), Some(batch)) => {
                             active._gpu.present_graphics_draws(clear, executor, batch)
