@@ -65,7 +65,7 @@ pub const MAXIMUM_TITLE_GPU_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 pub const MAXIMUM_TITLE_CONTENT_PACKAGES: usize = 32;
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeanutsTitleSessionCreateReport {
     pub abi_version: u32,
     pub status: i32,
@@ -77,6 +77,22 @@ pub struct PeanutsTitleSessionCreateReport {
     pub failure_detail: [u8; 256],
     pub failure_detail_len: u32,
     pub reserved: u32,
+}
+
+impl Default for PeanutsTitleSessionCreateReport {
+    fn default() -> Self {
+        Self {
+            abi_version: 0,
+            status: 0,
+            session_handle: 0,
+            program_id: 0,
+            entry_point: 0,
+            guest_memory_budget_bytes: 0,
+            failure_detail: [0; 256],
+            failure_detail_len: 0,
+            reserved: 0,
+        }
+    }
 }
 
 /// Rust-computed guest-memory plan. Android passes only raw ActivityManager
