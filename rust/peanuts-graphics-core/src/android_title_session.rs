@@ -2473,6 +2473,34 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_guest_instruction_is_preserved_in_cpu_diagnostics() {
+        assert_eq!(
+            cpu_exit_diagnostic_fields(Some(&CpuExit::Fault(
+                CpuFault::UnsupportedInstruction(0xD503_201F),
+            ))),
+            (4, 4, 0xD503_201F, 0),
+        );
+    }
+
+    #[test]
+    fn title_load_failure_detail_is_bounded_and_utf8_safe() {
+        let mut report = PeanutsTitleSessionCreateReport::default();
+        write_create_report(&mut report, TITLE_SESSION_INVALID_ARGUMENT);
+        let detail = format!("{}é", "x".repeat(255));
+        assert_eq!(
+            write_create_failure(&mut report, TITLE_SESSION_LOAD_FAILED, &detail),
+            TITLE_SESSION_LOAD_FAILED,
+        );
+        assert_eq!(report.status, TITLE_SESSION_LOAD_FAILED);
+        assert_eq!(report.failure_detail_len, 255);
+        assert_eq!(
+            std::str::from_utf8(&report.failure_detail[..report.failure_detail_len as usize])
+                .unwrap(),
+            "x".repeat(255),
+        );
+    }
+
+    #[test]
     fn status_mapping_keeps_terminal_and_loader_failures_distinct() {
         assert_eq!(
             runtime_error_status(&AuthenticatedTitleRuntimeError::Released),
