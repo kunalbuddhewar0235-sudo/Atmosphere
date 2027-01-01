@@ -471,6 +471,18 @@ impl AuthenticatedTitleRuntime {
             .snapshot())
     }
 
+    /// Return the immutable launch-time pool ceilings for the active title.
+    pub fn memory_pool_plan(
+        &self,
+    ) -> Result<GuestMemoryPoolPlan, AuthenticatedTitleRuntimeError> {
+        if self.released {
+            return Err(AuthenticatedTitleRuntimeError::Released);
+        }
+        Ok(self.memory_pools.as_ref()
+            .ok_or(AuthenticatedTitleRuntimeError::InvalidConfiguration)?
+            .plan())
+    }
+
     /// Reduce the future Applet allocation limit without invalidating live leases.
     pub fn apply_memory_pool_low_memory_pressure(
         &self,
