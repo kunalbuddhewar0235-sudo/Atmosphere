@@ -705,7 +705,7 @@ fn prepare_guest_color_target_for_batch(
                 &mut next_serial,
                 manager,
             )?;
-            guest_color_target = None;
+            *guest_color_target = None;
         }
         return Ok(None);
     }
@@ -744,7 +744,7 @@ fn prepare_guest_color_target_for_batch(
                 &mut next_serial,
                 manager,
             )?;
-            guest_color_target = None;
+            *guest_color_target = None;
         }
         return Ok(None);
     };
@@ -787,7 +787,7 @@ fn prepare_guest_color_target_for_batch(
         {
             return Err("created guest color target did not retain the resolved allocation range".to_owned());
         }
-        guest_color_target = Some(target);
+        *guest_color_target = Some(target);
     }
     Ok(Some(resolved.allocation))
 }
