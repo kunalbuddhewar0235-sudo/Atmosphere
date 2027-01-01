@@ -1524,8 +1524,9 @@ mod tests {
             gpu_manager_detail: "GPU BACKING DISABLED: available host memory below reserve".to_owned(),
             ..DiagnosticEnvironment::default()
         });
+        let initialization_detail = ui.environment().gpu_manager_detail.clone();
         ui.record_gpu_memory_probe(
-            Err(format!("NATIVE GPU MEMORY MANAGER UNAVAILABLE: {}", ui.environment().gpu_manager_detail)),
+            Err(format!("NATIVE GPU MEMORY MANAGER UNAVAILABLE: {initialization_detail}")),
             40,
         );
         let test = ui.tests().iter().find(|test| test.id == "guest-gpu-memory").unwrap();
