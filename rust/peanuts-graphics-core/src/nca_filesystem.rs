@@ -54,6 +54,19 @@ pub enum NcaFilesystemOpenError {
     FileSystemIndexOutOfRange,
     FileSystemMissing,
     FileSystemHeader(NcaFsHeaderError),
+    /// Integrity errors enriched with non-secret NCA decryption metadata.
+    /// This never contains section keys or title-key bytes.
+    SectionIntegrityFailure {
+        cause: NcaFsHeaderError,
+        filesystem_index: usize,
+        key_generation: u8,
+        key_generation2: u8,
+        proper_key_generation: u8,
+        key_index: u8,
+        has_rights_id: bool,
+        key_source: &'static str,
+        aes_ctr_upper_iv: u64,
+    },
     UnsupportedEncryption(u8),
     RightsIdRequiresTitleKey,
     TicketRootKey(PkiRootKeyError),
@@ -278,6 +291,31 @@ pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry_with
 /// The closure returns an owned value R; the local verified view and section
 /// reader cannot escape this call. Callbacks can parse the verified PFS0 data
 /// and return owned CNMT/title metadata.
+fn attach_section_integrity_context(
+    error: NcaFilesystemOpenError,
+    metadata: NcaMainHeaderMetadataFfi,
+    fs_metadata: NcaFsHeaderMetadata,
+    filesystem_index: usize,
+    key_source: &'static str,
+) -> NcaFilesystemOpenError {
+    match error {
+        NcaFilesystemOpenError::FileSystemHeader(
+            cause @ NcaFsHeaderError::IntegrityVerificationFailed { .. },
+        ) => NcaFilesystemOpenError::SectionIntegrityFailure {
+            cause,
+            filesystem_index,
+            key_generation: metadata.key_generation,
+            key_generation2: metadata.key_generation2,
+            proper_key_generation: metadata.proper_key_generation,
+            key_index: metadata.key_index,
+            has_rights_id: metadata.has_rights_id != 0,
+            key_source,
+            aes_ctr_upper_iv: fs_metadata.aes_ctr_upper_iv,
+        },
+        other => other,
+    }
+}
+
 fn verify_and_consume<R>(
     entry: &dyn ReadAt,
     fs_header: &[u8],
@@ -454,6 +492,11 @@ fn with_verified_nca_filesystem_inner<R>(
                 memory_pools,
                 consume,
             )
+            .map_err(|error| {
+                attach_section_integrity_context(
+                    error, metadata, fs_metadata, filesystem_index, "none"
+                )
+            })
         }
         NcaEncryptionType::AesCtr => {
             let section_key = if metadata.has_rights_id != 0 {
@@ -495,6 +538,11 @@ fn with_verified_nca_filesystem_inner<R>(
             )
             .map_err(NcaFilesystemOpenError::CtrReader)?;
 
+            let key_source = if metadata.has_rights_id != 0 {
+                if authenticated_ticket.is_some() { "ticket" } else { "title.keys" }
+            } else {
+                "prod.keys-key-area"
+            };
             verify_and_consume(
                 entry,
                 fs_header,
@@ -507,6 +555,11 @@ fn with_verified_nca_filesystem_inner<R>(
                 memory_pools,
                 consume,
             )
+            .map_err(|error| {
+                attach_section_integrity_context(
+                    error, metadata, fs_metadata, filesystem_index, key_source
+                )
+            })
         }
         other => Err(NcaFilesystemOpenError::UnsupportedEncryption(other as u8)),
     }
