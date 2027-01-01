@@ -1,9 +1,8 @@
 //! B197 shared and per-render-target blend-state decoding for the bounded Vulkan path.
 //!
-//! This module translates only blend operations and factors whose semantics
-//! are represented directly by Vulkan. Constant blend colors and dual-source
-//! factors remain rejected until their guest state and shader outputs are
-//! captured and translated. Unknown values never silently become defaults.
+//! This module translates B197 shared/per-target blend equations, supported
+//! factors, write masks and standard dynamic blend-color registers.
+//! Dual-source factors remain rejected until their shader outputs are implemented.
 
 use crate::maxwell_render_state::{
     MaxwellRenderStateSnapshot, RawBlendTargetState, RawGlobalBlendState, RawMethodValue,
@@ -34,6 +33,9 @@ pub struct GuestColorBlendAttachment {
     pub destination_alpha: vk::BlendFactor,
     pub alpha_operation: vk::BlendOp,
     pub write_mask: vk::ColorComponentFlags,
+    /// Exact guest f32 bit patterns for dynamic Vulkan blend constants.
+    /// Dynamic values intentionally do not participate in the pipeline key.
+    pub blend_constant_bits: [u32; 4],
 }
 
 impl GuestColorBlendAttachment {
@@ -47,6 +49,7 @@ impl GuestColorBlendAttachment {
             destination_alpha: vk::BlendFactor::ZERO,
             alpha_operation: vk::BlendOp::ADD,
             write_mask: vk::ColorComponentFlags::RGBA,
+            blend_constant_bits: [0; 4],
         }
     }
 
@@ -62,7 +65,13 @@ impl GuestColorBlendAttachment {
             .color_write_mask(self.write_mask)
     }
 
-    /// Stable words included in the Vulkan pipeline-cache key.
+    /// Convert the guest bit patterns for vkCmdSetBlendConstants.
+    pub fn blend_constants(self) -> [f32; 4] {
+        self.blend_constant_bits.map(f32::from_bits)
+    }
+
+    /// Stable equation/enable/write-mask words included in the pipeline key.
+    /// Blend constants are dynamic Vulkan state and are deliberately excluded.
     pub fn cache_key_words(self) -> [u32; 8] {
         [
             u32::from(self.enabled),
@@ -128,11 +137,11 @@ fn decode_factor(
         0x0000_4308 | 0x0000_000b => {
             return Err(MaxwellBlendStateError::IllegalBlendFactorUse { field, raw });
         }
-        // Constant-color/constant-alpha factors need the guest blend-color
-        // register captured and included in dynamic/pipeline state.
-        0x0000_c001..=0x0000_c004 | 0x0000_000e..=0x0000_000f => {
-            return Err(MaxwellBlendStateError::UnsupportedBlendFactor { field, raw });
-        }
+        // GL constant color/alpha and D3D blend-factor aliases.
+        0x0000_c001 | 0x0000_000e => vk::BlendFactor::CONSTANT_COLOR,
+        0x0000_c002 | 0x0000_000f => vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR,
+        0x0000_c003 => vk::BlendFactor::CONSTANT_ALPHA,
+        0x0000_c004 => vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA,
         // Dual-source factors need a second fragment output, which this
         // single-output pipeline deliberately rejects.
         0x0000_c900..=0x0000_c903 | 0x0000_0010..=0x0000_0013 => {
@@ -244,6 +253,7 @@ impl RawBlendEquation {
 fn decode_enabled_equation(
     raw: RawBlendEquation,
     write_mask: vk::ColorComponentFlags,
+    blend_constant_bits: [u32; 4],
 ) -> Result<GuestColorBlendAttachment, MaxwellBlendStateError> {
     let raw = raw.with_hardware_defaults();
     let separate_alpha = required(raw.separate_alpha, "separate_alpha")?;
@@ -297,6 +307,7 @@ fn decode_enabled_equation(
         destination_alpha,
         alpha_operation,
         write_mask,
+        blend_constant_bits,
     })
 }
 
@@ -310,6 +321,9 @@ pub fn decode_guest_blend_attachment(
     snapshot: &MaxwellRenderStateSnapshot,
 ) -> Result<GuestColorBlendAttachment, MaxwellBlendStateError> {
     let write_mask = decode_color_write_mask(snapshot.color_write_masks[0])?;
+    let blend_constant_bits = snapshot.blend_color.map(|component| {
+        if component.valid == 0 { 0 } else { component.raw }
+    });
 
     for (index, target) in snapshot.blend_targets.iter().enumerate() {
         if target.enable.valid == 0 {
@@ -330,6 +344,7 @@ pub fn decode_guest_blend_attachment(
     if target_zero.enable.valid == 0 || target_zero.enable.raw == 0 {
         let mut disabled = GuestColorBlendAttachment::disabled();
         disabled.write_mask = write_mask;
+        disabled.blend_constant_bits = blend_constant_bits;
         return Ok(disabled);
     }
 
@@ -340,8 +355,16 @@ pub fn decode_guest_blend_attachment(
         snapshot.blend_state_per_target.raw
     };
     match mode {
-        0 => decode_enabled_equation(RawBlendEquation::from(&snapshot.global_blend), write_mask),
-        1 => decode_enabled_equation(RawBlendEquation::from(target_zero), write_mask),
+        0 => decode_enabled_equation(
+            RawBlendEquation::from(&snapshot.global_blend),
+            write_mask,
+            blend_constant_bits,
+        ),
+        1 => decode_enabled_equation(
+            RawBlendEquation::from(target_zero),
+            write_mask,
+            blend_constant_bits,
+        ),
         raw => Err(MaxwellBlendStateError::InvalidBlendStatePerTargetMode(raw)),
     }
 }
@@ -350,7 +373,7 @@ pub fn abi_self_check() -> bool {
     GuestColorBlendAttachment::disabled().cache_key_words()[0] == 0
         && GuestColorBlendAttachment::disabled().cache_key_words()[7]
             == vk::ColorComponentFlags::RGBA.as_raw() as u32
-        && core::mem::size_of::<GuestColorBlendAttachment>() <= 32
+        && core::mem::size_of::<GuestColorBlendAttachment>() <= 48
 }
 
 #[cfg(test)]
@@ -429,17 +452,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_constant_and_dual_source_factors_until_their_state_is_implemented() {
+    fn rejects_dual_source_factors_until_secondary_fragment_outputs_exist() {
         let mut snapshot = rgba8_blending_snapshot();
-        snapshot.blend_targets[0].color_source_factor = value(0xc001);
-        assert_eq!(
-            decode_guest_blend_attachment(&snapshot),
-            Err(MaxwellBlendStateError::UnsupportedBlendFactor {
-                field: "color_source_factor",
-                raw: 0xc001,
-            }),
-        );
-
         snapshot.blend_targets[0].color_source_factor = value(0xc900);
         assert_eq!(
             decode_guest_blend_attachment(&snapshot),
@@ -448,6 +462,48 @@ mod tests {
                 raw: 0xc900,
             }),
         );
+    }
+
+    #[test]
+    fn translates_gl_constant_color_and_alpha_factors_with_exact_guest_rgba() {
+        let mut snapshot = rgba8_blending_snapshot();
+        let expected = [0.125_f32, 0.25_f32, 0.5_f32, 0.75_f32];
+        snapshot.blend_color = expected.map(|component| value(component.to_bits()));
+        snapshot.blend_targets[0].color_source_factor = value(0xc001);
+        snapshot.blend_targets[0].color_destination_factor = value(0xc002);
+        snapshot.blend_targets[0].alpha_source_factor = value(0xc003);
+        snapshot.blend_targets[0].alpha_destination_factor = value(0xc004);
+
+        let state = decode_guest_blend_attachment(&snapshot)
+            .expect("GL constant color/alpha blend factors");
+        assert_eq!(state.source_color, vk::BlendFactor::CONSTANT_COLOR);
+        assert_eq!(state.destination_color, vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR);
+        assert_eq!(state.source_alpha, vk::BlendFactor::CONSTANT_ALPHA);
+        assert_eq!(state.destination_alpha, vk::BlendFactor::ONE_MINUS_CONSTANT_ALPHA);
+        assert_eq!(state.blend_constants(), expected);
+    }
+
+    #[test]
+    fn translates_d3d_blend_factor_aliases_to_constant_color() {
+        let mut snapshot = rgba8_blending_snapshot();
+        snapshot.blend_targets[0].color_source_factor = value(0x0e);
+        snapshot.blend_targets[0].color_destination_factor = value(0x0f);
+        let state = decode_guest_blend_attachment(&snapshot)
+            .expect("D3D blend-factor aliases");
+        assert_eq!(state.source_color, vk::BlendFactor::CONSTANT_COLOR);
+        assert_eq!(state.destination_color, vk::BlendFactor::ONE_MINUS_CONSTANT_COLOR);
+    }
+
+    #[test]
+    fn dynamic_blend_constants_do_not_fragment_the_pipeline_cache_key() {
+        let mut first = rgba8_blending_snapshot();
+        let mut second = first;
+        first.blend_color = [value(0x3f80_0000); 4];
+        second.blend_color = [value(0x3f00_0000); 4];
+        let first_state = decode_guest_blend_attachment(&first).expect("first constants");
+        let second_state = decode_guest_blend_attachment(&second).expect("second constants");
+        assert_ne!(first_state.blend_constant_bits, second_state.blend_constant_bits);
+        assert_eq!(first_state.cache_key_words(), second_state.cache_key_words());
     }
 
     #[test]
