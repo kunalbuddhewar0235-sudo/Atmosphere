@@ -1117,6 +1117,7 @@ impl AuthenticatedTitleRuntime {
     /// A matching selected update entry takes precedence; a missing update
     /// entry falls through to the base, while an update file at an ancestor
     /// blocks traversal into the lower-priority base directory.
+        #[allow(clippy::too_many_arguments)]
     pub fn read_title_romfs_file(
         &self,
         update_package_index: usize,
@@ -1174,6 +1175,7 @@ impl AuthenticatedTitleRuntime {
     /// Enumerate a merged base-plus-update directory. Entries with matching
     /// names are replaced by the selected update; newly-added entries are
     /// retained. A file/directory type change at the target path is respected.
+        #[allow(clippy::too_many_arguments)]
     pub fn read_title_romfs_directory(
         &self,
         update_package_index: usize,
