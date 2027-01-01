@@ -1659,7 +1659,7 @@ fn stop_authenticated_title(
         ui.title_session_stopped("TITLE SESSION STOPPED; GUEST POOL LEASES RELEASED");
         if let Some(active) = active_window.as_ref() {
             ui.update_environment(collect_diagnostic_environment(
-                &active._gpu, false, &active.gpu_memory_diagnostic,
+                &active._gpu, &active.gpu_memory_diagnostic,
             ));
         } else {
             let mut environment = ui.environment().clone();
@@ -1708,7 +1708,6 @@ fn dispatch_diagnostic_ui_action(
                 if let Some(active) = active_window.as_ref() {
                     ui.update_environment(collect_diagnostic_environment(
                         &active._gpu,
-                        active_title_session_handle().is_some(),
                         &active.gpu_memory_diagnostic,
                     ));
                 }
@@ -1785,6 +1784,16 @@ fn handle_diagnostic_ui_input(
     } else {
         action_status
     }
+}
+
+#[cfg(target_os = "android")]
+fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>) {
+    if let Some(active) = active_vulkan_window.as_mut() {
+        let mut backend = AndroidTitleSessionDrawBackend;
+        let outcome = finish_active_frame(active, &mut backend);
+        log_retire_outcome(outcome);
+    }
+    drop(active_vulkan_window.take());
 }
 
 #[cfg(target_os = "android")]
