@@ -419,7 +419,15 @@ mod tests {
             &section,
             false,
         );
-        assert_eq!(result.err(), Some(NcaFsHeaderError::IntegrityNotVerified));
+        assert!(matches!(
+            result.err(),
+            Some(NcaFsHeaderError::IntegrityVerificationFailed {
+                error_code: 20,
+                error_name: "DATA_HASH_MISMATCH",
+                mismatch_block_index: Some(0),
+                ..
+            })
+        ));
     }
 
     #[test]
