@@ -140,20 +140,50 @@ impl GuestMemorySharedRegion {
         if bytes.len() != self.size {
             return Err(MemoryError::InvalidInput);
         }
+
+        if let Some(memory_pools) = &self.system_core_pool {
+            // Stage every missing page and its System-core lease before
+            // publishing any page slot. A quota/OOM failure therefore leaves
+            // an imported source region unchanged and releases all staged leases.
+            let page_count = bytes.len() / PAGE_SIZE;
+            let mut missing = Vec::<(GuestBackingSlot, GuestBackingPage)>::new();
+            missing.try_reserve_exact(page_count)
+                .map_err(|_| MemoryError::AllocationFailure)?;
+            for (index, chunk) in bytes.chunks_exact(PAGE_SIZE).enumerate() {
+                let slot = self.pages.get(index).ok_or(MemoryError::MissingMapping)?;
+                let is_missing = slot.read()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .is_none();
+                if !is_missing {
+                    continue;
+                }
+                let page_bytes = <&[u8; PAGE_SIZE]>::try_from(chunk)
+                    .map_err(|_| MemoryError::InvalidInput)?;
+                let reservation = memory_pools.reserve_system_core(PAGE_SIZE as u64)
+                    .map_err(map_pool_error)?;
+                let backing = try_copy_page_bytes_with_reservation(page_bytes, reservation)?;
+                missing.push((slot.clone(), backing));
+            }
+            for (slot, backing) in missing {
+                let mut page = slot.write().unwrap_or_else(|error| error.into_inner());
+                if page.is_none() {
+                    *page = Some(backing);
+                }
+                // If another writer populated this slot while staging, dropping
+                // the unused page also releases its System-core lease.
+            }
+        }
+
+        // No allocation occurs in this publication pass. All pooled slots were
+        // materialized above; unpooled test/diagnostic regions retain the legacy
+        // lazy allocation behavior.
         for (index, chunk) in bytes.chunks_exact(PAGE_SIZE).enumerate() {
             let slot = self.pages.get(index).ok_or(MemoryError::MissingMapping)?;
             let mut page = slot.write().unwrap_or_else(|error| error.into_inner());
             if page.is_none() {
                 let page_bytes = <&[u8; PAGE_SIZE]>::try_from(chunk)
                     .map_err(|_| MemoryError::InvalidInput)?;
-                let backing = if let Some(memory_pools) = &self.system_core_pool {
-                    let reservation = memory_pools.reserve_system_core(PAGE_SIZE as u64)
-                        .map_err(map_pool_error)?;
-                    try_copy_page_bytes_with_reservation(page_bytes, reservation)?
-                } else {
-                    try_copy_page_bytes(page_bytes)?
-                };
-                *page = Some(backing);
+                *page = Some(try_copy_page_bytes(page_bytes)?);
             } else if let Some(page) = page.as_mut() {
                 page.copy_from_slice(chunk);
             }
