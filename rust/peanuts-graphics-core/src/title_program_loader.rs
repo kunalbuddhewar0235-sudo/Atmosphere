@@ -15,13 +15,15 @@ use crate::{
     },
     cnmt_title_loader::{VerifiedCnmt, VerifiedCnmtDigestStatus},
     guest_memory::GuestMemory,
-    guest_memory_pools::GuestMemoryPools,
+    guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools, PoolReservation},
     nca_filesystem::{
-        with_authenticated_nca_filesystem, with_authenticated_nca_filesystem_with_title_keys,
+        inspect_nca_header_metadata, with_authenticated_nca_filesystem,
+        with_authenticated_nca_filesystem_with_title_keys,
         with_authenticated_nca_filesystem_with_decrypted_header,
         with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header,
         with_authenticated_nca_filesystem_with_decrypted_header_and_memory_pools,
         with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header_and_memory_pools,
+        with_authenticated_nca_filesystem_with_ticket_and_decrypted_header_and_memory_pools,
         NcaFilesystemOpenError,
     },
     npdm::AuthenticatedNpdmMetadata,
@@ -36,7 +38,9 @@ use crate::{
         load_nso_entry_with_mod0_from_verified_nca_pfs0_and_memory_pools,
         NsoTitleLoadError,
     },
-    package::pfs0::Pfs0Archive,
+    package::pfs0::{Pfs0Archive, Pfs0Error},
+    ticket::{parse_ticket, MAXIMUM_TICKET_FILE_SIZE},
+    ticket_pki::MAXIMUM_CERTIFICATE_CHAIN_BYTES,
 };
 
 #[cfg(test)]
@@ -130,6 +134,122 @@ pub enum AuthenticatedProgramNsoLoadError {
     NcaHeaderSign2(crate::nca_header_signature::NcaHeaderSign2Error),
     Nso(NsoTitleLoadError),
     NcaContentTypeMismatch,
+    EmbeddedTicket(EmbeddedTicketLoadError),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EmbeddedTicketLoadError {
+    NcaHeader(NcaFilesystemOpenError),
+    TicketTooLarge,
+    TicketParse(crate::ticket::TicketParseError),
+    MultipleMatchingTickets,
+    CertificateMissing,
+    MultipleCertificates,
+    CertificateTooLarge,
+    Pfs0(Pfs0Error),
+    MemoryPool(GuestMemoryPoolError),
+}
+
+struct EmbeddedTicketMaterial {
+    ticket: Vec<u8>,
+    certificate_chain: Vec<u8>,
+    _ticket_reservation: PoolReservation,
+    _certificate_reservation: PoolReservation,
+}
+
+fn has_package_extension(name: &str, extension: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(extension))
+}
+
+/// Find only a ticket whose embedded Rights ID matches the decrypted Program
+/// NCA header. File names are not treated as key identity. All ticket and
+/// certificate bytes are bounded and charged to the title's System pool.
+fn read_matching_embedded_ticket(
+    package: &Pfs0Archive<'_>,
+    program_nca: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    memory_pools: &GuestMemoryPools,
+) -> Result<Option<EmbeddedTicketMaterial>, EmbeddedTicketLoadError> {
+    let (nca_header, _) = inspect_nca_header_metadata(program_nca, prod_keys_contents)
+        .map_err(EmbeddedTicketLoadError::NcaHeader)?;
+    if nca_header.has_rights_id == 0 {
+        return Ok(None);
+    }
+
+    let mut certificate_entry = None;
+    let mut multiple_certificates = false;
+    for entry in package.entries() {
+        if has_package_extension(&entry.name, "cert") {
+            if certificate_entry.is_some() {
+                multiple_certificates = true;
+                break;
+            }
+            certificate_entry = Some(entry);
+        }
+    }
+
+    let mut selected_ticket: Option<(Vec<u8>, PoolReservation)> = None;
+    for entry in package.entries() {
+        if !has_package_extension(&entry.name, "tik") {
+            continue;
+        }
+        if entry.size == 0 || entry.size > MAXIMUM_TICKET_FILE_SIZE as u64 {
+            return Err(EmbeddedTicketLoadError::TicketTooLarge);
+        }
+
+        let reservation = memory_pools
+            .reserve_system_temporary(entry.size)
+            .map_err(EmbeddedTicketLoadError::MemoryPool)?;
+        let bytes = package
+            .read_entry(&entry.name, MAXIMUM_TICKET_FILE_SIZE as u64)
+            .map_err(EmbeddedTicketLoadError::Pfs0)?;
+        let parsed = parse_ticket(&bytes).map_err(EmbeddedTicketLoadError::TicketParse)?;
+        if parsed.rights_id() == &nca_header.rights_id {
+            if selected_ticket.is_some() {
+                return Err(EmbeddedTicketLoadError::MultipleMatchingTickets);
+            }
+            selected_ticket = Some((bytes, reservation));
+        }
+    }
+
+    let Some((ticket, ticket_reservation)) = selected_ticket else {
+        return Ok(None);
+    };
+    if multiple_certificates {
+        return Err(EmbeddedTicketLoadError::MultipleCertificates);
+    }
+    let certificate_entry = certificate_entry.ok_or(EmbeddedTicketLoadError::CertificateMissing)?;
+    if certificate_entry.size == 0
+        || certificate_entry.size > MAXIMUM_CERTIFICATE_CHAIN_BYTES as u64
+    {
+        return Err(EmbeddedTicketLoadError::CertificateTooLarge);
+    }
+
+    let certificate_reservation = memory_pools
+        .reserve_system_temporary(certificate_entry.size)
+        .map_err(EmbeddedTicketLoadError::MemoryPool)?;
+    let certificate_chain = package
+        .read_entry(
+            &certificate_entry.name,
+            MAXIMUM_CERTIFICATE_CHAIN_BYTES as u64,
+        )
+        .map_err(EmbeddedTicketLoadError::Pfs0)?;
+
+    Ok(Some(EmbeddedTicketMaterial {
+        ticket,
+        certificate_chain,
+        _ticket_reservation: ticket_reservation,
+        _certificate_reservation: certificate_reservation,
+    }))
+}
+
+fn needs_title_key_or_ticket(error: &NcaFilesystemOpenError) -> bool {
+    matches!(
+        error,
+        NcaFilesystemOpenError::RightsIdRequiresTitleKey
+            | NcaFilesystemOpenError::TitleKeyLookupMissing { .. }
+    )
 }
 
 fn verify_program_nca<'source>(
@@ -480,7 +600,7 @@ fn load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
         })
     };
 
-    let loaded = match (title_keys_contents, memory_pools) {
+    let loaded_result = match (title_keys_contents, memory_pools) {
         (Some(title_keys), Some(pools)) => {
             with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header_and_memory_pools(
                 &matched,
@@ -525,9 +645,44 @@ fn load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
                 },
             )
         }
-    }
-    .map_err(AuthenticatedProgramNsoLoadError::NcaFilesystem)?;
+    };
 
+    let loaded_result = match loaded_result {
+        Err(error) if needs_title_key_or_ticket(&error) => {
+            let Some(pools) = memory_pools else {
+                return Err(AuthenticatedProgramNsoLoadError::NcaFilesystem(error));
+            };
+            let material = match read_matching_embedded_ticket(
+                package,
+                &matched,
+                prod_keys_contents,
+                pools,
+            ) {
+                Ok(Some(material)) => material,
+                Ok(None) => {
+                    return Err(AuthenticatedProgramNsoLoadError::NcaFilesystem(error));
+                }
+                Err(ticket_error) => {
+                    return Err(AuthenticatedProgramNsoLoadError::EmbeddedTicket(ticket_error));
+                }
+            };
+
+            with_authenticated_nca_filesystem_with_ticket_and_decrypted_header_and_memory_pools(
+                &matched,
+                prod_keys_contents,
+                &material.certificate_chain,
+                &material.ticket,
+                filesystem_index,
+                pools,
+                |verified_data, nca_header, _, decrypted_main_header| {
+                    load_from_verified_data(verified_data, nca_header, decrypted_main_header)
+                },
+            )
+        }
+        other => other,
+    };
+
+    let loaded = loaded_result.map_err(AuthenticatedProgramNsoLoadError::NcaFilesystem)?;
     loaded
 }
 
