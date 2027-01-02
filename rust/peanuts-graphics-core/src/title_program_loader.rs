@@ -128,6 +128,11 @@ pub struct LoadedAuthenticatedProgramNso {
     /// Remaining autoloaded modules in canonical order after the entry module.
     pub additional_modules: Vec<LoadedNsoModule>,
     pub npdm: AuthenticatedNpdmMetadata,
+    /// True only when an RSA SignatureOutOfRange ticket was used as an
+    /// untrusted key candidate and NCA Sign1, Rights ID, and section HTree
+    /// validation subsequently succeeded. This never means the ticket was
+    /// authenticated.
+    pub ticket_key_candidate_used: bool,
 }
 
 impl LoadedAuthenticatedProgramNso {
@@ -474,7 +479,12 @@ fn load_program_nso_with_authenticated_npdm_from_integrity_verified_title(
             module_base,
         )
         .map_err(AuthenticatedProgramNsoLoadError::Nso)?;
-        Ok(LoadedAuthenticatedProgramNso { module, additional_modules: Vec::new(), npdm })
+        Ok(LoadedAuthenticatedProgramNso {
+            module,
+            additional_modules: Vec::new(),
+            npdm,
+            ticket_key_candidate_used: false,
+        })
     };
 
     let loaded = match title_keys_contents {
@@ -767,6 +777,7 @@ fn load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
             module,
             additional_modules: modules,
             npdm,
+            ticket_key_candidate_used: false,
         })
     };
 
@@ -875,6 +886,10 @@ fn load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
                             load_from_verified_data(verified_data, nca_header, decrypted_main_header)
                         },
                     )
+                    .map(|mut loaded| {
+                        loaded.ticket_key_candidate_used = true;
+                        loaded
+                    })
                 }
                 other => other,
             }
