@@ -368,8 +368,9 @@ impl AuthenticatedTitleRuntime {
         // Keep the base package, update package and patch metadata set alive
         // through authentication and mapping. Their own System-pool leases
         // unwind automatically after loading or any error.
-        Self::load_from_verified_package_with_memory_pools(
+        Self::load_from_verified_package_with_memory_pools_and_ticket_packages(
             selected_package,
+            &[&base_package, &update_package],
             selected_cnmt,
             prod_keys_contents,
             title_keys_contents,
@@ -417,6 +418,26 @@ impl AuthenticatedTitleRuntime {
         config: AuthenticatedTitleRuntimeConfig,
         memory_pools: GuestMemoryPools,
     ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        Self::load_from_verified_package_with_memory_pools_and_ticket_packages(
+            package,
+            &[package],
+            cnmt,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+            memory_pools,
+        )
+    }
+
+    fn load_from_verified_package_with_memory_pools_and_ticket_packages(
+        package: &Pfs0Archive<'_>,
+        ticket_packages: &[&Pfs0Archive<'_>],
+        cnmt: &VerifiedCnmt,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+        memory_pools: GuestMemoryPools,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
         config.validate()?;
 
         // Reconcile every CNMT row against the immutable outer PFS0 metadata
@@ -439,9 +460,10 @@ impl AuthenticatedTitleRuntime {
         // authenticated NCA Sign1 and section integrity, NPDM ACID and NCA
         // Sign2 validation, then maps every ExeFS NSO in Horizon loader order.
         // The first module is rtld when present; guest rtld performs relocations.
-        let loaded_program = coordinator.load_authenticated_program_nso_for_process(
+        let loaded_program = coordinator.load_authenticated_program_nso_for_process_with_ticket_packages(
             &token,
             package,
+            ticket_packages,
             cnmt,
             &catalog,
             prod_keys_contents,
