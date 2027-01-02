@@ -15,17 +15,31 @@ pub const SWITCH_1_GUEST_PHYSICAL_MEMORY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT: u64 =
     SWITCH_1_GUEST_PHYSICAL_MEMORY_BYTES / HORIZON_PAGE_SIZE;
 
+/// Atmosphère's Switch 1 retail 4 GiB Application and Applet base pool sizes.
+pub const SWITCH_1_RETAIL_APPLICATION_POOL_BYTES: u64 = 3_285 * 1024 * 1024;
+pub const SWITCH_1_RETAIL_APPLET_POOL_BASE_BYTES: u64 = 507 * 1024 * 1024;
+
+/// Atmosphère 23.0.0+ moves 40 MiB from Applet to System for extra system memory.
+pub const SWITCH_1_ATMOSPHERE_23_EXTRA_SYSTEM_BYTES: u64 = 40 * 1024 * 1024;
+
+/// Current Horizon minimum non-secure System pool includes the fatal reserve.
+pub const SWITCH_1_NONSECURE_SYSTEM_MINIMUM_BYTES: u64 = 0x2C0_4000;
+
+/// Mesosphere reserves a separate 16 MiB KTrace buffer when tracing is enabled.
+pub const SWITCH_1_KTRACE_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u8)]
 pub enum HorizonMemoryPool {
     Application = 0,
     Applet = 1,
+    /// Mesosphere Pool_System (also named Pool_Secure by its legacy alias).
     System = 2,
-    SecureSystem = 3,
-    NonSecureSystem = 4,
+    /// Mesosphere Pool_SystemNonSecure, distinct from the secure System pool.
+    NonSecureSystem = 3,
 }
 
-const POOL_COUNT: usize = 5;
+const POOL_COUNT: usize = 4;
 
 impl HorizonMemoryPool {
     const fn index(self) -> usize { self as usize }
@@ -131,33 +145,70 @@ pub struct HorizonPhysicalMemory {
 }
 
 impl HorizonPhysicalMemory {
-    /// Create the logical retail 4 GiB pool map used by the Android guest.
-    /// The ranges are emulator PFN indices, not host physical addresses.
-    /// Firmware-specific carveouts can instead be supplied with new().
+    /// Create the logical 4 GiB Switch 1 pool map for the Atmosphère 23.0.0+
+    /// retail arrangement. It models pool capacities, not physical byte
+    /// placement or the kernel's per-region page-manager metadata carveouts.
+    /// The non-secure System pool uses Atmosphère's required minimum with fatal.
     pub fn switch1_retail_4gb_default() -> Result<Self, PhysicalMemoryError> {
-        const MIB_PAGES: u64 = 256;
-        const APPLICATION_PAGES: u64 = 3_285 * MIB_PAGES;
-        const APPLET_PAGES: u64 = 507 * MIB_PAGES;
-        let system_pages = SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT
-            .checked_sub(APPLICATION_PAGES)
-            .and_then(|remaining| remaining.checked_sub(APPLET_PAGES))
+        Self::switch1_retail_4gb_with_ktrace(false)
+    }
+
+    /// Build the same firmware-23.0.0+ pool policy with an optional KTrace
+    /// carveout. When tracing is enabled, the 16 MiB buffer is reserved outside
+    /// the Application/Applet/System-family allocatable pools.
+    pub fn switch1_retail_4gb_with_ktrace(
+        ktrace_enabled: bool,
+    ) -> Result<Self, PhysicalMemoryError> {
+        let application_pages = SWITCH_1_RETAIL_APPLICATION_POOL_BYTES / HORIZON_PAGE_SIZE;
+        let ktrace_bytes = if ktrace_enabled { SWITCH_1_KTRACE_BUFFER_BYTES } else { 0 };
+        let applet_bytes = SWITCH_1_RETAIL_APPLET_POOL_BASE_BYTES
+            .checked_sub(SWITCH_1_ATMOSPHERE_23_EXTRA_SYSTEM_BYTES)
+            .and_then(|bytes| bytes.checked_sub(ktrace_bytes))
             .ok_or(PhysicalMemoryError::InvalidLayout)?;
+        let applet_pages = applet_bytes / HORIZON_PAGE_SIZE;
+        let nonsecure_system_pages =
+            SWITCH_1_NONSECURE_SYSTEM_MINIMUM_BYTES / HORIZON_PAGE_SIZE;
+        let reserved_pages = ktrace_bytes / HORIZON_PAGE_SIZE;
+        let allocatable_pages = SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT
+            .checked_sub(reserved_pages)
+            .ok_or(PhysicalMemoryError::InvalidLayout)?;
+        let system_pages = allocatable_pages
+            .checked_sub(application_pages)
+            .and_then(|remaining| remaining.checked_sub(applet_pages))
+            .and_then(|remaining| remaining.checked_sub(nonsecure_system_pages))
+            .ok_or(PhysicalMemoryError::InvalidLayout)?;
+
+        let applet_start = application_pages;
+        let nonsecure_system_start = applet_start
+            .checked_add(applet_pages)
+            .ok_or(PhysicalMemoryError::ArithmeticOverflow)?;
+        let system_start = nonsecure_system_start
+            .checked_add(nonsecure_system_pages)
+            .ok_or(PhysicalMemoryError::ArithmeticOverflow)?;
+
         Self::new(SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT, &[
             HorizonPoolRegion {
                 pool: HorizonMemoryPool::Application,
-                range: PhysicalPageRange { start_page: 0, page_count: APPLICATION_PAGES },
+                range: PhysicalPageRange { start_page: 0, page_count: application_pages },
             },
             HorizonPoolRegion {
                 pool: HorizonMemoryPool::Applet,
                 range: PhysicalPageRange {
-                    start_page: APPLICATION_PAGES,
-                    page_count: APPLET_PAGES,
+                    start_page: applet_start,
+                    page_count: applet_pages,
+                },
+            },
+            HorizonPoolRegion {
+                pool: HorizonMemoryPool::NonSecureSystem,
+                range: PhysicalPageRange {
+                    start_page: nonsecure_system_start,
+                    page_count: nonsecure_system_pages,
                 },
             },
             HorizonPoolRegion {
                 pool: HorizonMemoryPool::System,
                 range: PhysicalPageRange {
-                    start_page: APPLICATION_PAGES + APPLET_PAGES,
+                    start_page: system_start,
                     page_count: system_pages,
                 },
             },
@@ -190,7 +241,6 @@ impl HorizonPhysicalMemory {
         ordered.sort_unstable_by_key(|region| region.range.start_page);
 
         let mut pools = [
-            PoolLedger { free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
             PoolLedger { free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
             PoolLedger { free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
             PoolLedger { free_ranges: Vec::new(), total_pages: 0, allocated_pages: 0 },
@@ -228,7 +278,7 @@ impl HorizonPhysicalMemory {
 
     pub fn physical_page_count(&self) -> u64 { self.physical_page_count }
 
-    /// Pages intentionally outside Application/Applet/System-family pools.
+    /// Pages intentionally outside the allocatable pools (for example KTrace).
     pub fn reserved_page_count(&self) -> u64 {
         let pool_pages = self.pools.iter().fold(0u64, |total, pool| {
             total.saturating_add(pool.total_pages)
@@ -570,24 +620,52 @@ mod tests {
     }
 
     #[test]
-    fn retail_4gb_pool_map_uses_switch_application_applet_and_remaining_system_pools() {
-        const MIB: u64 = 1024 * 1024;
+    fn retail_4gb_pool_map_matches_atmosphere_23_pool_sizes_and_nonsecure_minimum() {
         let memory = HorizonPhysicalMemory::switch1_retail_4gb_default()
             .expect("retail pool layout");
         assert_eq!(memory.physical_page_count(), SWITCH_1_GUEST_PHYSICAL_PAGE_COUNT);
         assert_eq!(
             memory.pool_stats(HorizonMemoryPool::Application).total_pages * HORIZON_PAGE_SIZE,
-            3285 * MIB,
+            SWITCH_1_RETAIL_APPLICATION_POOL_BYTES,
         );
         assert_eq!(
             memory.pool_stats(HorizonMemoryPool::Applet).total_pages * HORIZON_PAGE_SIZE,
-            507 * MIB,
+            SWITCH_1_RETAIL_APPLET_POOL_BASE_BYTES
+                - SWITCH_1_ATMOSPHERE_23_EXTRA_SYSTEM_BYTES,
+        );
+        assert_eq!(
+            memory.pool_stats(HorizonMemoryPool::NonSecureSystem).total_pages * HORIZON_PAGE_SIZE,
+            SWITCH_1_NONSECURE_SYSTEM_MINIMUM_BYTES,
         );
         assert_eq!(
             memory.pool_stats(HorizonMemoryPool::System).total_pages * HORIZON_PAGE_SIZE,
-            304 * MIB,
+            SWITCH_1_GUEST_PHYSICAL_MEMORY_BYTES
+                - SWITCH_1_RETAIL_APPLICATION_POOL_BYTES
+                - (SWITCH_1_RETAIL_APPLET_POOL_BASE_BYTES
+                    - SWITCH_1_ATMOSPHERE_23_EXTRA_SYSTEM_BYTES)
+                - SWITCH_1_NONSECURE_SYSTEM_MINIMUM_BYTES,
         );
         assert_eq!(memory.reserved_page_count(), 0);
+    }
+
+    #[test]
+    fn ktrace_buffer_is_reserved_outside_the_four_horizon_pools() {
+        let memory = HorizonPhysicalMemory::switch1_retail_4gb_with_ktrace(true)
+            .expect("KTrace-enabled retail pool layout");
+        assert_eq!(
+            memory.pool_stats(HorizonMemoryPool::Applet).total_pages * HORIZON_PAGE_SIZE,
+            SWITCH_1_RETAIL_APPLET_POOL_BASE_BYTES
+                - SWITCH_1_ATMOSPHERE_23_EXTRA_SYSTEM_BYTES
+                - SWITCH_1_KTRACE_BUFFER_BYTES,
+        );
+        assert_eq!(
+            memory.pool_stats(HorizonMemoryPool::NonSecureSystem).total_pages * HORIZON_PAGE_SIZE,
+            SWITCH_1_NONSECURE_SYSTEM_MINIMUM_BYTES,
+        );
+        assert_eq!(
+            memory.reserved_page_count() * HORIZON_PAGE_SIZE,
+            SWITCH_1_KTRACE_BUFFER_BYTES,
+        );
     }
 
     #[test]
