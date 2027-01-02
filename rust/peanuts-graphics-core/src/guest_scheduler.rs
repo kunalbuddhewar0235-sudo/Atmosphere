@@ -1838,7 +1838,7 @@ mod tests {
         assert_eq!(u64::from_le_bytes(info[0..8].try_into().unwrap()), 0x3000);
         assert_eq!(u64::from_le_bytes(info[8..16].try_into().unwrap()), PAGE_SIZE as u64);
         assert_eq!(u32::from_le_bytes(info[16..20].try_into().unwrap()),
-            crate::guest_memory::MEMORY_TYPE_CODE_STATIC);
+            crate::guest_memory::MEMORY_STATE_CODE);
         assert_eq!(u32::from_le_bytes(info[24..28].try_into().unwrap()), 0b101);
         let mut page_info = [0xff; 4];
         process.address_space().unwrap().read(0x5040, &mut page_info).unwrap();

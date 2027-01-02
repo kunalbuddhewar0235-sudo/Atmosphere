@@ -34,7 +34,6 @@ use crate::{
     nso_loader::LoadedNsoModule,
     nso_title_loader::{
         load_nso_entry_with_mod0_from_verified_nca_pfs0,
-        load_nso_entry_with_mod0_from_verified_nca_pfs0_and_memory_pools,
         load_nso_module_set_from_verified_nca_pfs0,
         load_nso_module_set_from_verified_nca_pfs0_and_memory_pools,
         NsoTitleLoadError,
