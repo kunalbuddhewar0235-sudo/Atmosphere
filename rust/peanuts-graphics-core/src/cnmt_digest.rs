@@ -26,27 +26,43 @@ fn constant_time_equal(lhs:&[u8;CNMT_DIGEST_SIZE],rhs:&[u8])->bool{
     difference==0
 }
 
-/// Verifies the trailing CNMT SHA-256 digest from a safe Rust slice.
-/// Returns the number of authenticated payload bytes before the digest.
-pub fn verify_cnmt_digest(bytes: &[u8]) -> Result<usize, i32> {
+ 
+/// Evidence collected while checking the trailing CNMT digest. A mismatch is
+/// diagnostic data only; callers must not treat it as authenticated metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CnmtDigestReport {
+    pub hashed_bytes: usize,
+    pub calculated_digest: [u8; CNMT_DIGEST_SIZE],
+    pub stored_digest: [u8; CNMT_DIGEST_SIZE],
+    pub matches: bool,
+}
+
+/// Computes the CNMT development-file digest and returns the stored digest
+/// without deciding whether an authenticated production CNMT may inherit it.
+pub fn inspect_cnmt_digest(bytes: &[u8]) -> Result<CnmtDigestReport, i32> {
     if bytes.len() > CNMT_MAXIMUM_FILE_SIZE {
         return Err(CNMT_DIGEST_FILE_TOO_LARGE);
     }
-    let minimum = CNMT_HEADER_SIZE
-        .checked_add(CNMT_DIGEST_SIZE)
+    let minimum = CNMT_HEADER_SIZE.checked_add(CNMT_DIGEST_SIZE)
         .ok_or(CNMT_DIGEST_FILE_TOO_SMALL)?;
     if bytes.len() < minimum {
         return Err(CNMT_DIGEST_FILE_TOO_SMALL);
     }
-    let prefix = bytes
-        .len()
-        .checked_sub(CNMT_DIGEST_SIZE)
+    let hashed_bytes = bytes.len().checked_sub(CNMT_DIGEST_SIZE)
         .ok_or(CNMT_DIGEST_FILE_TOO_SMALL)?;
+    let calculated_digest = digest(&bytes[..hashed_bytes]);
+    let mut stored_digest = [0u8; CNMT_DIGEST_SIZE];
+    stored_digest.copy_from_slice(&bytes[hashed_bytes..]);
+    let matches = constant_time_equal(&calculated_digest, &stored_digest);
+    Ok(CnmtDigestReport { hashed_bytes, calculated_digest, stored_digest, matches })
+}
 
-    let calculated = digest(&bytes[..prefix]);
-    let matches = constant_time_equal(&calculated, &bytes[prefix..]);
-    if matches {
-        Ok(prefix)
+/// Verifies the trailing CNMT SHA-256 digest from a safe Rust slice.
+/// Returns the number of authenticated payload bytes before the digest.
+pub fn verify_cnmt_digest(bytes: &[u8]) -> Result<usize, i32> {
+    let report = inspect_cnmt_digest(bytes)?;
+    if report.matches {
+        Ok(report.hashed_bytes)
     } else {
         Err(CNMT_DIGEST_MISMATCH)
     }
