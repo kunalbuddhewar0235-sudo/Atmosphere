@@ -44,6 +44,9 @@ use std::{
 pub const TITLE_SESSION_ABI_VERSION: u32 = 1;
 /// Descriptor sentinel: inspect the base NSP as the update package too.
 pub const TITLE_SESSION_UPDATE_SAME_AS_BASE_FD: i32 = -2;
+/// PeanutsTitleSessionCreateReport.flags: key candidate used, with NCA
+/// Sign1, exact Rights ID, and section HTree validation all passing.
+pub const TITLE_SESSION_CREATE_FLAG_TICKET_KEY_CANDIDATE_USED: u32 = 1 << 0;
 
 pub const TITLE_SESSION_OK: i32 = 0;
 pub const TITLE_SESSION_INVALID_ARGUMENT: i32 = -1;
@@ -74,6 +77,9 @@ pub struct PeanutsTitleSessionCreateReport {
     pub program_id: u64,
     pub entry_point: u64,
     pub guest_memory_budget_bytes: u64,
+    /// Bit flags describing non-fatal, cryptographically constrained loader paths.
+    pub flags: u32,
+    pub reserved: u32,
 }
 
 /// Rust-computed guest-memory plan. Android passes only raw ActivityManager
@@ -1440,6 +1446,11 @@ pub unsafe fn peanuts_title_session_create_from_base_and_update_pfs0_owned_fds(
 
     let program_id = runtime.program_id();
     let entry_point = runtime.entry_point();
+    let create_flags = if runtime.ticket_key_candidate_used() {
+        TITLE_SESSION_CREATE_FLAG_TICKET_KEY_CANDIDATE_USED
+    } else {
+        0
+    };
     sessions.insert(
         handle,
         ActiveTitleSession {
@@ -1458,6 +1469,8 @@ pub unsafe fn peanuts_title_session_create_from_base_and_update_pfs0_owned_fds(
         program_id,
         entry_point,
         guest_memory_budget_bytes: memory_budget,
+        flags: create_flags,
+        reserved: 0,
     };
     TITLE_SESSION_OK
 }
@@ -2110,7 +2123,7 @@ pub unsafe fn peanuts_title_session_stop_and_release(
 
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<usize>() == 8
-        && core::mem::size_of::<PeanutsTitleSessionCreateReport>() == 40
+        && core::mem::size_of::<PeanutsTitleSessionCreateReport>() == 48
         && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 56
         && MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE == 1_000_000
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
