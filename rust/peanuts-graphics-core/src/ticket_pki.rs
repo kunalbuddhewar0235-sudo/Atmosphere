@@ -883,13 +883,13 @@ mod tests {
         let tampered_chain = parse_certificate_chain(&tampered_chain_bytes).unwrap();
         let ticket_bytes = signed_ticket();
         let parsed = crate::ticket::parse_ticket(&ticket_bytes).unwrap();
-        assert_eq!(
-            authenticate_ticket(parsed, &tampered_chain, &root).err(),
-            Some(TicketPkiError::CertificateSignatureVerificationFailedDetailed {
+        assert!(matches!(
+            authenticate_ticket(parsed, &tampered_chain, &root),
+            Err(TicketPkiError::CertificateSignatureVerificationFailedDetailed {
                 certificate_id: 1,
                 ..
             })
-        );
+        ));
     }
 
     #[test]
@@ -931,13 +931,13 @@ mod tests {
         let ticket_bytes = signed_ticket();
         let parsed_ticket = crate::ticket::parse_ticket(&ticket_bytes).unwrap();
 
-        assert_eq!(
-            authenticate_ticket(parsed_ticket, &chain, &root).err(),
-            Some(TicketPkiError::CertificateSignatureVerificationFailedDetailed {
+        assert!(matches!(
+            authenticate_ticket(parsed_ticket, &chain, &root),
+            Err(TicketPkiError::CertificateSignatureVerificationFailedDetailed {
                 certificate_id: 1,
                 ..
             })
-        );
+        ));
     }
 
     #[test]
