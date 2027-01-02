@@ -627,6 +627,15 @@ mod title_execution_state_tests {
         assert!(is_terminal_guest_process_state(u32::from(GuestProcessState::Stopped as u8)));
         assert!(is_terminal_guest_process_state(u32::from(GuestProcessState::Faulted as u8)));
     }
+
+    #[test]
+    fn title_cpu_execution_requires_resumed_focused_activity_and_live_swapchain() {
+        assert!(title_execution_should_pause(false, false, false));
+        assert!(title_execution_should_pause(true, false, true));
+        assert!(title_execution_should_pause(false, true, true));
+        assert!(title_execution_should_pause(true, true, false));
+        assert!(!title_execution_should_pause(true, true, true));
+    }
 }
 
 #[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
@@ -1599,11 +1608,16 @@ enum TitleExecutionEvent {
 #[cfg(target_os = "android")]
 struct TitleExecutionWorker {
     stop_requested: Arc<AtomicBool>,
+    pause_requested: Arc<AtomicBool>,
     join_handle: Option<thread::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "android")]
 impl TitleExecutionWorker {
+    fn set_paused(&self, paused: bool) {
+        self.pause_requested.store(paused, Ordering::Release);
+    }
+
     fn stop_and_join(&mut self) {
         self.stop_requested.store(true, Ordering::Release);
         if let Some(join_handle) = self.join_handle.take() {
@@ -1626,23 +1640,55 @@ fn is_terminal_guest_process_state(process_state: u32) -> bool {
         || process_state == u32::from(GuestProcessState::Faulted as u8)
 }
 
+fn title_execution_should_pause(
+    activity_resumed: bool,
+    activity_focused: bool,
+    swapchain_ready: bool,
+) -> bool {
+    !(activity_resumed && activity_focused && swapchain_ready)
+}
+
+#[cfg(target_os = "android")]
+fn update_title_execution_pause(
+    worker: &Option<TitleExecutionWorker>,
+    activity_resumed: bool,
+    activity_focused: bool,
+    swapchain_ready: bool,
+) {
+    if let Some(worker) = worker.as_ref() {
+        worker.set_paused(title_execution_should_pause(
+            activity_resumed,
+            activity_focused,
+            swapchain_ready,
+        ));
+    }
+}
+
 #[cfg(target_os = "android")]
 fn start_title_execution_worker(
     session_handle: u64,
     sender: &Sender<TitleExecutionEvent>,
+    initially_paused: bool,
 ) -> Result<TitleExecutionWorker, String> {
     if session_handle == 0 {
         return Err("cannot start guest CPU execution without a title session".to_owned());
     }
 
     let stop_requested = Arc::new(AtomicBool::new(false));
+    let pause_requested = Arc::new(AtomicBool::new(initially_paused));
     let worker_stop_requested = Arc::clone(&stop_requested);
+    let worker_pause_requested = Arc::clone(&pause_requested);
     let worker_sender = sender.clone();
     let join_handle = thread::Builder::new()
         .name("peanuts-title-cpu".to_owned())
         .spawn(move || {
             let mut last_progress_report = Instant::now();
             while !worker_stop_requested.load(Ordering::Acquire) {
+                if worker_pause_requested.load(Ordering::Acquire) {
+                    thread::sleep(TITLE_EXECUTION_SLICE_INTERVAL);
+                    continue;
+                }
+
                 let mut report = PeanutsTitleSessionStepReport::default();
                 let status = unsafe {
                     peanuts_title_session_run_slice(
@@ -1687,6 +1733,7 @@ fn start_title_execution_worker(
 
     Ok(TitleExecutionWorker {
         stop_requested,
+        pause_requested,
         join_handle: Some(join_handle),
     })
 }
@@ -2091,6 +2138,8 @@ pub fn android_main(app: AndroidApp) {
     let (title_launch_sender, title_launch_receiver) = mpsc::channel::<TitleLaunchResult>();
     let (title_execution_sender, title_execution_receiver) = mpsc::channel::<TitleExecutionEvent>();
     let mut active_title_execution_worker: Option<TitleExecutionWorker> = None;
+    let mut activity_resumed = false;
+    let mut activity_focused = false;
     diagnostic_ui.push_log(DiagnosticLogLevel::Info, "RUST NATIVE DIAGNOSTIC UI STARTED");
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
@@ -2260,6 +2309,15 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
+                    // Stop guest execution before destroying its presentation
+                    // target; otherwise an off-screen title could accumulate
+                    // an unbounded queue of guest GPU submissions.
+                    update_title_execution_pause(
+                        &active_title_execution_worker,
+                        activity_resumed,
+                        activity_focused,
+                        false,
+                    );
                     // Release held controller/touch state so a suspended
                     // activity cannot leave buttons stuck in the guest.
                     if let Some(session) = active_title_session_handle() {
@@ -2333,10 +2391,55 @@ pub fn android_main(app: AndroidApp) {
                         }) {}
                     }
                 }
-                PollEvent::Main(MainEvent::LostFocus | MainEvent::Pause | MainEvent::Stop) => {
+                PollEvent::Main(MainEvent::LostFocus) => {
+                    activity_focused = false;
                     if let Some(session) = active_title_session_handle() {
                         let _ = reset_title_hid_input(session);
                     }
+                    update_title_execution_pause(
+                        &active_title_execution_worker,
+                        activity_resumed,
+                        activity_focused,
+                        active_vulkan_window.as_ref().is_some_and(|active| {
+                            active._gpu.swapchain_info().is_some()
+                        }),
+                    );
+                }
+                PollEvent::Main(MainEvent::GainedFocus) => {
+                    activity_focused = true;
+                    update_title_execution_pause(
+                        &active_title_execution_worker,
+                        activity_resumed,
+                        activity_focused,
+                        active_vulkan_window.as_ref().is_some_and(|active| {
+                            active._gpu.swapchain_info().is_some()
+                        }),
+                    );
+                }
+                PollEvent::Main(MainEvent::Pause | MainEvent::Stop) => {
+                    activity_resumed = false;
+                    if let Some(session) = active_title_session_handle() {
+                        let _ = reset_title_hid_input(session);
+                    }
+                    update_title_execution_pause(
+                        &active_title_execution_worker,
+                        activity_resumed,
+                        activity_focused,
+                        active_vulkan_window.as_ref().is_some_and(|active| {
+                            active._gpu.swapchain_info().is_some()
+                        }),
+                    );
+                }
+                PollEvent::Main(MainEvent::Resume { .. }) => {
+                    activity_resumed = true;
+                    update_title_execution_pause(
+                        &active_title_execution_worker,
+                        activity_resumed,
+                        activity_focused,
+                        active_vulkan_window.as_ref().is_some_and(|active| {
+                            active._gpu.swapchain_info().is_some()
+                        }),
+                    );
                 }
                 PollEvent::Main(MainEvent::Destroy) => {
                     if let Some(session) = active_title_session_handle() {
@@ -2360,6 +2463,15 @@ pub fn android_main(app: AndroidApp) {
         if destroy_requested {
             break;
         }
+
+        update_title_execution_pause(
+            &active_title_execution_worker,
+            activity_resumed,
+            activity_focused,
+            active_vulkan_window.as_ref().is_some_and(|active| {
+                active._gpu.swapchain_info().is_some()
+            }),
+        );
 
         while let Ok(mut result) = title_launch_receiver.try_recv() {
             // Taking the handle transfers ownership from the queued result to
@@ -2387,7 +2499,18 @@ pub fn android_main(app: AndroidApp) {
                 if let Some(mut previous) = active_title_execution_worker.take() {
                     previous.stop_and_join();
                 }
-                match start_title_execution_worker(session_handle, &title_execution_sender) {
+                let initially_paused = title_execution_should_pause(
+                    activity_resumed,
+                    activity_focused,
+                    active_vulkan_window.as_ref().is_some_and(|active| {
+                        active._gpu.swapchain_info().is_some()
+                    }),
+                );
+                match start_title_execution_worker(
+                    session_handle,
+                    &title_execution_sender,
+                    initially_paused,
+                ) {
                     Ok(worker) => {
                         active_title_execution_worker = Some(worker);
                         diagnostic_ui.push_log(
