@@ -38,7 +38,8 @@ use crate::{
 /// walk, so pathological archives must not cause unbounded cryptographic work.
 pub const MAXIMUM_METADATA_NCA_CANDIDATES: usize = 4096;
 pub const CNMT_CONTENT_META_TYPE_APPLICATION: u8 = 0x80;
-const MAXIMUM_METADATA_DIAGNOSTIC_BYTES: usize = 384;
+// Keep the whole launch-failure detail inside DiagnosticUi's 1024-byte log cap.
+const MAXIMUM_METADATA_DIAGNOSTIC_BYTES: usize = 900;
 
 fn is_application_cnmt(cnmt: &VerifiedCnmt) -> bool {
     cnmt.summary().content_meta_type == CNMT_CONTENT_META_TYPE_APPLICATION
@@ -100,8 +101,11 @@ pub enum MetadataNcaDiscoveryError {
         noncanonical_nca_name_count: usize,
         candidates_scanned: usize,
         authenticated_metadata_nca_count: usize,
+        authenticated_meta_candidates: Vec<AuthenticatedMetaCnmtCandidateSummary>,
     },
-    MultipleApplicationContentMetas,
+    MultipleApplicationContentMetas {
+        authenticated_meta_candidates: Vec<AuthenticatedMetaCnmtCandidateSummary>,
+    },
     NcaFilesystem(NcaFilesystemOpenError),
     Cnmt(VerifiedCnmtLoadError),
 }
@@ -119,6 +123,103 @@ pub struct NcaCandidateHeaderSummary {
     pub has_rights_id: bool,
     pub section_count: u32,
     pub section_header_hashes_verified: usize,
+}
+
+/// Outcome of authenticated CNMT classification during package discovery.
+/// An ambiguous disposition means multiple independently authenticated
+/// Application CNMTs were present, so none was selected.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AuthenticatedMetaCnmtDisposition {
+    SelectedApplication,
+    RejectedNonApplication,
+    AmbiguousMultipleApplicationCandidates,
+}
+
+/// Non-secret identity of one metadata NCA whose Sign1, section integrity,
+/// CNMT digest policy and structural parsing all completed successfully.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AuthenticatedMetaCnmtCandidateSummary {
+    pub metadata_nca_entry_name: String,
+    pub title_id: u64,
+    pub version: u32,
+    pub content_meta_type: u8,
+    pub disposition: AuthenticatedMetaCnmtDisposition,
+}
+
+fn authenticated_meta_cnmt_candidate_summary(
+    metadata_nca_entry_name: &str,
+    cnmt: &VerifiedCnmt,
+    disposition: AuthenticatedMetaCnmtDisposition,
+) -> Result<AuthenticatedMetaCnmtCandidateSummary, MetadataNcaDiscoveryError> {
+    const MAXIMUM_ENTRY_NAME_BYTES: usize = 96;
+    let suffix = if metadata_nca_entry_name.len() > MAXIMUM_ENTRY_NAME_BYTES {
+        "..."
+    } else {
+        ""
+    };
+    let maximum_prefix = MAXIMUM_ENTRY_NAME_BYTES - suffix.len();
+    let mut prefix_len = metadata_nca_entry_name.len().min(maximum_prefix);
+    while !metadata_nca_entry_name.is_char_boundary(prefix_len) {
+        prefix_len -= 1;
+    }
+    let mut entry_name = String::new();
+    entry_name.try_reserve_exact(prefix_len + suffix.len())
+        .map_err(|_| MetadataNcaDiscoveryError::CandidateDiagnosticsAllocationFailed)?;
+    entry_name.push_str(&metadata_nca_entry_name[..prefix_len]);
+    entry_name.push_str(suffix);
+
+    let summary = cnmt.summary();
+    Ok(AuthenticatedMetaCnmtCandidateSummary {
+        metadata_nca_entry_name: entry_name,
+        title_id: summary.title_id,
+        version: summary.version,
+        content_meta_type: summary.content_meta_type,
+        disposition,
+    })
+}
+
+fn cnmt_content_meta_type_label(content_meta_type: u8) -> &'static str {
+    match content_meta_type {
+        0x80 => "Application",
+        0x81 => "Patch",
+        0x82 => "AddOnContent",
+        0x83 => "Delta",
+        0x84 => "DataPatch",
+        _ => "Other",
+    }
+}
+
+fn append_authenticated_meta_candidates(
+    summary: &mut String,
+    candidates: &[AuthenticatedMetaCnmtCandidateSummary],
+) {
+    use std::fmt::Write as _;
+    const MAXIMUM_RENDERED_CANDIDATES: usize = 8;
+    for (index, candidate) in candidates.iter().take(MAXIMUM_RENDERED_CANDIDATES).enumerate() {
+        let disposition = match candidate.disposition {
+            AuthenticatedMetaCnmtDisposition::SelectedApplication => "selected",
+            AuthenticatedMetaCnmtDisposition::RejectedNonApplication => "rejected-non-application",
+            AuthenticatedMetaCnmtDisposition::AmbiguousMultipleApplicationCandidates => "ambiguous-multiple-applications",
+        };
+        let _ = write!(
+            summary,
+            ";m{}:{}:type={:02x}({}):id={:016x}:v={}:{}",
+            index + 1,
+            candidate.metadata_nca_entry_name,
+            candidate.content_meta_type,
+            cnmt_content_meta_type_label(candidate.content_meta_type),
+            candidate.title_id,
+            candidate.version,
+            disposition,
+        );
+    }
+    if candidates.len() > MAXIMUM_RENDERED_CANDIDATES {
+        let _ = write!(
+            summary,
+            ";+{}-authenticated-meta-candidates",
+            candidates.len() - MAXIMUM_RENDERED_CANDIDATES,
+        );
+    }
 }
 
 fn candidate_header_summary(
@@ -213,9 +314,22 @@ impl MetadataNcaDiscoveryError {
                 noncanonical_nca_name_count,
                 candidates_scanned,
                 authenticated_metadata_nca_count,
-            } => format!(
-                "APPLICATION_CNMT_NOT_FOUND:e={package_entry_count}:nca={nca_named_entry_count}:noncanonical={noncanonical_nca_name_count}:scanned={candidates_scanned}:authenticated_meta={authenticated_metadata_nca_count}"
-            ),
+                authenticated_meta_candidates,
+            } => {
+                let mut summary = format!(
+                    "APPLICATION_CNMT_NOT_FOUND:e={package_entry_count}:nca={nca_named_entry_count}:noncanonical={noncanonical_nca_name_count}:scanned={candidates_scanned}:authenticated_meta={authenticated_metadata_nca_count}"
+                );
+                append_authenticated_meta_candidates(&mut summary, authenticated_meta_candidates);
+                summary
+            }
+            Self::MultipleApplicationContentMetas { authenticated_meta_candidates } => {
+                let mut summary = format!(
+                    "MULTIPLE_APPLICATION_CNMT_CANDIDATES:authenticated_meta={}",
+                    authenticated_meta_candidates.len(),
+                );
+                append_authenticated_meta_candidates(&mut summary, authenticated_meta_candidates);
+                summary
+            },
             Self::NcaFilesystem(NcaFilesystemOpenError::SectionIntegrityFailure {
                 cause: NcaFsHeaderError::IntegrityVerificationFailed {
                     error_code,
@@ -380,6 +494,7 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
     let mut first_header_error = None;
     let mut candidate_headers = Vec::new();
     let mut authenticated_metadata_nca_count = 0usize;
+    let mut authenticated_meta_candidates = Vec::new();
     let mut first_candidate_failure: Option<MetadataCandidateFailure> = None;
     let mut selected: Option<VerifiedCnmt> = None;
 
@@ -460,21 +575,48 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
             }
         };
         authenticated_metadata_nca_count += 1;
+        let is_application = is_application_cnmt(&cnmt);
+        let disposition = if !is_application {
+            AuthenticatedMetaCnmtDisposition::RejectedNonApplication
+        } else if selected.is_none() {
+            AuthenticatedMetaCnmtDisposition::SelectedApplication
+        } else {
+            AuthenticatedMetaCnmtDisposition::AmbiguousMultipleApplicationCandidates
+        };
+        authenticated_meta_candidates.try_reserve(1)
+            .map_err(|_| MetadataNcaDiscoveryError::CandidateDiagnosticsAllocationFailed)?;
+        authenticated_meta_candidates.push(authenticated_meta_cnmt_candidate_summary(
+            &entry.name,
+            &cnmt,
+            disposition,
+        )?);
 
-        // An NSP may package several independently valid Meta NCAs: Application,
-        // Patch and AddOnContent. This launcher selects the base Application
-        // CNMT; updates and DLC remain separate integration work.
-        if !is_application_cnmt(&cnmt) {
-            continue;
+        // An NSP/XCI may contain Application, Patch and AddOnContent Meta NCAs.
+        // Retain every authenticated CNMT identity. Only a unique Application
+        // CNMT is eligible for this base-game loader.
+        if is_application {
+            if selected.is_some() {
+                for candidate in &mut authenticated_meta_candidates {
+                    if candidate.disposition == AuthenticatedMetaCnmtDisposition::SelectedApplication {
+                        candidate.disposition =
+                            AuthenticatedMetaCnmtDisposition::AmbiguousMultipleApplicationCandidates;
+                    }
+                }
+            } else {
+                selected = Some(cnmt);
+            }
         }
-        if selected.is_some() {
-            return Err(MetadataNcaDiscoveryError::MultipleApplicationContentMetas);
-        }
-        selected = Some(cnmt);
     }
 
     if candidates_scanned == 0 && nca_named_entry_count == 0 {
         return Err(MetadataNcaDiscoveryError::NoNcaCandidates);
+    }
+    if authenticated_meta_candidates.iter().any(|candidate| {
+        candidate.disposition == AuthenticatedMetaCnmtDisposition::AmbiguousMultipleApplicationCandidates
+    }) {
+        return Err(MetadataNcaDiscoveryError::MultipleApplicationContentMetas {
+            authenticated_meta_candidates,
+        });
     }
     if let Some(selected) = selected {
         return Ok(selected);
@@ -489,6 +631,7 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
             noncanonical_nca_name_count,
             candidates_scanned,
             authenticated_metadata_nca_count,
+            authenticated_meta_candidates,
         });
     }
     Err(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
@@ -552,6 +695,7 @@ fn discover_verified_cnmt_from_xci_package_inner(
     let mut first_header_error = None;
     let mut candidate_headers = Vec::new();
     let mut authenticated_metadata_nca_count = 0usize;
+    let mut authenticated_meta_candidates = Vec::new();
     let mut first_candidate_failure: Option<MetadataCandidateFailure> = None;
     let mut selected: Option<VerifiedCnmt> = None;
 
@@ -632,21 +776,48 @@ fn discover_verified_cnmt_from_xci_package_inner(
             }
         };
         authenticated_metadata_nca_count += 1;
+        let is_application = is_application_cnmt(&cnmt);
+        let disposition = if !is_application {
+            AuthenticatedMetaCnmtDisposition::RejectedNonApplication
+        } else if selected.is_none() {
+            AuthenticatedMetaCnmtDisposition::SelectedApplication
+        } else {
+            AuthenticatedMetaCnmtDisposition::AmbiguousMultipleApplicationCandidates
+        };
+        authenticated_meta_candidates.try_reserve(1)
+            .map_err(|_| MetadataNcaDiscoveryError::CandidateDiagnosticsAllocationFailed)?;
+        authenticated_meta_candidates.push(authenticated_meta_cnmt_candidate_summary(
+            &entry.name,
+            &cnmt,
+            disposition,
+        )?);
 
-        // An NSP may package several independently valid Meta NCAs: Application,
-        // Patch and AddOnContent. This launcher selects the base Application
-        // CNMT; updates and DLC remain separate integration work.
-        if !is_application_cnmt(&cnmt) {
-            continue;
+        // An NSP/XCI may contain Application, Patch and AddOnContent Meta NCAs.
+        // Retain every authenticated CNMT identity. Only a unique Application
+        // CNMT is eligible for this base-game loader.
+        if is_application {
+            if selected.is_some() {
+                for candidate in &mut authenticated_meta_candidates {
+                    if candidate.disposition == AuthenticatedMetaCnmtDisposition::SelectedApplication {
+                        candidate.disposition =
+                            AuthenticatedMetaCnmtDisposition::AmbiguousMultipleApplicationCandidates;
+                    }
+                }
+            } else {
+                selected = Some(cnmt);
+            }
         }
-        if selected.is_some() {
-            return Err(MetadataNcaDiscoveryError::MultipleApplicationContentMetas);
-        }
-        selected = Some(cnmt);
     }
 
     if candidates_scanned == 0 && nca_named_entry_count == 0 {
         return Err(MetadataNcaDiscoveryError::NoNcaCandidates);
+    }
+    if authenticated_meta_candidates.iter().any(|candidate| {
+        candidate.disposition == AuthenticatedMetaCnmtDisposition::AmbiguousMultipleApplicationCandidates
+    }) {
+        return Err(MetadataNcaDiscoveryError::MultipleApplicationContentMetas {
+            authenticated_meta_candidates,
+        });
     }
     if let Some(selected) = selected {
         return Ok(selected);
@@ -661,6 +832,7 @@ fn discover_verified_cnmt_from_xci_package_inner(
             noncanonical_nca_name_count,
             candidates_scanned,
             authenticated_metadata_nca_count,
+            authenticated_meta_candidates,
         });
     }
     Err(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
@@ -980,17 +1152,68 @@ mod tests {
     }
 
     #[test]
-    fn reports_authenticated_non_application_meta_without_selecting_it() {
+    fn reports_authenticated_non_application_meta_identity_and_rejection_reason() {
         let error = MetadataNcaDiscoveryError::NoApplicationContentMeta {
             package_entry_count: 3,
             nca_named_entry_count: 3,
             noncanonical_nca_name_count: 0,
             candidates_scanned: 3,
             authenticated_metadata_nca_count: 2,
+            authenticated_meta_candidates: vec![
+                AuthenticatedMetaCnmtCandidateSummary {
+                    metadata_nca_entry_name: "0123456789abcdef0123456789abcdef.cnmt.nca".to_owned(),
+                    title_id: 0x0100_abcd_1234_0000,
+                    version: 65536,
+                    content_meta_type: 0x82,
+                    disposition: AuthenticatedMetaCnmtDisposition::RejectedNonApplication,
+                },
+                AuthenticatedMetaCnmtCandidateSummary {
+                    metadata_nca_entry_name: "fedcba9876543210fedcba9876543210.cnmt.nca".to_owned(),
+                    title_id: 0x0100_abcd_9999_0000,
+                    version: 131072,
+                    content_meta_type: 0x81,
+                    disposition: AuthenticatedMetaCnmtDisposition::RejectedNonApplication,
+                },
+            ],
         };
         let summary = error.diagnostic_summary();
         assert!(summary.contains("APPLICATION_CNMT_NOT_FOUND"));
         assert!(summary.contains("authenticated_meta=2"));
+        assert!(summary.contains("0123456789abcdef0123456789abcdef.cnmt.nca"));
+        assert!(summary.contains("type=82(AddOnContent)"));
+        assert!(summary.contains("id=0100abcd12340000"));
+        assert!(summary.contains("v=65536"));
+        assert!(summary.contains("rejected-non-application"));
+        assert!(summary.contains("type=81(Patch)"));
+        assert!(summary.contains("id=0100abcd99990000"));
+        assert!(summary.len() <= MAXIMUM_METADATA_DIAGNOSTIC_BYTES);
+    }
+
+    #[test]
+    fn reports_ambiguous_application_candidates_instead_of_selecting_first() {
+        let error = MetadataNcaDiscoveryError::MultipleApplicationContentMetas {
+            authenticated_meta_candidates: vec![
+                AuthenticatedMetaCnmtCandidateSummary {
+                    metadata_nca_entry_name: "first.cnmt.nca".to_owned(),
+                    title_id: 0x0100_abcd_1234_0000,
+                    version: 1,
+                    content_meta_type: CNMT_CONTENT_META_TYPE_APPLICATION,
+                    disposition: AuthenticatedMetaCnmtDisposition::AmbiguousMultipleApplicationCandidates,
+                },
+                AuthenticatedMetaCnmtCandidateSummary {
+                    metadata_nca_entry_name: "second.cnmt.nca".to_owned(),
+                    title_id: 0x0100_abcd_1234_0000,
+                    version: 2,
+                    content_meta_type: CNMT_CONTENT_META_TYPE_APPLICATION,
+                    disposition: AuthenticatedMetaCnmtDisposition::AmbiguousMultipleApplicationCandidates,
+                },
+            ],
+        };
+        let summary = error.diagnostic_summary();
+        assert!(summary.contains("MULTIPLE_APPLICATION_CNMT_CANDIDATES"));
+        assert!(summary.contains("first.cnmt.nca"));
+        assert!(summary.contains("second.cnmt.nca"));
+        assert!(summary.contains("ambiguous-multiple-applications"));
     }
 
     #[test]
