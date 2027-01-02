@@ -1301,6 +1301,20 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
         return TITLE_SESSION_HANDLE_EXHAUSTED;
     }
+    // HashMap::insert may otherwise allocate infallibly at the final publish
+    // step, after the complete title has already consumed guest memory. Admit
+    // the single registry entry explicitly so OOM follows the normal rollback
+    // path and releases all runtime/pool leases.
+    if sessions.try_reserve(1).is_err() {
+        drop(sessions);
+        let mut runtime = runtime;
+        let _ = runtime.stop_and_release();
+        set_last_title_session_load_error(Some(
+            "TITLE_SESSION_REGISTRY_ALLOCATION_FAILED".to_owned(),
+        ));
+        output_ref.status = TITLE_SESSION_LOAD_FAILED;
+        return TITLE_SESSION_LOAD_FAILED;
+    }
 
     let mut input_state = match hid_input_state().lock() {
         Ok(state) => state,
