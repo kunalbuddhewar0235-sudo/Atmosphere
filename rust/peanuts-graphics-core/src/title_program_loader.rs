@@ -113,6 +113,7 @@ fn verify_program_nca<'source>(
     cnmt: &VerifiedCnmt,
     catalog: &VerifiedPackageCatalog,
     program_id_offset: u8,
+    memory_pools: Option<&GuestMemoryPools>,
 ) -> Result<CnmtHashMatchedNcaEntry<'source>, ProgramNsoLoadError> {
     let program_record = select_program_record(cnmt, program_id_offset)?;
 
@@ -127,12 +128,18 @@ fn verify_program_nca<'source>(
         return Err(ProgramNsoLoadError::PackageCatalogRecordMismatch);
     }
 
-    catalog
-        .verify_nca_content_hash_default(
+    match memory_pools {
+        Some(pools) => catalog.verify_nca_content_hash_default_with_memory_pools(
             package,
             &program_record.content_id,
-        )
-        .map_err(ProgramNsoLoadError::ContentHash)
+            pools,
+        ),
+        None => catalog.verify_nca_content_hash_default(
+            package,
+            &program_record.content_id,
+        ),
+    }
+    .map_err(ProgramNsoLoadError::ContentHash)
 }
 
 /// Diagnostic-only integrity path. It verifies the CNMT content hash and
@@ -152,7 +159,7 @@ fn load_program_nso_from_integrity_verified_title(
     memory: &mut GuestMemory,
     module_base: u64,
 ) -> Result<LoadedNsoModule, ProgramNsoLoadError> {
-    let matched = verify_program_nca(package, cnmt, catalog, program_id_offset)?;
+    let matched = verify_program_nca(package, cnmt, catalog, program_id_offset, None)?;
 
     let loaded = match title_keys_contents {
         Some(title_keys) => with_verified_nca_filesystem_with_title_keys(
@@ -214,7 +221,7 @@ fn load_program_nso_with_authenticated_npdm_from_integrity_verified_title(
     memory: &mut GuestMemory,
     module_base: u64,
 ) -> Result<LoadedAuthenticatedProgramNso, AuthenticatedProgramNsoLoadError> {
-    let matched = verify_program_nca(package, cnmt, catalog, program_id_offset)
+    let matched = verify_program_nca(package, cnmt, catalog, program_id_offset, None)
         .map_err(AuthenticatedProgramNsoLoadError::Program)?;
 
     let mut load_from_verified_data = |verified_data: &crate::nca_fs_header::NcaVerifiedDataSource<'_>,
@@ -275,7 +282,7 @@ pub fn load_program_nso_from_authenticated_title(
     memory: &mut GuestMemory,
     module_base: u64,
 ) -> Result<LoadedNsoModule, ProgramNsoLoadError> {
-    let matched = verify_program_nca(package, cnmt, catalog, program_id_offset)?;
+    let matched = verify_program_nca(package, cnmt, catalog, program_id_offset, None)?;
 
     let loaded = match title_keys_contents {
         Some(title_keys) => with_authenticated_nca_filesystem_with_title_keys(
@@ -397,7 +404,7 @@ fn load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
     module_base: u64,
     memory_pools: Option<&GuestMemoryPools>,
 ) -> Result<LoadedAuthenticatedProgramNso, AuthenticatedProgramNsoLoadError> {
-    let matched = verify_program_nca(package, cnmt, catalog, program_id_offset)
+    let matched = verify_program_nca(package, cnmt, catalog, program_id_offset, memory_pools)
         .map_err(AuthenticatedProgramNsoLoadError::Program)?;
 
     let mut load_from_verified_data = |
