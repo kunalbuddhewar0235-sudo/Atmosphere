@@ -59,6 +59,7 @@ use crate::title_program_loader::{
     load_program_nso_with_authenticated_npdm_from_verified_title,
     load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools,
     load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools_and_ticket_packages,
+    load_program_nso_with_authenticated_npdm_from_authenticated_title_with_ticket_packages,
     AuthenticatedProgramNsoLoadError, LoadedAuthenticatedProgramNso,
 };
 
@@ -457,6 +458,7 @@ impl GuestProcessSessionCoordinator {
     /// the selected owning package.
     #[allow(clippy::too_many_arguments)]
     pub fn load_authenticated_program_nso_for_process_with_ticket_packages(
+        &mut self,
         token: &GuestProcessToken,
         package: &Pfs0Archive<'_>,
         ticket_packages: &[&Pfs0Archive<'_>],
@@ -516,7 +518,7 @@ impl GuestProcessSessionCoordinator {
                 module_base,
                 pools,
             ),
-            None => load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools_and_ticket_packages(
+            None => load_program_nso_with_authenticated_npdm_from_authenticated_title_with_ticket_packages(
                 package,
                 ticket_packages,
                 cnmt,
