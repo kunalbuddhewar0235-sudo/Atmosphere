@@ -1,0 +1,87 @@
+name: Build single-file AI-readable source export
+
+on:
+  push:
+    branches:
+      - ai-readable-source-export-5813a27
+    paths:
+      - .github/workflows/create-ai-source-export.yml
+
+permissions:
+  contents: write
+
+jobs:
+  export-source:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out export branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Concatenate the pinned source snapshot
+        env:
+          SOURCE_COMMIT: 5813a27b68e8407ebe3f133ae80bcbe431d037a1
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          from pathlib import Path
+
+          repo = "kunalbuddhewar0235-sudo/Atmosphere"
+          source_commit = "5813a27b68e8407ebe3f133ae80bcbe431d037a1"
+          output = Path("Peanuts-Atmosphere-Complete-Source.md")
+
+          raw_paths = subprocess.check_output(
+              ["git", "ls-tree", "-r", "-z", "--name-only", source_commit]
+          )
+          paths = [p.decode("utf-8") for p in raw_paths.split(b"\\0") if p]
+          sections = []
+          included = []
+
+          for path in sorted(paths):
+              raw = subprocess.check_output(["git", "show", f"{source_commit}:{path}"])
+              try:
+                  text = raw.decode("utf-8")
+              except UnicodeDecodeError:
+                  continue
+              included.append(path)
+              sections.append(
+                  f"========== BEGIN FILE: {path} ==========\\n"
+                  + text
+                  + ("" if text.endswith("\\n") else "\\n")
+                  + f"========== END FILE: {path} ==========\\n"
+              )
+
+          header = [
+              "# Peanuts Atmosphere — Complete AI-Readable Source",
+              "",
+              f"Repository: https://github.com/{repo}",
+              f"Exact source commit: {source_commit}",
+              "Source branch: android/title-session-launcher-ci",
+              "Format: one plain-text Markdown document; no ZIP, archive, or omitted code section.",
+              f"Text files included: {len(included)}",
+              "",
+              "## Instructions for an AI reader",
+              "Each original repository file is reproduced between BEGIN FILE and END FILE markers.",
+              "Use the repository-relative path in each BEGIN FILE marker when discussing or proposing edits.",
+              "Treat every marked section as a separate file; do not merge code across file boundaries.",
+              "This is a source corpus for review, not a standalone compilable Rust file.",
+              "",
+              "## Included file index",
+              *[f"{i + 1:03d}. {p}" for i, p in enumerate(included)],
+              "",
+              "## Complete file contents",
+              "",
+          ]
+          output.write_text("\\n".join(header) + "\\n" + "\\n".join(sections), encoding="utf-8", newline="")
+          print(f"Wrote {output}: {len(included)} text files, {output.stat().st_size} bytes")
+          PY
+
+      - name: Commit the single-file export
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Peanuts-Atmosphere-Complete-Source.md
+          git commit -m "docs: generate complete AI-readable single-file source export"
+          git push
