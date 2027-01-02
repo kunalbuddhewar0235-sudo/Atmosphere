@@ -230,6 +230,11 @@ pub enum TicketPkiError {
     CertificateChainCycle,
     CertificateChainTooDeep,
     UnsupportedEcdsaSignature,
+    /// The ticket body failed RSA verification with its resolved signer key.
+    TicketSignatureVerificationFailed,
+    /// A certificate's signed body failed RSA verification with its resolved issuer key.
+    CertificateSignatureVerificationFailed { certificate_id: u32 },
+    /// Internal low-level mismatch, mapped to the ticket or certificate context by callers.
     SignatureVerificationFailed,
 }
 
@@ -482,6 +487,14 @@ fn verify_certificate_signature(
         return Err(TicketPkiError::UnsupportedSignatureType(certificate.signature_type.raw_value()));
     }
     verify_es_signature(certificate.signature_type, certificate.signature, issuer_modulus, certificate.body)
+        .map_err(|error| match error {
+            TicketPkiError::SignatureVerificationFailed => {
+                TicketPkiError::CertificateSignatureVerificationFailed {
+                    certificate_id: certificate.certificate_id,
+                }
+            }
+            other => other,
+        })
 }
 
 fn verify_ticket_signature(
@@ -499,6 +512,12 @@ fn verify_ticket_signature(
         return Err(TicketPkiError::UnsupportedSignatureType(ticket.signature_type().raw_value()));
     }
     verify_es_signature(ticket.signature_type(), ticket.signature(), modulus, ticket.signed_ticket_body())
+        .map_err(|error| match error {
+            TicketPkiError::SignatureVerificationFailed => {
+                TicketPkiError::TicketSignatureVerificationFailed
+            }
+            other => other,
+        })
 }
 
 fn verify_certificate_path(
@@ -797,7 +816,7 @@ mod tests {
         let parsed = crate::ticket::parse_ticket(&tampered_metadata).unwrap();
         assert_eq!(
             authenticate_ticket(parsed, &chain, &root).err(),
-            Some(TicketPkiError::SignatureVerificationFailed)
+            Some(TicketPkiError::TicketSignatureVerificationFailed)
         );
 
         // Appended ticket sections follow the fixed 0x180-byte TicketBody_v2.
@@ -822,7 +841,9 @@ mod tests {
         let parsed = crate::ticket::parse_ticket(&ticket_bytes).unwrap();
         assert_eq!(
             authenticate_ticket(parsed, &tampered_chain, &root).err(),
-            Some(TicketPkiError::SignatureVerificationFailed)
+            Some(TicketPkiError::CertificateSignatureVerificationFailed {
+                certificate_id: 1,
+            })
         );
     }
 
