@@ -886,9 +886,11 @@ fn load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
                             load_from_verified_data(verified_data, nca_header, decrypted_main_header)
                         },
                     )
-                    .map(|mut loaded| {
-                        loaded.ticket_key_candidate_used = true;
-                        loaded
+                    .map(|loaded_result| {
+                        loaded_result.map(|mut loaded| {
+                            loaded.ticket_key_candidate_used = true;
+                            loaded
+                        })
                     })
                 }
                 other => other,
