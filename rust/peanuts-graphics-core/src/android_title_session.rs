@@ -33,6 +33,7 @@ use crate::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fs::File,
     io::Read,
@@ -161,23 +162,24 @@ struct ActiveTitleSession {
 
 static NEXT_SESSION_HANDLE: AtomicU64 = AtomicU64::new(1);
 static SESSION_CREATION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
-static LAST_TITLE_SESSION_LOAD_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
-fn last_title_session_load_error_slot() -> &'static Mutex<Option<String>> {
-    LAST_TITLE_SESSION_LOAD_ERROR.get_or_init(|| Mutex::new(None))
+thread_local! {
+    // The Android loader retrieves the error on the same worker thread that
+    // performed the synchronous creation call. Thread-local storage prevents
+    // a later session attempt from overwriting this caller's failure detail.
+    static LAST_TITLE_SESSION_LOAD_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// Take the detailed reason from the most recent failed authenticated title
-/// load. The single-session creation reservation makes this diagnostic
-/// unambiguous across concurrent title-start attempts.
+/// Take the detailed reason produced by the most recent failed authenticated
+/// title load on the current thread.
 pub fn take_last_title_session_load_error() -> Option<String> {
-    last_title_session_load_error_slot().lock().ok()?.take()
+    LAST_TITLE_SESSION_LOAD_ERROR.with(|last_error| last_error.borrow_mut().take())
 }
 
 fn set_last_title_session_load_error(detail: Option<String>) {
-    if let Ok(mut last_error) = last_title_session_load_error_slot().lock() {
-        *last_error = detail;
-    }
+    LAST_TITLE_SESSION_LOAD_ERROR.with(|last_error| {
+        *last_error.borrow_mut() = detail;
+    });
 }
 static SESSION_REGISTRY: OnceLock<Mutex<HashMap<u64, ActiveTitleSession>>> = OnceLock::new();
 
@@ -1996,6 +1998,26 @@ mod tests {
     #[test]
     fn session_report_abis_are_stable() {
         assert!(abi_self_check());
+    }
+
+    #[test]
+    fn title_load_error_diagnostics_are_isolated_per_thread() {
+        set_last_title_session_load_error(Some("first-worker-error".to_owned()));
+
+        let other_thread = std::thread::spawn(|| {
+            assert_eq!(take_last_title_session_load_error(), None);
+            set_last_title_session_load_error(Some("second-worker-error".to_owned()));
+            assert_eq!(
+                take_last_title_session_load_error().as_deref(),
+                Some("second-worker-error"),
+            );
+        });
+        other_thread.join().unwrap();
+
+        assert_eq!(
+            take_last_title_session_load_error().as_deref(),
+            Some("first-worker-error"),
+        );
     }
 
     #[test]
