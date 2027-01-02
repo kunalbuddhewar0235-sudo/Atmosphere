@@ -243,8 +243,28 @@ fn parse_inner(bytes:&[u8],i:&CnmtExtendedHeaderInputFfi,out:&mut CnmtExtendedMe
     }
 }
 
+/// Parse one bounded CNMT's type-specific extended header without exposing
+/// partially populated output when validation fails.
+pub fn parse_cnmt_extended_header(
+    bytes: &[u8],
+    input: &CnmtExtendedHeaderInputFfi,
+) -> Result<CnmtExtendedMetadataSummaryFfi, i32> {
+    if bytes.len() > MAX_FILE {
+        return Err(INVALID_INPUT);
+    }
+    let mut summary = CnmtExtendedMetadataSummaryFfi::default();
+    let status = parse_inner(bytes, input, &mut summary);
+    if status == OK {
+        Ok(summary)
+    } else {
+        Err(status)
+    }
+}
+
 /// # Safety
-/// bytes must point to size readable bytes; input and output must be aligned.
+/// `bytes` must point to `size` readable bytes; `input` and `output` must be
+/// suitably aligned. `output` must not overlap `bytes` or `input`, because it
+/// is cleared before parsing.
 pub unsafe fn peanuts_cnmt_extended_header_parse(
     bytes:*const u8,size:usize,input:*const CnmtExtendedHeaderInputFfi,
     output:*mut CnmtExtendedMetadataSummaryFfi
@@ -257,7 +277,9 @@ pub unsafe fn peanuts_cnmt_extended_header_parse(
     let bytes=unsafe{slice::from_raw_parts(bytes,size)};
     let mut summary=CnmtExtendedMetadataSummaryFfi::default();
     let status=parse_inner(bytes,&input,&mut summary);
-    unsafe{ptr::write(output,summary);}
+    if status == OK {
+        unsafe{ptr::write(output,summary);}
+    }
     status
 }
 
@@ -330,8 +352,7 @@ mod tests {
         put32(&mut bytes,0x2c,0);
         let status=unsafe{peanuts_cnmt_extended_header_parse(bytes.as_ptr(),bytes.len(),&input,&mut output)};
         assert_eq!(status,DECLARED_SIZE_MISMATCH);
-        assert_eq!(output.application_id,0x1234);
-        assert_eq!(output.extended_header_validated,1);
+        assert_eq!(output,CnmtExtendedMetadataSummaryFfi::default());
     }
 
     #[test] fn keeps_unknown_types_opaque_and_partial_output_on_error(){
