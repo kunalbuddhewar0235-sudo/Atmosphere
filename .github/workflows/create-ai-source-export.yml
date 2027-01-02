@@ -35,7 +35,7 @@ jobs:
           raw_paths = subprocess.check_output(
               ["git", "ls-tree", "-r", "-z", "--name-only", source_commit]
           )
-          paths = [p.decode("utf-8") for p in raw_paths.split(b"\\0") if p]
+          paths = [p.decode("utf-8") for p in raw_paths.split(b"\0") if p]
           sections = []
           included = []
 
@@ -47,10 +47,10 @@ jobs:
                   continue
               included.append(path)
               sections.append(
-                  f"========== BEGIN FILE: {path} ==========\\n"
+                  f"========== BEGIN FILE: {path} ==========\n"
                   + text
-                  + ("" if text.endswith("\\n") else "\\n")
-                  + f"========== END FILE: {path} ==========\\n"
+                  + ("" if text.endswith("\n") else "\n")
+                  + f"========== END FILE: {path} ==========\n"
               )
 
           header = [
@@ -74,7 +74,7 @@ jobs:
               "## Complete file contents",
               "",
           ]
-          output.write_text("\\n".join(header) + "\\n" + "\\n".join(sections), encoding="utf-8", newline="")
+          output.write_text("\n".join(header) + "\n" + "\n".join(sections), encoding="utf-8", newline="")
           print(f"Wrote {output}: {len(included)} text files, {output.stat().st_size} bytes")
           PY
 
