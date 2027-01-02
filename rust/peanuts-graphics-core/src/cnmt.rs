@@ -15,6 +15,8 @@ pub const CNMT_PARSE_COUNT_OUT_OF_RANGE: i32 = -4;
 pub const CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS: i32 = -5;
 pub const CNMT_PARSE_OUTPUT_CAPACITY_TOO_SMALL: i32 = -6;
 pub const CNMT_PARSE_ALLOCATION_FAILURE: i32 = -7;
+/// The Switch 1 title loader accepts only the NX content-meta platform.
+pub const CNMT_PARSE_UNSUPPORTED_PLATFORM: i32 = -8;
 
 pub const CNMT_HEADER_SIZE: usize = 0x20;
 pub const CNMT_CONTENT_RECORD_SIZE: usize = 0x38;
@@ -111,6 +113,13 @@ fn checked_layout(bytes: &[u8]) -> Result<(Layout, CnmtSummaryFfi), i32> {
     }
     if bytes.len() < CNMT_HEADER_SIZE + CNMT_DIGEST_SIZE {
         return Err(CNMT_PARSE_HEADER_TOO_SMALL);
+    }
+
+    // CNMT ContentMetaPlatform is NX (0) for Switch 1 and Ounce (1) for Switch 2.
+    // Before firmware 17.0.0 this byte was reserved; a Switch 1 CNMT still uses zero.
+    // Reject non-NX metadata instead of interpreting another platform's records.
+    if bytes[0x0d] != 0 {
+        return Err(CNMT_PARSE_UNSUPPORTED_PLATFORM);
     }
 
     let content_count = usize::from(read_u16(bytes, 0x10));
@@ -384,7 +393,7 @@ mod tests {
         put_u64(&mut bytes, 0, 0x0100_abcd_1234_0000);
         put_u32(&mut bytes, 8, 42);
         bytes[0x0c] = 0x80;
-        bytes[0x0d] = 1;
+        bytes[0x0d] = 0;
         put_u16(&mut bytes, 0x0e, extended as u16);
         put_u16(&mut bytes, 0x10, 1);
         put_u16(&mut bytes, 0x12, 1);
@@ -410,6 +419,15 @@ mod tests {
         bytes[meta_offset + 0x0c] = 0x81;
         bytes[meta_offset + 0x0d] = 2;
         bytes
+    }
+
+    #[test]
+    fn rejects_switch_2_and_unknown_cnmt_platforms() {
+        for platform in [1, 2, u8::MAX] {
+            let mut bytes = fixture();
+            bytes[0x0d] = platform;
+            assert_eq!(parse_cnmt(&bytes), Err(CNMT_PARSE_UNSUPPORTED_PLATFORM));
+        }
     }
 
     #[test]
@@ -448,7 +466,7 @@ mod tests {
         assert_eq!(summary.title_id, 0x0100_abcd_1234_0000);
         assert_eq!(summary.version, 42);
         assert_eq!(summary.content_meta_type, 0x80);
-        assert_eq!(summary.platform, 1);
+        assert_eq!(summary.platform, 0);
         assert_eq!(summary.extended_header_size, 0x0c);
         assert_eq!(summary.content_count, 1);
         assert_eq!(summary.content_meta_count, 1);
