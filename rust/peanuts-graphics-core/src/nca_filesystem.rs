@@ -436,11 +436,11 @@ fn with_verified_nca_filesystem_inner<R>(
     title_keys_contents: Option<&[u8]>,
     authenticated_ticket: Option<&AuthenticatedTicket<'_>>,
     ticket_key_file_contents: Option<&[u8]>,
-    ticket_key_candidate: Option<(&ParsedTicket<'_>, &[u8])>,
     require_production_sign1: bool,
     expected_content_type: Option<u8>,
     filesystem_index: usize,
     memory_pools: Option<&GuestMemoryPools>,
+    ticket_key_candidate: Option<(&ParsedTicket<'_>, &[u8])>,
     consume: impl FnOnce(
         &NcaVerifiedDataSource<'_>,
         NcaMainHeaderMetadataFfi,
@@ -950,11 +950,11 @@ pub(crate) fn with_authenticated_nca_filesystem_with_ticket_key_candidate_and_de
         None,
         None,
         None,
-        Some((&parsed_ticket, prod_keys_contents)),
         true,
         None,
         filesystem_index,
         Some(memory_pools),
+        Some((&parsed_ticket, prod_keys_contents)),
         consume,
     )
 }
