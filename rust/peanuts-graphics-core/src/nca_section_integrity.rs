@@ -645,6 +645,63 @@ mod tests {
     }
 
     #[test]
+    fn verifies_hash_and_data_regions_across_the_64k_window_boundary() {
+        const BLOCK_COUNT: usize = (64 * 1024 / HASH_SIZE) + 1;
+        const DATA_SIZE: usize = BLOCK_COUNT * 32;
+        const HASH_OFFSET: usize = 0;
+        const HASH_SIZE_BYTES: usize = BLOCK_COUNT * HASH_SIZE;
+        const DATA_OFFSET: usize = (HASH_SIZE_BYTES + 0x1ff) & !0x1ff;
+        const SECTION_SIZE: usize = DATA_OFFSET + DATA_SIZE;
+        let section_sectors = SECTION_SIZE.div_ceil(SECTOR_SIZE as usize);
+
+        let mut header = [0u8; FS_HEADER_SIZE];
+        header[2] = 1;
+        header[3] = HASH_TYPE_HIERARCHICAL_SHA256;
+        header[4] = ENCRYPTION_NONE;
+        header[0x28..0x2c].copy_from_slice(&32u32.to_le_bytes());
+        header[0x2c..0x30].copy_from_slice(&EXPECTED_LAYER_COUNT.to_le_bytes());
+        header[0x30..0x38].copy_from_slice(&(HASH_OFFSET as u64).to_le_bytes());
+        header[0x38..0x40].copy_from_slice(&(HASH_SIZE_BYTES as u64).to_le_bytes());
+        header[0x40..0x48].copy_from_slice(&(DATA_OFFSET as u64).to_le_bytes());
+        header[0x48..0x50].copy_from_slice(&(DATA_SIZE as u64).to_le_bytes());
+
+        let mut section = vec![0u8; section_sectors * SECTOR_SIZE as usize];
+        let mut hash_table = vec![0u8; HASH_SIZE_BYTES];
+        for block_index in 0..BLOCK_COUNT {
+            let block_start = DATA_OFFSET + block_index * 32;
+            for (byte_index, byte) in section[block_start..block_start + 32].iter_mut().enumerate() {
+                *byte = (block_index as u8)
+                    .wrapping_mul(37)
+                    .wrapping_add((byte_index as u8).wrapping_mul(13));
+            }
+            let digest = crate::sha256::digest(&section[block_start..block_start + 32]);
+            let digest_start = block_index * HASH_SIZE;
+            hash_table[digest_start..digest_start + HASH_SIZE].copy_from_slice(&digest);
+        }
+        section[HASH_OFFSET..HASH_OFFSET + HASH_SIZE_BYTES].copy_from_slice(&hash_table);
+        header[0x08..0x28].copy_from_slice(&crate::sha256::digest(&hash_table));
+
+        let info = NcaFileSystemInfoFfi {
+            start_sector: 6,
+            end_sector: 6 + section_sectors as u32,
+            hash_sectors: 0,
+            reserved: 0,
+        };
+        let source = SliceSource::new(&section);
+        let nca_entry_size = 6 * SECTOR_SIZE + section.len() as u64;
+        let result = verify_nca_section_integrity_from_source(
+            &header,
+            info,
+            nca_entry_size,
+            &source,
+            false,
+        );
+
+        assert_eq!(result.error, ERROR_NONE);
+        assert_eq!(result.blocks_verified, BLOCK_COUNT as u64);
+    }
+
+    #[test]
     fn rejects_invalid_or_unsupported_header_modes() {
         let header = valid_header();
         let info = NcaFileSystemInfoFfi { start_sector: 6, end_sector: 46, hash_sectors: 0, reserved: 0 };
