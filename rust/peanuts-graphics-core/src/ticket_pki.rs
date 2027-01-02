@@ -641,8 +641,10 @@ pub fn authenticate_ticket<'a>(
     ) {
         return Err(TicketPkiError::TicketSignerTypeMismatch);
     }
-    verify_ticket_signature(&ticket, leaf.modulus)?;
+    // Do not use a leaf public key as a trust basis until its complete
+    // certificate path has been authenticated to the pinned retail root.
     verify_certificate_path(leaf_index, chain, root)?;
+    verify_ticket_signature(&ticket, leaf.modulus)?;
 
     Ok(AuthenticatedTicket { ticket })
 }
@@ -841,6 +843,28 @@ mod tests {
         let parsed = crate::ticket::parse_ticket(&ticket_bytes).unwrap();
         assert_eq!(
             authenticate_ticket(parsed, &tampered_chain, &root).err(),
+            Some(TicketPkiError::CertificateSignatureVerificationFailed {
+                certificate_id: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn authenticates_leaf_certificate_before_using_its_public_key_for_ticket_verification() {
+        let root_file = root_key_file();
+        let root = parse_pki_root_modulus(&root_file).unwrap();
+        let mut chain_bytes = signed_certificate_chain();
+
+        // Keep the leaf key structurally valid but alter its modulus. The
+        // ticket signature would fail against this untrusted replacement key;
+        // the correct first failure is the root-signed certificate check.
+        let certificate_body_offset = TicketSignatureType::Rsa4096Sha256.envelope_size();
+        chain_bytes[certificate_body_offset + CERTIFICATE_PUBLIC_KEY_OFFSET] ^= 0x01;
+        let chain = parse_certificate_chain(&chain_bytes).unwrap();
+        let parsed_ticket = crate::ticket::parse_ticket(&signed_ticket()).unwrap();
+
+        assert_eq!(
+            authenticate_ticket(parsed_ticket, &chain, &root).err(),
             Some(TicketPkiError::CertificateSignatureVerificationFailed {
                 certificate_id: 1,
             })
