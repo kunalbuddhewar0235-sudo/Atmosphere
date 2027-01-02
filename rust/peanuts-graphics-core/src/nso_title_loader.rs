@@ -538,15 +538,15 @@ mod tests {
         let code = memory.query_memory(0x0600_0000);
         assert_eq!(code.address, 0x0600_0000);
         assert_eq!(code.size, PAGE_SIZE as u64);
-        assert_eq!(code.memory_type, crate::guest_memory::MEMORY_TYPE_CODE_STATIC);
+        assert_eq!(code.memory_state, crate::guest_memory::MEMORY_STATE_CODE);
         assert_eq!(code.permissions, crate::guest_memory::Permissions::READ_EXECUTE);
         let rodata = memory.query_memory(0x0600_1000);
         assert_eq!(rodata.address, 0x0600_1000);
         assert_eq!(rodata.size, PAGE_SIZE as u64);
-        assert_eq!(rodata.memory_type, crate::guest_memory::MEMORY_TYPE_NORMAL);
+        assert_eq!(rodata.memory_state, crate::guest_memory::MEMORY_STATE_CODE_DATA);
         assert_eq!(rodata.permissions, crate::guest_memory::Permissions::READ);
         let data = memory.query_memory(0x0600_2000);
-        assert_eq!(data.memory_type, crate::guest_memory::MEMORY_TYPE_NORMAL);
+        assert_eq!(data.memory_state, crate::guest_memory::MEMORY_STATE_CODE_DATA);
         assert_eq!(data.permissions, crate::guest_memory::Permissions::READ_WRITE);
 
         // RELA/RELR addends remain unrelocated for guest rtld to process.

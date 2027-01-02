@@ -124,7 +124,7 @@ fn map_region(
     if permissions.execute {
         memory.map_code_static(base, host_size, permissions)?;
     } else {
-        memory.map(base, host_size, permissions, None)?;
+        memory.map_code_data(base, host_size, permissions)?;
     }
     mapped_bases.push(base);
     Ok(())

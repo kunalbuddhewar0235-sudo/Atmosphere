@@ -651,25 +651,44 @@ impl GuestRoundRobinScheduler {
                     && u32::from(svc_number) == HorizonSvcId::QueryMemory as u32
                 {
                     // Atmosphere svc_definition_macro.hpp: SVC 0x06 QueryMemory.
-                    // ABI: X0=MemoryInfo*, X2=guest address; W0=result, W1=PageInfo.
+                    // ABI: X0=MemoryInfo*, X1=PageInfo*, X2=guest address.
+                    // The lp64 MemoryInfo is 0x28 bytes; PageInfo is a u32.
                     const MEMORY_INFO_SIZE: usize = 0x28;
+                    const PAGE_INFO_SIZE: usize = 4;
                     let output_address = context.x[0];
+                    let page_info_address = context.x[1];
                     let queried_address = context.x[2];
+                    let output_end = output_address.checked_add(MEMORY_INFO_SIZE as u64);
+                    let page_info_end = page_info_address.checked_add(PAGE_INFO_SIZE as u64);
+                    let outputs_do_not_overlap = match (output_end, page_info_end) {
+                        (Some(info_end), Some(page_end)) => {
+                            info_end <= page_info_address || page_end <= output_address
+                        }
+                        _ => false,
+                    };
                     let result_code = match process.address_space_mut() {
-                        Some(memory) if memory.validate_write(output_address, MEMORY_INFO_SIZE) => {
+                        Some(memory)
+                            if queried_address < crate::guest_memory::GUEST_VIRTUAL_ADDRESS_LIMIT
+                                && outputs_do_not_overlap
+                                && memory.validate_write(output_address, MEMORY_INFO_SIZE)
+                                && memory.validate_write(page_info_address, PAGE_INFO_SIZE) =>
+                        {
                             let info = memory.query_memory(queried_address);
                             let mut bytes = [0u8; MEMORY_INFO_SIZE];
                             bytes[0..8].copy_from_slice(&info.address.to_le_bytes());
                             bytes[8..16].copy_from_slice(&info.size.to_le_bytes());
-                            bytes[16..20].copy_from_slice(&info.memory_type.to_le_bytes());
+                            bytes[16..20].copy_from_slice(&info.memory_state.to_le_bytes());
                             bytes[20..24].copy_from_slice(&info.attributes.to_le_bytes());
                             let permissions = (info.permissions.read as u32)
                                 | ((info.permissions.write as u32) << 1)
                                 | ((info.permissions.execute as u32) << 2);
                             bytes[24..28].copy_from_slice(&permissions.to_le_bytes());
-                            // IPC refcount, device refcount and padding are zero
-                            // until their process-owned accounting is connected.
-                            if memory.write(output_address, &bytes).is_ok() {
+                            // Horizon QueryInfoImpl currently reports no PageInfo
+                            // flags for ordinary guest mappings.
+                            let page_info = [0u8; PAGE_INFO_SIZE];
+                            if memory.write(output_address, &bytes).is_ok()
+                                && memory.write(page_info_address, &page_info).is_ok()
+                            {
                                 HorizonMemorySvcResult::Success
                             } else {
                                 HorizonMemorySvcResult::InvalidCurrentMemory
@@ -678,7 +697,6 @@ impl GuestRoundRobinScheduler {
                         _ => HorizonMemorySvcResult::InvalidCurrentMemory,
                     };
                     context.x[0] = result_code as u64;
-                    context.x[1] = 0; // PageInfo: no per-page exception is modeled yet.
                     GuestSvcResult {
                         disposition: GuestSvcDisposition::Handled,
                         svc_number: u32::from(svc_number),
@@ -1801,6 +1819,7 @@ mod tests {
         ).unwrap();
         let mut context = process.thread(1).unwrap().context.clone();
         context.x[0] = 0x5000; // MemoryInfo*
+        context.x[1] = 0x5040; // PageInfo*
         context.x[2] = 0x3000; // address to query
         process.update_ready_thread_context(1, context).unwrap();
 
@@ -1821,6 +1840,9 @@ mod tests {
         assert_eq!(u32::from_le_bytes(info[16..20].try_into().unwrap()),
             crate::guest_memory::MEMORY_TYPE_CODE_STATIC);
         assert_eq!(u32::from_le_bytes(info[24..28].try_into().unwrap()), 0b101);
+        let mut page_info = [0xff; 4];
+        process.address_space().unwrap().read(0x5040, &mut page_info).unwrap();
+        assert_eq!(u32::from_le_bytes(page_info), 0);
     }
 
     #[test]
