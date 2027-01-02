@@ -230,7 +230,7 @@ mod android {
         MaxwellTextureHeader, MaxwellTextureSampler, DeswizzledTexturePayload,
     };
     use crate::switch1_gpu_compression::{
-        choose_host_surface_representation, host_vulkan_format, plan_guest_surface,
+        choose_host_surface_representation, plan_guest_surface,
         GuestSurfaceLayout, GuestSurfaceRequest, HostSurfaceRepresentation, SurfaceLayoutError,
     };
     use ash::{vk, Device, Entry, Instance};
@@ -952,10 +952,14 @@ mod android {
         /// Vulkan. ASTC formats are retained when the physical device exposes
         /// the requested optimal-tiling features. Tegra DCC/Z/texture compression
         /// uses the correctness-preserving uncompressed Adreno image fallback.
+        /// The host format must be derived from the complete guest format
+        /// descriptor; bytes per pixel alone cannot identify channel order,
+        /// normalization, floating-point representation or sRGB encoding.
         pub fn create_guest_surface_image<'manager>(
             &self,
             memory_manager: &'manager TegraGpuMemoryManager<AshVulkanBufferMemoryBackend>,
             request: GuestSurfaceRequest,
+            host_format: vk::Format,
             usage: vk::ImageUsageFlags,
         ) -> Result<VulkanGuestSurfaceImage<'manager>, VulkanAndroidBootstrapError> {
             if usage.is_empty() {
@@ -963,8 +967,7 @@ mod android {
             }
             let layout = plan_guest_surface(request)
                 .map_err(|_error: SurfaceLayoutError| VulkanAndroidBootstrapError::InvalidGuestSurfaceLayout)?;
-            let format = host_vulkan_format(request.format)
-                .ok_or(VulkanAndroidBootstrapError::UnsupportedGuestSurfaceFormat)?;
+            let format = host_format;
             let properties = unsafe {
                 self.instance.get_physical_device_format_properties(self.physical_device, format)
             };
