@@ -189,12 +189,17 @@ impl MetadataNcaDiscoveryError {
                 has_rights_id,
                 key_source,
                 aes_ctr_upper_iv,
-            }) => format!(
-                "NCA_HASH_FAIL:E{error_code}:{error_name}:v{blocks_verified}:b{}:o{}:s{section_start_sector}-{section_end_sector}@{section_offset_bytes:x}:d={data_offset_bytes:x}+{data_size_bytes:x}:h={hash_region_offset:x}+{hash_region_size:x}:r={data_region_offset:x}+{data_region_size:x}:bs={hash_block_size:x}:enc={encryption_type:?}:fs={filesystem_index}:src={key_source}:kg={key_generation}/{key_generation2}/{proper_key_generation}:ki={key_index}:rid={}:iv={aes_ctr_upper_iv:016x}",
-                mismatch_block_index.map_or_else(|| "none".to_owned(), |value| value.to_string()),
-                failing_block_offset_bytes.map_or_else(|| "none".to_owned(), |value| value.to_string()),
-                if *has_rights_id { 1 } else { 0 },
-            ),
+            }) => {
+                let hash_layer_absolute_offset =
+                    section_offset_bytes.saturating_add(hash_region_offset);
+                let hash_layer_counter = hash_layer_absolute_offset / 16;
+                format!(
+                    "NCA_HASH_FAIL:E{error_code}:{error_name}:kg={key_generation}/{key_generation2}/{proper_key_generation}:ki={key_index}:iv={aes_ctr_upper_iv:016x}:ctr={aes_ctr_upper_iv:016x}{hash_layer_counter:016x}:fs={filesystem_index}:rid={}:src={key_source}:s={section_offset_bytes:x}+{data_size_bytes:x}:d={data_offset_bytes:x}:h={hash_region_offset:x}+{hash_region_size:x}:r={data_region_offset:x}+{data_region_size:x}:bs={hash_block_size:x}:v={blocks_verified}:b{}:o{}",
+                    if *has_rights_id { 1 } else { 0 },
+                    mismatch_block_index.map_or_else(|| "none".to_owned(), |value| value.to_string()),
+                    failing_block_offset_bytes.map_or_else(|| "none".to_owned(), |value| value.to_string()),
+                )
+            },
             Self::NcaFilesystem(NcaFilesystemOpenError::FileSystemHeader(
                 NcaFsHeaderError::IntegrityVerificationFailed {
                     error_code,
