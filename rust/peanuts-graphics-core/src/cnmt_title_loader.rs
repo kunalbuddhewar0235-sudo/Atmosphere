@@ -180,7 +180,7 @@ pub fn load_verified_cnmt_from_nca_pfs0(
     entry_name: &str,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     load_verified_cnmt_from_nca_pfs0_inner(
-        verified_data, entry_name, None, CnmtDigestPolicy::RequireMatch, None,
+        verified_data, entry_name, None, CnmtDigestPolicy::RequireMatch,
     )
 }
 
@@ -190,7 +190,7 @@ pub fn load_verified_cnmt_from_nca_pfs0_with_memory_pools(
     memory_pools: &GuestMemoryPools,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     load_verified_cnmt_from_nca_pfs0_inner(
-        verified_data, entry_name, Some(memory_pools), CnmtDigestPolicy::RequireMatch, None,
+        verified_data, entry_name, Some(memory_pools), CnmtDigestPolicy::RequireMatch,
     )
 }
 
@@ -199,7 +199,6 @@ fn load_verified_cnmt_from_nca_pfs0_inner(
     entry_name: &str,
     memory_pools: Option<&GuestMemoryPools>,
     digest_policy: CnmtDigestPolicy,
-    metadata_nca_entry_name: Option<&str>,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     let pfs0 = match memory_pools {
         Some(pools) => Pfs0Archive::parse_with_memory_pools(verified_data, pools),
@@ -594,7 +593,7 @@ mod tests {
         )
         .unwrap();
         let pfs0 = Pfs0Archive::parse(&verified).unwrap();
-        load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name, None, digest_policy)
+        load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name, None, digest_policy, None)
     }
 
     fn load_fixture(
