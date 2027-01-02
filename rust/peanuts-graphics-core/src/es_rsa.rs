@@ -45,23 +45,38 @@ fn big_endian_to_limbs(bytes: &[u8]) -> Option<(U4096, usize)> {
     Some((result, active_limbs))
 }
 
-fn limbs_to_big_endian(value: &U4096, output_size: usize) -> Option<Vec<u8>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RsaPublicOperationError {
+    UnsupportedModulusLength,
+    SignatureLengthMismatch,
+    ModulusNotFullWidth,
+    ModulusNotOdd,
+    SignatureOutOfRange,
+    OutputBufferAllocationFailed,
+}
+
+fn limbs_to_big_endian(
+    value: &U4096,
+    output_size: usize,
+) -> Result<Vec<u8>, RsaPublicOperationError> {
     if output_size != RSA2048_BYTES && output_size != RSA4096_BYTES {
-        return None;
+        return Err(RsaPublicOperationError::UnsupportedModulusLength);
     }
     let active_limbs = output_size / 8;
     let mut result = Vec::new();
-    result.try_reserve_exact(output_size).ok()?;
+    result
+        .try_reserve_exact(output_size)
+        .map_err(|_| RsaPublicOperationError::OutputBufferAllocationFailed)?;
     result.resize(output_size, 0);
     for index in 0..output_size {
         let limb_index = index / 8;
         let shift = (index % 8) * 8;
         if limb_index >= active_limbs {
-            return None;
+            return Err(RsaPublicOperationError::UnsupportedModulusLength);
         }
         result[output_size - 1 - index] = (value[limb_index] >> shift) as u8;
     }
-    Some(result)
+    Ok(result)
 }
 
 /// Subtract rhs from lhs. The caller must establish lhs >= rhs.
@@ -126,21 +141,32 @@ fn multiply_mod(
 }
 
 /// RSA public operation with the Switch ES certificate exponent 65537.
-fn rsa_public_operation_65537(signature: &[u8], modulus: &[u8]) -> Option<Vec<u8>> {
-    if (modulus.len() != RSA2048_BYTES && modulus.len() != RSA4096_BYTES)
-        || signature.len() != modulus.len()
-        || modulus[0] & 0x80 == 0
-        || modulus[modulus.len() - 1] & 1 == 0
-    {
-        return None;
+fn rsa_public_operation_65537(
+    signature: &[u8],
+    modulus: &[u8],
+) -> Result<Vec<u8>, RsaPublicOperationError> {
+    if modulus.len() != RSA2048_BYTES && modulus.len() != RSA4096_BYTES {
+        return Err(RsaPublicOperationError::UnsupportedModulusLength);
+    }
+    if signature.len() != modulus.len() {
+        return Err(RsaPublicOperationError::SignatureLengthMismatch);
+    }
+    if modulus[0] & 0x80 == 0 {
+        return Err(RsaPublicOperationError::ModulusNotFullWidth);
+    }
+    if modulus[modulus.len() - 1] & 1 == 0 {
+        return Err(RsaPublicOperationError::ModulusNotOdd);
     }
 
-    let (n, active_limbs) = big_endian_to_limbs(modulus)?;
-    let (s, signature_limbs) = big_endian_to_limbs(signature)?;
-    if active_limbs != signature_limbs
-        || compare_limbs(&s, &n, active_limbs) != core::cmp::Ordering::Less
-    {
-        return None;
+    let (n, active_limbs) = big_endian_to_limbs(modulus)
+        .ok_or(RsaPublicOperationError::UnsupportedModulusLength)?;
+    let (s, signature_limbs) = big_endian_to_limbs(signature)
+        .ok_or(RsaPublicOperationError::SignatureLengthMismatch)?;
+    if active_limbs != signature_limbs {
+        return Err(RsaPublicOperationError::SignatureLengthMismatch);
+    }
+    if compare_limbs(&s, &n, active_limbs) != core::cmp::Ordering::Less {
+        return Err(RsaPublicOperationError::SignatureOutOfRange);
     }
 
     // 65537 = 2^16 + 1.
@@ -170,7 +196,7 @@ fn verify_pkcs1_v1_5_detailed(
     digest: &[u8],
 ) -> Result<(), RsaVerificationError> {
     let encoded = rsa_public_operation_65537(signature, modulus)
-        .ok_or(RsaVerificationError::PublicOperationFailed)?;
+        .map_err(RsaVerificationError::PublicOperationFailed)?;
     if encoded.len() < 11 || encoded[0] != 0 || encoded[1] != 1 {
         return Err(RsaVerificationError::InvalidPkcs1Padding);
     }
@@ -208,7 +234,7 @@ fn verify_pkcs1_v1_5_detailed(
 /// signatures, modulus bytes, digests, or other key material.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RsaVerificationError {
-    PublicOperationFailed,
+    PublicOperationFailed(RsaPublicOperationError),
     InvalidPkcs1Padding,
     DigestInfoLengthMismatch,
     DigestInfoPrefixMismatch,
@@ -343,7 +369,42 @@ mod tests {
         );
         assert_eq!(
             verify_rsa_pkcs1_sha256_detailed(&[0u8; RSA2048_BYTES - 1], &modulus, MESSAGE),
-            Err(RsaVerificationError::PublicOperationFailed)
+            Err(RsaVerificationError::PublicOperationFailed(
+                RsaPublicOperationError::SignatureLengthMismatch
+            ))
+        );
+    }
+
+
+    #[test]
+    fn detailed_verifier_distinguishes_signature_range_and_modulus_failures() {
+        let modulus = decode_hex(RSA2048_MODULUS);
+        let out_of_range_signature = vec![0xff; RSA2048_BYTES];
+        assert_eq!(
+            verify_rsa_pkcs1_sha256_detailed(
+                &out_of_range_signature,
+                &modulus,
+                MESSAGE,
+            ),
+            Err(RsaVerificationError::PublicOperationFailed(
+                RsaPublicOperationError::SignatureOutOfRange,
+            )),
+        );
+
+        let valid_signature = decode_hex(RSA2048_SHA256_SIGNATURE);
+        let mut even_modulus = modulus.clone();
+        *even_modulus.last_mut().unwrap() &= !1;
+        assert_eq!(
+            verify_rsa_pkcs1_sha256_detailed(&valid_signature, &even_modulus, MESSAGE),
+            Err(RsaVerificationError::PublicOperationFailed(
+                RsaPublicOperationError::ModulusNotOdd,
+            )),
+        );
+        assert_eq!(
+            verify_rsa_pkcs1_sha256_detailed(&valid_signature, &modulus[..modulus.len() - 1], MESSAGE),
+            Err(RsaVerificationError::PublicOperationFailed(
+                RsaPublicOperationError::UnsupportedModulusLength,
+            )),
         );
     }
 
