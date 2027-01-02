@@ -6,6 +6,7 @@
 //! lazily by the existing guest-memory/Vulkan backends.
 
 use crate::fallible_shared::FallibleShared;
+use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 pub(crate) type SharedHorizonPhysicalMemory = FallibleShared<Mutex<HorizonPhysicalMemory>>;
@@ -138,8 +139,11 @@ impl AllocationRecord {
 pub struct HorizonPhysicalMemory {
     physical_page_count: u64,
     pools: [PoolLedger; POOL_COUNT],
-    allocations: Vec<AllocationRecord>,
-    process_limits: Vec<ProcessPoolLimit>,
+    /// ID-indexed allocation records make per-page retain/release O(1) average.
+    allocations: HashMap<u64, AllocationRecord>,
+    /// Process/pool limits and live usage are keyed for constant-time admission.
+    process_limits: HashMap<(u64, HorizonMemoryPool), u64>,
+    process_usage: HashMap<(u64, HorizonMemoryPool), u64>,
     next_allocation_id: u64,
     next_generation: u64,
 }
@@ -269,8 +273,9 @@ impl HorizonPhysicalMemory {
         Ok(Self {
             physical_page_count,
             pools,
-            allocations: Vec::new(),
-            process_limits: Vec::new(),
+            allocations: HashMap::new(),
+            process_limits: HashMap::new(),
+            process_usage: HashMap::new(),
             next_allocation_id: 1,
             next_generation: 1,
         })
@@ -293,23 +298,15 @@ impl HorizonPhysicalMemory {
         if limit.process_id == 0 || limit.maximum_pages == 0 {
             return Err(PhysicalMemoryError::InvalidSize);
         }
-        if let Some(existing) = self.process_limits.iter_mut().find(|entry|
-            entry.process_id == limit.process_id && entry.pool == limit.pool
-        ) {
-            existing.maximum_pages = limit.maximum_pages;
-            return Ok(());
+        let key = (limit.process_id, limit.pool);
+        let used = self.process_usage.get(&key).copied().unwrap_or(0);
+        if limit.maximum_pages < used {
+            return Err(PhysicalMemoryError::ProcessLimitExceeded);
         }
         self.process_limits.try_reserve(1)
             .map_err(|_| PhysicalMemoryError::AllocationFailure)?;
-        self.process_limits.push(limit);
+        self.process_limits.insert(key, limit.maximum_pages);
         Ok(())
-    }
-
-    fn process_pages(&self, process_id: u64, pool: HorizonMemoryPool) -> u64 {
-        self.allocations.iter()
-            .filter(|record| record.process_id == process_id
-                && record.handle.pool == pool)
-            .fold(0u64, |total, record| total.saturating_add(record.handle.page_count))
     }
 
     pub fn allocate(
@@ -326,12 +323,12 @@ impl HorizonPhysicalMemory {
             return Err(PhysicalMemoryError::InvalidAlignment);
         }
 
-        if let Some(limit) = self.process_limits.iter().find(|entry|
-            entry.process_id == process_id && entry.pool == pool_kind
-        ) {
-            let next = self.process_pages(process_id, pool_kind)
-                .checked_add(page_count).ok_or(PhysicalMemoryError::ArithmeticOverflow)?;
-            if next > limit.maximum_pages {
+        let process_key = (process_id, pool_kind);
+        let current_process_pages = self.process_usage.get(&process_key).copied().unwrap_or(0);
+        let next_process_pages = current_process_pages.checked_add(page_count)
+            .ok_or(PhysicalMemoryError::ArithmeticOverflow)?;
+        if let Some(limit) = self.process_limits.get(&process_key) {
+            if next_process_pages > *limit {
                 return Err(PhysicalMemoryError::ProcessLimitExceeded);
             }
         }
@@ -340,13 +337,20 @@ impl HorizonPhysicalMemory {
             return Err(PhysicalMemoryError::InvalidState);
         }
 
-        // Reserve both ownership metadata and enough future free-range capacity
-        // before removing any pages. Releasing this allocation can then coalesce
-        // its range without an allocation in the retirement path.
+        // Complete all fallible metadata growth before mutating either the pool
+        // partition or the process's quota ledger. Per-page allocations are a
+        // hot path, so all ownership/quota lookups are hash-indexed rather than
+        // linear scans over every live guest page.
         self.allocations.try_reserve(1)
             .map_err(|_| PhysicalMemoryError::AllocationFailure)?;
+        if !self.process_usage.contains_key(&process_key) {
+            self.process_usage.try_reserve(1)
+                .map_err(|_| PhysicalMemoryError::AllocationFailure)?;
+        }
+        let future_range_capacity = self.allocations.len().checked_add(2)
+            .ok_or(PhysicalMemoryError::ArithmeticOverflow)?;
         let pool = &mut self.pools[pool_kind.index()];
-        pool.free_ranges.try_reserve(self.allocations.len() + 2)
+        pool.free_ranges.try_reserve(future_range_capacity)
             .map_err(|_| PhysicalMemoryError::AllocationFailure)?;
 
         let mut chosen = None;
@@ -402,7 +406,7 @@ impl HorizonPhysicalMemory {
         self.next_allocation_id = self.next_allocation_id.checked_add(1).unwrap_or(0);
         self.next_generation = self.next_generation.checked_add(1).unwrap_or(0);
         pool.allocated_pages = new_allocated_pages;
-        self.allocations.push(AllocationRecord {
+        self.allocations.insert(handle.id, AllocationRecord {
             handle,
             process_id,
             owner_live: true,
@@ -410,11 +414,25 @@ impl HorizonPhysicalMemory {
             device_refs: 0,
             gpu_refs: 0,
         });
+        self.process_usage.insert(process_key, next_process_pages);
         Ok(handle)
     }
 
-    fn record_index(&self, handle: PhysicalPageAllocation) -> Result<usize, PhysicalMemoryError> {
-        self.allocations.iter().position(|record| record.handle == handle)
+    fn checked_record(
+        &self,
+        handle: PhysicalPageAllocation,
+    ) -> Result<&AllocationRecord, PhysicalMemoryError> {
+        self.allocations.get(&handle.id)
+            .filter(|record| record.handle == handle)
+            .ok_or(PhysicalMemoryError::StaleAllocation)
+    }
+
+    fn checked_record_mut(
+        &mut self,
+        handle: PhysicalPageAllocation,
+    ) -> Result<&mut AllocationRecord, PhysicalMemoryError> {
+        self.allocations.get_mut(&handle.id)
+            .filter(|record| record.handle == handle)
             .ok_or(PhysicalMemoryError::StaleAllocation)
     }
 
@@ -423,8 +441,12 @@ impl HorizonPhysicalMemory {
         handle: PhysicalPageAllocation,
         kind: PhysicalReferenceKind,
     ) -> Result<(), PhysicalMemoryError> {
-        let index = self.record_index(handle)?;
-        let record = &mut self.allocations[index];
+        let record = self.checked_record_mut(handle)?;
+        // Once the process owner retires the allocation, only its already-held
+        // references may release. New mappings/submissions cannot resurrect it.
+        if !record.owner_live {
+            return Err(PhysicalMemoryError::InvalidState);
+        }
         let refs = match kind {
             PhysicalReferenceKind::CpuMapping => &mut record.cpu_refs,
             PhysicalReferenceKind::DeviceMapping => &mut record.device_refs,
@@ -439,14 +461,14 @@ impl HorizonPhysicalMemory {
         handle: PhysicalPageAllocation,
         kind: PhysicalReferenceKind,
     ) -> Result<(), PhysicalMemoryError> {
-        let index = self.record_index(handle)?;
+        let record = self.checked_record_mut(handle)?;
         let refs = match kind {
-            PhysicalReferenceKind::CpuMapping => &mut self.allocations[index].cpu_refs,
-            PhysicalReferenceKind::DeviceMapping => &mut self.allocations[index].device_refs,
-            PhysicalReferenceKind::GpuSubmission => &mut self.allocations[index].gpu_refs,
+            PhysicalReferenceKind::CpuMapping => &mut record.cpu_refs,
+            PhysicalReferenceKind::DeviceMapping => &mut record.device_refs,
+            PhysicalReferenceKind::GpuSubmission => &mut record.gpu_refs,
         };
         *refs = refs.checked_sub(1).ok_or(PhysicalMemoryError::ReferenceUnderflow)?;
-        self.reclaim_if_unowned(index);
+        self.reclaim_if_unowned(handle.id);
         Ok(())
     }
 
@@ -456,20 +478,32 @@ impl HorizonPhysicalMemory {
         &mut self,
         handle: PhysicalPageAllocation,
     ) -> Result<(), PhysicalMemoryError> {
-        let index = self.record_index(handle)?;
-        if !self.allocations[index].owner_live {
+        let record = self.checked_record_mut(handle)?;
+        if !record.owner_live {
             return Err(PhysicalMemoryError::InvalidState);
         }
-        self.allocations[index].owner_live = false;
-        self.reclaim_if_unowned(index);
+        record.owner_live = false;
+        self.reclaim_if_unowned(handle.id);
         Ok(())
     }
 
-    fn reclaim_if_unowned(&mut self, index: usize) {
-        if self.allocations[index].owner_live || self.allocations[index].reference_count() != 0 {
+    fn reclaim_if_unowned(&mut self, allocation_id: u64) {
+        let Some(record) = self.allocations.get(&allocation_id).copied() else {
+            return;
+        };
+        if record.owner_live || record.reference_count() != 0 {
             return;
         }
-        let record = self.allocations.remove(index);
+        self.allocations.remove(&allocation_id);
+
+        let process_key = (record.process_id, record.handle.pool);
+        if let Some(used_pages) = self.process_usage.get_mut(&process_key) {
+            *used_pages = used_pages.saturating_sub(record.handle.page_count);
+            if *used_pages == 0 {
+                self.process_usage.remove(&process_key);
+            }
+        }
+
         let pool = &mut self.pools[record.handle.pool.index()];
         let range = PhysicalPageRange {
             start_page: record.handle.start_page,
@@ -502,7 +536,7 @@ impl HorizonPhysicalMemory {
             total_pages: pool.total_pages,
             free_pages: pool.total_pages.saturating_sub(pool.allocated_pages),
             allocated_pages: pool.allocated_pages,
-            live_allocations: self.allocations.iter()
+            live_allocations: self.allocations.values()
                 .filter(|record| record.handle.pool == pool_kind).count(),
         }
     }
@@ -511,8 +545,7 @@ impl HorizonPhysicalMemory {
         &self,
         handle: PhysicalPageAllocation,
     ) -> Result<u64, PhysicalMemoryError> {
-        let index = self.record_index(handle)?;
-        Ok(self.allocations[index].reference_count())
+        Ok(self.checked_record(handle)?.reference_count())
     }
 }
 
@@ -575,6 +608,108 @@ mod tests {
         memory.release_reference(pages, PhysicalReferenceKind::DeviceMapping).expect("test setup must succeed");
         assert_eq!(memory.pool_stats(HorizonMemoryPool::Application).allocated_pages, 0);
         assert_eq!(memory.pool_stats(HorizonMemoryPool::Application).free_pages, 700);
+    }
+
+    #[test]
+    fn released_owner_cannot_acquire_new_mapping_or_submission_pins() {
+        let mut memory = manager();
+        let pages = memory.allocate(3, HorizonMemoryPool::Application, 8, 1)
+            .expect("allocate physical pages");
+        memory.retain(pages, PhysicalReferenceKind::GpuSubmission)
+            .expect("retain in-flight submission");
+        memory.release_owner(pages).expect("release process ownership");
+
+        assert_eq!(
+            memory.retain(pages, PhysicalReferenceKind::DeviceMapping),
+            Err(PhysicalMemoryError::InvalidState),
+        );
+        assert_eq!(
+            memory.allocation_reference_count(pages),
+            Ok(1),
+        );
+
+        memory.release_reference(pages, PhysicalReferenceKind::GpuSubmission)
+            .expect("retire in-flight submission");
+        assert_eq!(
+            memory.allocation_reference_count(pages),
+            Err(PhysicalMemoryError::StaleAllocation),
+        );
+        assert_eq!(
+            memory.pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            0,
+        );
+    }
+
+    #[test]
+    fn lowering_process_limit_below_live_usage_is_rejected() {
+        let mut memory = manager();
+        memory.set_process_limit(ProcessPoolLimit {
+            process_id: 8,
+            pool: HorizonMemoryPool::Application,
+            maximum_pages: 32,
+        }).expect("set initial process quota");
+        let pages = memory.allocate(8, HorizonMemoryPool::Application, 24, 1)
+            .expect("allocate within quota");
+        assert_eq!(
+            memory.set_process_limit(ProcessPoolLimit {
+                process_id: 8,
+                pool: HorizonMemoryPool::Application,
+                maximum_pages: 16,
+            }),
+            Err(PhysicalMemoryError::ProcessLimitExceeded),
+        );
+        assert_eq!(
+            memory.allocate(8, HorizonMemoryPool::Application, 9, 1),
+            Err(PhysicalMemoryError::ProcessLimitExceeded),
+        );
+        memory.release_owner(pages).expect("release pages");
+        memory.set_process_limit(ProcessPoolLimit {
+            process_id: 8,
+            pool: HorizonMemoryPool::Application,
+            maximum_pages: 16,
+        }).expect("lower quota after usage is released");
+    }
+
+    #[test]
+    fn per_page_allocation_and_reclamation_keep_process_usage_exact() {
+        let mut memory = manager();
+        memory.set_process_limit(ProcessPoolLimit {
+            process_id: 21,
+            pool: HorizonMemoryPool::Application,
+            maximum_pages: 700,
+        }).expect("set process quota");
+
+        let mut pages = Vec::new();
+        pages.try_reserve_exact(512).expect("reserve test handles");
+        for _ in 0..512 {
+            pages.push(memory.allocate(21, HorizonMemoryPool::Application, 1, 1)
+                .expect("allocate one guest page"));
+        }
+        assert_eq!(
+            memory.allocate(21, HorizonMemoryPool::Application, 189, 1),
+            Ok(PhysicalPageAllocation {
+                id: 513,
+                generation: 513,
+                pool: HorizonMemoryPool::Application,
+                start_page: 512,
+                page_count: 189,
+            }),
+        );
+        for handle in pages {
+            memory.release_owner(handle).expect("release page");
+        }
+        let final_run = PhysicalPageAllocation {
+            id: 513,
+            generation: 513,
+            pool: HorizonMemoryPool::Application,
+            start_page: 512,
+            page_count: 189,
+        };
+        memory.release_owner(final_run).expect("release final run");
+        assert_eq!(
+            memory.pool_stats(HorizonMemoryPool::Application).allocated_pages,
+            0,
+        );
     }
 
     #[test]
