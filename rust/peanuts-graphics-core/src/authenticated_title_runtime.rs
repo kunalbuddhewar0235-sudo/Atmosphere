@@ -11,7 +11,8 @@
 //! arbitrary NSO bytes. Those values cannot bypass typed verification gates.
 
 use crate::cnmt_catalog::{
-    reconcile_verified_cnmt_with_pfs0, CatalogValidationError, VerifiedPackageCatalog,
+    reconcile_verified_cnmt_with_pfs0_with_memory_pools, CatalogValidationError,
+    VerifiedPackageCatalog,
 };
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
@@ -326,7 +327,11 @@ impl AuthenticatedTitleRuntime {
         // Reconcile every CNMT row against the immutable outer PFS0 metadata
         // before opening the selected program NCA.
         let catalog: VerifiedPackageCatalog =
-            reconcile_verified_cnmt_with_pfs0(package, cnmt)?;
+            reconcile_verified_cnmt_with_pfs0_with_memory_pools(
+                package,
+                cnmt,
+                &memory_pools,
+            )?;
 
         let memory = GuestMemory::new_with_pools(
             memory_pools.plan().application_gameplay_bytes,
