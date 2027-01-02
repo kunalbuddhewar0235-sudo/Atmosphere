@@ -170,10 +170,10 @@ fn checked_layout(bytes: &[u8]) -> Result<(Layout, CnmtSummaryFfi), i32> {
     ))
 }
 
-/// Conservative System-pool reservation for the two owned CNMT record vectors.
-/// The validated record counts bound their requested capacities; the 2x factor
-/// covers allocator capacity slack, with fixed space for the parsed summary and
-/// the retained VerifiedCnmt/Arc bookkeeping.
+/// Conservative System-pool reservation for the owned CNMT record vectors and
+/// retained verification metadata. The 2x factor covers allocator capacity
+/// slack; fixed overhead accounts for digest evidence, the type-specific
+/// extended-header summary, and VerifiedCnmt/Arc bookkeeping.
 pub(crate) fn parsed_cnmt_memory_reservation_bytes(bytes: &[u8]) -> Result<u64, i32> {
     let (layout, _) = checked_layout(bytes)?;
     let content_bytes = u64::try_from(layout.content_count)
@@ -184,12 +184,17 @@ pub(crate) fn parsed_cnmt_memory_reservation_bytes(bytes: &[u8]) -> Result<u64, 
         .ok()
         .and_then(|count| count.checked_mul(core::mem::size_of::<CnmtContentMetaRecordFfi>() as u64))
         .ok_or(CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS)?;
+    let fixed_metadata_bytes = core::mem::size_of::<ParsedCnmt>()
+        .checked_add(core::mem::size_of::<crate::cnmt_digest::CnmtDigestReport>())
+        .and_then(|bytes| bytes.checked_add(
+            core::mem::size_of::<crate::cnmt_extended_header::CnmtExtendedMetadataSummaryFfi>()
+        ))
+        .and_then(|bytes| bytes.checked_add(128))
+        .ok_or(CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS)? as u64;
     content_bytes
         .checked_add(meta_bytes)
         .and_then(|bytes| bytes.checked_mul(2))
-        .and_then(|bytes| bytes.checked_add(
-            (core::mem::size_of::<ParsedCnmt>() + 128) as u64
-        ))
+        .and_then(|bytes| bytes.checked_add(fixed_metadata_bytes))
         .ok_or(CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS)
 }
 
@@ -405,6 +410,17 @@ mod tests {
         bytes[meta_offset + 0x0c] = 0x81;
         bytes[meta_offset + 0x0d] = 2;
         bytes
+    }
+
+    #[test]
+    fn reservation_includes_digest_and_extended_header_metadata() {
+        let bytes = vec![0u8; CNMT_HEADER_SIZE + CNMT_DIGEST_SIZE];
+        let actual = parsed_cnmt_memory_reservation_bytes(&bytes).unwrap();
+        let expected = core::mem::size_of::<ParsedCnmt>()
+            + core::mem::size_of::<crate::cnmt_digest::CnmtDigestReport>()
+            + core::mem::size_of::<crate::cnmt_extended_header::CnmtExtendedMetadataSummaryFfi>()
+            + 128;
+        assert_eq!(actual, expected as u64);
     }
 
     #[test]

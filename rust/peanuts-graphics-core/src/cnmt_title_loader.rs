@@ -385,11 +385,25 @@ fn load_verified_cnmt_from_pfs0_archive(
     })
 }
 
+const MAX_DIAGNOSTIC_ENTRY_NAME_BYTES: usize = 96;
+
 fn try_copy_diagnostic_name(name: &str) -> Result<String, VerifiedCnmtLoadError> {
+    let suffix = if name.len() > MAX_DIAGNOSTIC_ENTRY_NAME_BYTES {
+        "..."
+    } else {
+        ""
+    };
+    let maximum_prefix = MAX_DIAGNOSTIC_ENTRY_NAME_BYTES - suffix.len();
+    let mut prefix_len = name.len().min(maximum_prefix);
+    while !name.is_char_boundary(prefix_len) {
+        prefix_len -= 1;
+    }
+
     let mut copy = String::new();
-    copy.try_reserve_exact(name.len())
+    copy.try_reserve_exact(prefix_len + suffix.len())
         .map_err(|_| VerifiedCnmtLoadError::AllocationFailure)?;
-    copy.push_str(name);
+    copy.push_str(&name[..prefix_len]);
+    copy.push_str(suffix);
     Ok(copy)
 }
 
@@ -620,6 +634,16 @@ mod tests {
         assert_eq!(parsed.content_records[0].content_id[15], 0xaf);
         assert_eq!(parsed.content_records[0].size, 0x01_2345_6789);
         assert_eq!(parsed.content_meta_records.len(), 0);
+    }
+
+    #[test]
+    fn diagnostic_entry_name_copy_is_bounded_and_utf8_safe() {
+        let name = "é".repeat(4096);
+        let copied = try_copy_diagnostic_name(&name).unwrap();
+        assert!(copied.len() <= MAX_DIAGNOSTIC_ENTRY_NAME_BYTES);
+        assert!(copied.is_char_boundary(copied.len()));
+        assert!(copied.ends_with("..."));
+        assert_eq!(try_copy_diagnostic_name("title.cnmt").unwrap(), "title.cnmt");
     }
 
     #[test]
