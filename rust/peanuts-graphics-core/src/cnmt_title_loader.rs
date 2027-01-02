@@ -595,13 +595,19 @@ mod tests {
         let pools = GuestMemoryPools::try_new(plan).unwrap();
         let filler = pools.reserve_system_core(SYSTEM_CORE_DISCIPLINE_BYTES).unwrap();
 
+        let load_result = load_verified_cnmt_from_nca_pfs0_with_memory_pools(
+            &verified,
+            CNMT_ENTRY_NAME,
+            &pools,
+        );
+        // The first pool-aware allocation is the inner PFS0 parser workspace.
+        // Its exhaustion is wrapped as Pfs0(MemoryPool(...)); if that stage
+        // fits, the CNMT input/retained-record reservations report directly.
         assert!(matches!(
-            load_verified_cnmt_from_nca_pfs0_with_memory_pools(
-                &verified,
-                CNMT_ENTRY_NAME,
-                &pools,
-            ),
-            Err(VerifiedCnmtLoadError::MemoryPool(
+            load_result,
+            Err(VerifiedCnmtLoadError::Pfs0(Pfs0Error::MemoryPool(
+                GuestMemoryPoolError::PoolExhausted,
+            ))) | Err(VerifiedCnmtLoadError::MemoryPool(
                 GuestMemoryPoolError::PoolExhausted,
             )),
         ));
