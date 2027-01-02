@@ -2,6 +2,9 @@ name: Rust 1.101.0 — Rust-only validation
 
 on:
   pull_request:
+  push:
+    branches:
+      - android/title-session-launcher-ci
   workflow_dispatch:
 
 permissions:
