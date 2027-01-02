@@ -473,14 +473,14 @@ mod tests {
         assert_eq!(nca_key_area_master_key_revision(31), Some(30));
         assert_eq!(nca_key_area_master_key_revision(32), None);
 
-        let input = b"key_area_key_application_07 = 000102030405060708090a0b0c0d0e0f\\nkey_area_key_application_08 = 101112131415161718191a1b1c1d1e1f\\n";
+        let input = b"key_area_key_application_07 = 000102030405060708090a0b0c0d0e0f\nkey_area_key_application_08 = 101112131415161718191a1b1c1d1e1f\n";
         let selected = parse_key_area_key(input, 0, 8).unwrap();
         let expected: [u8; KEY_AREA_KEY_BYTES] =
             core::array::from_fn(|index| index as u8);
         assert_eq!(selected, expected);
 
         // Generations zero and one share the original master-key revision.
-        let legacy = b"key_area_key_application_00 = 101112131415161718191a1b1c1d1e1f\\n";
+        let legacy = b"key_area_key_application_00 = 101112131415161718191a1b1c1d1e1f\n";
         let legacy_expected: [u8; KEY_AREA_KEY_BYTES] =
             core::array::from_fn(|index| 0x10 + index as u8);
         assert_eq!(parse_key_area_key(legacy, 0, 0).unwrap(), legacy_expected);
