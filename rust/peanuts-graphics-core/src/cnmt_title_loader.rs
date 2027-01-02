@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use crate::{
     cnmt::{
-        parse_cnmt, CnmtContentMetaRecordFfi, CnmtContentRecordFfi, CnmtSummaryFfi,
-        ParsedCnmt, CNMT_MAXIMUM_FILE_SIZE,
+        parse_cnmt, parsed_cnmt_memory_reservation_bytes, CnmtContentMetaRecordFfi,
+        CnmtContentRecordFfi, CnmtSummaryFfi, ParsedCnmt, CNMT_MAXIMUM_FILE_SIZE,
     },
     cnmt_digest::verify_cnmt_digest,
     nca_fs_header::NcaVerifiedDataSource,
@@ -199,26 +199,20 @@ fn load_verified_cnmt_from_pfs0_archive(
     }
 
     verify_cnmt_digest(&bytes).map_err(VerifiedCnmtLoadError::Digest)?;
-    let mut parsed: ParsedCnmt = parse_cnmt(&bytes).map_err(VerifiedCnmtLoadError::Parse)?;
-    parsed.summary.trailing_digest_verified = 1;
-    drop(bytes);
-    drop(_input_reservation);
-
-    let retained_bytes = core::mem::size_of::<VerifiedCnmt>()
-        .checked_add(parsed.content_records.capacity().checked_mul(
-            core::mem::size_of::<CnmtContentRecordFfi>(),
-        ).ok_or(VerifiedCnmtLoadError::AllocationFailure)?)
-        .and_then(|total| total.checked_add(
-            parsed.content_meta_records.capacity()
-                .checked_mul(core::mem::size_of::<CnmtContentMetaRecordFfi>())?
-        ))
-        .and_then(|total| u64::try_from(total).ok())
-        .ok_or(VerifiedCnmtLoadError::AllocationFailure)?;
+    // Admit the parsed record vectors before parse_cnmt performs either
+    // try_reserve_exact allocation. Keep this lease with VerifiedCnmt.
+    let retained_bytes = parsed_cnmt_memory_reservation_bytes(&bytes)
+        .map_err(VerifiedCnmtLoadError::Parse)?;
     let memory_reservation = memory_pools
         .map(|pools| pools.reserve_system_temporary(retained_bytes.max(1)))
         .transpose()
         .map_err(VerifiedCnmtLoadError::MemoryPool)?
         .map(Arc::new);
+
+    let mut parsed: ParsedCnmt = parse_cnmt(&bytes).map_err(VerifiedCnmtLoadError::Parse)?;
+    parsed.summary.trailing_digest_verified = 1;
+    drop(bytes);
+    drop(_input_reservation);
 
     Ok(VerifiedCnmt {
         summary: parsed.summary,
