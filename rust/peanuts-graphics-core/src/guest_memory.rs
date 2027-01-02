@@ -561,6 +561,7 @@ impl GuestMemory {
                 HorizonMemoryPool::Application,
                 HorizonMemoryPool::Applet,
                 HorizonMemoryPool::System,
+                HorizonMemoryPool::NonSecureSystem,
             ] {
                 let maximum_pages = physical.pool_stats(pool).total_pages;
                 if maximum_pages == 0 {
