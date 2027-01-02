@@ -99,7 +99,8 @@ impl<'a> PlainNcaSectionSource<'a> {
         if !source.is_stable() {
             return Err(NcaFilesystemOpenError::SourceChanged);
         }
-        if fs_info.start_sector == 0 || fs_info.end_sector <= fs_info.start_sector {
+        if u64::from(fs_info.start_sector) * 0x200 < NCA_HEADER_REGION_SIZE as u64
+            || fs_info.end_sector <= fs_info.start_sector {
             return Err(NcaFilesystemOpenError::SectionRangeInvalid);
         }
 
