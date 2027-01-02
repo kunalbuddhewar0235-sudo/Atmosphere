@@ -241,10 +241,6 @@ fn constant_time_equal(lhs: &[u8; HASH_SIZE], rhs: &[u8]) -> bool {
     difference == 0
 }
 
-fn hash(bytes: &[u8]) -> [u8; HASH_SIZE] {
-    crate::sha256::digest(bytes)
-}
-
 fn verify_inner_with_reader<F>(
     header: &[u8],
     fs_info: NcaFileSystemInfoFfi,
@@ -1149,7 +1145,7 @@ mod tests {
         ).unwrap();
         let pools = GuestMemoryPools::try_new(plan).unwrap();
         let scratch_bytes = (core::cmp::min(layout.hash_size, 64 * 1024) as usize
-            + layout.block_size + 128) as u64;
+            + 64 * 1024 + 128) as u64;
         let filler_bytes = SYSTEM_CORE_DISCIPLINE_BYTES - scratch_bytes + 1;
         let filler = pools.reserve_system_core(filler_bytes).unwrap();
 
