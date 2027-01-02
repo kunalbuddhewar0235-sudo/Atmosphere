@@ -1034,6 +1034,7 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
     output: *mut PeanutsTitleSessionCreateReport,
     plan_output: *mut PeanutsGuestMemoryBudgetReport,
 ) -> i32 {
+    set_last_title_session_load_error(None);
     if owned_fd < 0 {
         if let Some(output) = unsafe { output.as_mut() } {
             write_create_report(output, TITLE_SESSION_INVALID_FD);
@@ -1075,6 +1076,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
         *plan_output = plan;
     }
     if plan_status != TITLE_SESSION_OK {
+        set_last_title_session_load_error(Some(format!(
+            "GUEST_MEMORY_PLAN_REJECTED: status={plan_status}; total={total_memory_bytes}; available={available_memory_bytes}; threshold={memory_threshold_bytes}; low_memory={low_memory}; low_ram_device={low_ram_device}"
+        )));
         unsafe { drop(File::from_raw_fd(owned_fd)); }
         unsafe { write_create_report(&mut *output, plan_status); }
         return plan_status;
@@ -1161,6 +1165,27 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         }
     };
 
+    // Reject an already-active runtime before opening/parsing another package.
+    // The creation reservation prevents a competing creator from inserting a
+    // new session between this check and the final registry insertion.
+    let has_active_session = match registry().lock() {
+        Ok(sessions) => !sessions.is_empty(),
+        Err(_) => {
+            set_last_title_session_load_error(Some(
+                "TITLE_SESSION_REGISTRY_POISONED_BEFORE_LOAD".to_owned(),
+            ));
+            output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    if has_active_session {
+        set_last_title_session_load_error(Some(
+            "TITLE_SESSION_ALREADY_ACTIVE; STOP IT BEFORE LOADING ANOTHER".to_owned(),
+        ));
+        output_ref.status = TITLE_SESSION_ALREADY_ACTIVE;
+        return TITLE_SESSION_ALREADY_ACTIVE;
+    }
+
     let prod_key_bytes = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_size) };
     let title_key_bytes = if title_keys_size == 0 {
         None
@@ -1224,6 +1249,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         Err(_) => {
             let mut runtime = runtime;
             let _ = runtime.stop_and_release();
+            set_last_title_session_load_error(Some(
+                "TITLE_SESSION_SECURE_ENTROPY_UNAVAILABLE".to_owned(),
+            ));
             output_ref.status = TITLE_SESSION_ENTROPY_UNAVAILABLE;
             return TITLE_SESSION_ENTROPY_UNAVAILABLE;
         }
@@ -1234,6 +1262,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         None => {
             let mut runtime = runtime;
             let _ = runtime.stop_and_release();
+            set_last_title_session_load_error(Some(
+                "TITLE_SESSION_HANDLE_SPACE_EXHAUSTED".to_owned(),
+            ));
             output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
             return TITLE_SESSION_HANDLE_EXHAUSTED;
         }
@@ -1244,6 +1275,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         Err(_) => {
             let mut runtime = runtime;
             let _ = runtime.stop_and_release();
+            set_last_title_session_load_error(Some(
+                "TITLE_SESSION_REGISTRY_POISONED_DURING_PUBLISH".to_owned(),
+            ));
             output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
             return TITLE_SESSION_REGISTRY_POISONED;
         }
@@ -2065,6 +2099,26 @@ mod tests {
         assert_eq!(snapshot.backing_budget_limit_bytes, plan.host_constrained_budget_bytes);
         assert!(snapshot.total_used_bytes <= snapshot.backing_budget_limit_bytes);
         assert_eq!(active_title_session_handle(), Some(handle));
+
+        let (second_path, second_fd) = create_temporary_file(b"not a package");
+        let keys = [b'k'];
+        let mut second_report = PeanutsTitleSessionCreateReport::default();
+        let second_status = unsafe {
+            peanuts_title_session_create_from_pfs0_owned_fd(
+                second_fd,
+                keys.as_ptr(),
+                keys.len(),
+                core::ptr::null(),
+                0,
+                0,
+                &mut second_report,
+            )
+        };
+        assert_eq!(second_status, TITLE_SESSION_ALREADY_ACTIVE);
+        assert_eq!(second_report.status, TITLE_SESSION_ALREADY_ACTIVE);
+        assert!(take_last_title_session_load_error()
+            .is_some_and(|detail| detail.contains("TITLE_SESSION_ALREADY_ACTIVE")));
+        std::fs::remove_file(second_path).unwrap();
 
         assert_eq!(unsafe { peanuts_title_session_stop_and_release(handle) }, TITLE_SESSION_OK);
         assert_eq!(active_title_session_handle(), None);
