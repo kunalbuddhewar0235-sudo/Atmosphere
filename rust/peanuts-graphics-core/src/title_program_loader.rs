@@ -217,7 +217,7 @@ fn ticket_certificate_stems_match(ticket_name: &str, certificate_name: &str) -> 
 /// NCA header. File names are not treated as key identity. All ticket and
 /// certificate bytes are bounded and charged to the title's System pool.
 fn read_matching_embedded_ticket(
-    package: &Pfs0Archive<'_>,
+    ticket_packages: &[&Pfs0Archive<'_>],
     program_nca: &CnmtHashMatchedNcaEntry<'_>,
     prod_keys_contents: &[u8],
     memory_pools: &GuestMemoryPools,
@@ -228,47 +228,73 @@ fn read_matching_embedded_ticket(
         return Ok(None);
     }
 
+    // The selected Program NCA may live in the update NSP while the matching
+    // ticket/certificate pair remains in the base NSP. Search the explicitly
+    // supplied package sources, but never mix a ticket with another package's
+    // certificate chain.
     let mut selected_ticket: Option<(
-        &crate::package::pfs0::Pfs0Entry,
+        usize,
+        usize,
         Vec<u8>,
         PoolReservation,
         String,
         String,
     )> = None;
-    for entry in package.entries() {
-        if !has_package_extension(&entry.name, "tik") {
-            continue;
-        }
-        if entry.size == 0 || entry.size > MAXIMUM_TICKET_FILE_SIZE as u64 {
-            return Err(EmbeddedTicketLoadError::TicketTooLarge);
-        }
-
-        let reservation = memory_pools
-            .reserve_system_temporary(entry.size)
-            .map_err(EmbeddedTicketLoadError::MemoryPool)?;
-        let bytes = package
-            .read_entry(&entry.name, MAXIMUM_TICKET_FILE_SIZE as u64)
-            .map_err(EmbeddedTicketLoadError::Pfs0)?;
-        let parsed = parse_ticket(&bytes).map_err(EmbeddedTicketLoadError::TicketParse)?;
-        if parsed.rights_id() == &nca_header.rights_id {
-            if selected_ticket.is_some() {
-                return Err(EmbeddedTicketLoadError::MultipleMatchingTickets);
+    for (package_index, ticket_package) in ticket_packages.iter().enumerate() {
+        for (entry_index, entry) in ticket_package.entries().iter().enumerate() {
+            if !has_package_extension(&entry.name, "tik") {
+                continue;
             }
-            let rights_id_hex = format_rights_id_hex(parsed.rights_id());
-            let ticket_issuer = ticket_issuer_for_diagnostics(parsed.issuer());
-            selected_ticket = Some((entry, bytes, reservation, rights_id_hex, ticket_issuer));
+            if entry.size == 0 || entry.size > MAXIMUM_TICKET_FILE_SIZE as u64 {
+                return Err(EmbeddedTicketLoadError::TicketTooLarge);
+            }
+
+            let reservation = memory_pools
+                .reserve_system_temporary(entry.size)
+                .map_err(EmbeddedTicketLoadError::MemoryPool)?;
+            let bytes = ticket_package
+                .read_entry(&entry.name, MAXIMUM_TICKET_FILE_SIZE as u64)
+                .map_err(EmbeddedTicketLoadError::Pfs0)?;
+            let parsed = parse_ticket(&bytes).map_err(EmbeddedTicketLoadError::TicketParse)?;
+            if parsed.rights_id() == &nca_header.rights_id {
+                if selected_ticket.is_some() {
+                    return Err(EmbeddedTicketLoadError::MultipleMatchingTickets);
+                }
+                let rights_id_hex = format_rights_id_hex(parsed.rights_id());
+                let ticket_issuer = ticket_issuer_for_diagnostics(parsed.issuer());
+                selected_ticket = Some((
+                    package_index,
+                    entry_index,
+                    bytes,
+                    reservation,
+                    rights_id_hex,
+                    ticket_issuer,
+                ));
+            }
         }
     }
 
-    let Some((ticket_entry, ticket, ticket_reservation, rights_id_hex, ticket_issuer)) = selected_ticket else {
+    let Some((
+        package_index,
+        ticket_entry_index,
+        ticket,
+        ticket_reservation,
+        rights_id_hex,
+        ticket_issuer,
+    )) = selected_ticket else {
         return Ok(None);
     };
+    let ticket_package = ticket_packages
+        .get(package_index)
+        .copied()
+        .ok_or(EmbeddedTicketLoadError::Pfs0(Pfs0Error::EntryNotFound))?;
+    let ticket_entry = ticket_package
+        .entries()
+        .get(ticket_entry_index)
+        .ok_or(EmbeddedTicketLoadError::Pfs0(Pfs0Error::EntryNotFound))?;
 
-    // A multi-title NSP can contain several independent ticket/certificate
-    // pairs. Select only the .cert paired with the Rights-ID-matched .tik;
-    // do not reject the entire package merely because other titles have certs.
     let mut certificate_entry = None;
-    for entry in package.entries() {
+    for entry in ticket_package.entries() {
         if ticket_certificate_stems_match(&ticket_entry.name, &entry.name) {
             if certificate_entry.is_some() {
                 return Err(EmbeddedTicketLoadError::MultipleCertificates);
@@ -286,7 +312,7 @@ fn read_matching_embedded_ticket(
     let certificate_reservation = memory_pools
         .reserve_system_temporary(certificate_entry.size)
         .map_err(EmbeddedTicketLoadError::MemoryPool)?;
-    let certificate_chain = package
+    let certificate_chain = ticket_package
         .read_entry(
             &certificate_entry.name,
             MAXIMUM_CERTIFICATE_CHAIN_BYTES as u64,
@@ -551,6 +577,7 @@ pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title(
 ) -> Result<LoadedAuthenticatedProgramNso, AuthenticatedProgramNsoLoadError> {
     load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
         package,
+        &[package],
         cnmt,
         catalog,
         prod_keys_contents,
@@ -581,6 +608,43 @@ pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title_with_me
 ) -> Result<LoadedAuthenticatedProgramNso, AuthenticatedProgramNsoLoadError> {
     load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
         package,
+        &[package],
+        cnmt,
+        catalog,
+        prod_keys_contents,
+        title_keys_contents,
+        program_id_offset,
+        filesystem_index,
+        npdm_entry_name,
+        nso_entry_name,
+        memory,
+        module_base,
+        Some(memory_pools),
+    )
+}
+
+/// Pool-aware authenticated Program loader which may search ticket/certificate
+/// pairs in the base and update NSPs while loading the selected Program NCA
+/// from exactly one package. Rights ID and same-package ticket/cert pairing
+/// remain mandatory.
+pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools_and_ticket_packages(
+    package: &Pfs0Archive<'_>,
+    ticket_packages: &[&Pfs0Archive<'_>],
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    program_id_offset: u8,
+    filesystem_index: usize,
+    npdm_entry_name: &str,
+    nso_entry_name: &str,
+    memory: &mut GuestMemory,
+    module_base: u64,
+    memory_pools: &GuestMemoryPools,
+) -> Result<LoadedAuthenticatedProgramNso, AuthenticatedProgramNsoLoadError> {
+    load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
+        package,
+        ticket_packages,
         cnmt,
         catalog,
         prod_keys_contents,
@@ -597,6 +661,7 @@ pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title_with_me
 
 fn load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
     package: &Pfs0Archive<'_>,
+    ticket_packages: &[&Pfs0Archive<'_>],
     cnmt: &VerifiedCnmt,
     catalog: &VerifiedPackageCatalog,
     prod_keys_contents: &[u8],
@@ -724,7 +789,7 @@ fn load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
                 return Err(AuthenticatedProgramNsoLoadError::NcaFilesystem(error));
             };
             let material = match read_matching_embedded_ticket(
-                package,
+                ticket_packages,
                 &matched,
                 prod_keys_contents,
                 pools,
