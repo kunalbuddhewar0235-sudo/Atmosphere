@@ -693,19 +693,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_hash_block_geometry_outside_verifier_limits() {
+    fn matches_atmosphere_power_of_two_hash_block_validation() {
         let mut header = pfs0_header();
         header[0x28..0x2c].copy_from_slice(&31u32.to_le_bytes());
         assert_eq!(
             parse_nca_fs_header(&header).unwrap().validate_contiguous_hashed_pfs0(),
             Err(NcaFsHeaderError::UnsupportedPfs0Layout)
         );
-        header = pfs0_header();
-        header[0x28..0x2c].copy_from_slice(&(2 * 1024 * 1024u32).to_le_bytes());
-        assert_eq!(
-            parse_nca_fs_header(&header).unwrap().validate_contiguous_hashed_pfs0(),
-            Err(NcaFsHeaderError::UnsupportedPfs0Layout)
-        );
+
+        // Atmosphère accepts any nonzero power-of-two block size. The NCA
+        // verifier now streams oversized blocks instead of allocating them.
+        for block_size in [16u32, 2 * 1024 * 1024] {
+            header = pfs0_header();
+            header[0x28..0x2c].copy_from_slice(&block_size.to_le_bytes());
+            assert_eq!(
+                parse_nca_fs_header(&header).unwrap().validate_contiguous_hashed_pfs0(),
+                Ok(()),
+            );
+        }
     }
 
     #[test]
