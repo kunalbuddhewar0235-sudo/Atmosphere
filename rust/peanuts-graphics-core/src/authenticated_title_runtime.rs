@@ -62,6 +62,13 @@ use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
 use crate::metadata_nca_loader::{
     discover_verified_cnmt_from_pfs0_package_with_memory_pools, MetadataNcaDiscoveryError,
 };
+use crate::patch_metadata_discovery::{
+    discover_verified_patch_cnmts_from_pfs0_package_with_memory_pools,
+    PatchMetadataDiscoveryError,
+};
+use crate::title_content_resolver::{
+    resolve_verified_title_content, TitleContentResolveError,
+};
 use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES};
 use crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
@@ -83,6 +90,9 @@ pub enum AuthenticatedTitleRuntimeError {
     MemoryPools(GuestMemoryPoolError),
     Catalog(CatalogValidationError),
     MetadataNcaDiscovery(MetadataNcaDiscoveryError),
+    PatchMetadataDiscovery(PatchMetadataDiscoveryError),
+    TitleContentResolve(TitleContentResolveError),
+    UpdateDoesNotMatchBaseApplication,
     Pfs0(Pfs0Error),
     Process(GuestProcessCoordinatorError),
     ThreadPolicy(AuthenticatedGuestThreadPolicyError),
@@ -276,6 +286,91 @@ impl AuthenticatedTitleRuntime {
         Self::load_from_verified_package_with_memory_pools(
             &package,
             &cnmt,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+            memory_pools,
+        )
+    }
+
+    /// Load a base NSP and an optional separate update NSP. Both packages
+    /// retain independent PFS0 catalogs and every Meta NCA is authenticated
+    /// before the Patch CNMT is associated with the base Application CNMT.
+    ///
+    /// The selected Program record comes from the matching Patch CNMT when
+    /// present, otherwise from the base Application CNMT. The selected Program
+    /// NCA is always hash-checked against its owning CNMT and then passes the
+    /// normal Sign1, section-integrity, NPDM ACID and Sign2 gates.
+    ///
+    /// This is deliberately a Program/ExeFS update path only. It does not
+    /// compose Patch RomFS/Data content or apply BKTR bucket/relocation trees,
+    /// so it must not be described as complete update/DLC support.
+    pub fn load_from_base_and_update_pfs0_sources(
+        base_source: &dyn ReadAt,
+        update_source: Option<&dyn ReadAt>,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        let Some(update_source) = update_source else {
+            return Self::load_from_pfs0_source(
+                base_source,
+                prod_keys_contents,
+                title_keys_contents,
+                config,
+            );
+        };
+
+        config.validate()?;
+        let pool_plan = GuestMemoryPoolPlan::calculate(
+            config.guest_memory_budget_bytes,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        )?;
+        let memory_pools = GuestMemoryPools::try_new(pool_plan)?;
+
+        let application = discover_verified_cnmt_from_pfs0_package_with_memory_pools(
+            base_source,
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+            &memory_pools,
+        )
+        .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+        let base_package = Pfs0Archive::parse_with_memory_pools(base_source, &memory_pools)
+            .map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+        let update_package = Pfs0Archive::parse_with_memory_pools(update_source, &memory_pools)
+            .map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+        let patch_set = discover_verified_patch_cnmts_from_pfs0_package_with_memory_pools(
+            update_source,
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+            &memory_pools,
+        )
+        .map_err(AuthenticatedTitleRuntimeError::PatchMetadataDiscovery)?;
+
+        let resolved = resolve_verified_title_content(&application, patch_set.candidates())
+            .map_err(AuthenticatedTitleRuntimeError::TitleContentResolve)?;
+        if resolved.patch().is_none() {
+            return Err(AuthenticatedTitleRuntimeError::UpdateDoesNotMatchBaseApplication);
+        }
+
+        let (selected_cnmt, selected_source) = resolved
+            .program_metadata_for_id_offset(config.program_id_offset)
+            .map_err(AuthenticatedTitleRuntimeError::TitleContentResolve)?;
+        let selected_package = match selected_source {
+            crate::title_content_resolver::ProgramMetadataSource::BaseApplication => {
+                &base_package
+            }
+            crate::title_content_resolver::ProgramMetadataSource::Patch => &update_package,
+        };
+
+        // Keep the base package, update package and patch metadata set alive
+        // through authentication and mapping. Their own System-pool leases
+        // unwind automatically after loading or any error.
+        Self::load_from_verified_package_with_memory_pools(
+            selected_package,
+            selected_cnmt,
             prod_keys_contents,
             title_keys_contents,
             config,
