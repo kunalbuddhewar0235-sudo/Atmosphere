@@ -861,7 +861,8 @@ mod tests {
         let certificate_body_offset = TicketSignatureType::Rsa4096Sha256.envelope_size();
         chain_bytes[certificate_body_offset + CERTIFICATE_PUBLIC_KEY_OFFSET] ^= 0x01;
         let chain = parse_certificate_chain(&chain_bytes).unwrap();
-        let parsed_ticket = crate::ticket::parse_ticket(&signed_ticket()).unwrap();
+        let ticket_bytes = signed_ticket();
+        let parsed_ticket = crate::ticket::parse_ticket(&ticket_bytes).unwrap();
 
         assert_eq!(
             authenticate_ticket(parsed_ticket, &chain, &root).err(),
