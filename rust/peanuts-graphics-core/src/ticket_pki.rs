@@ -7,7 +7,11 @@
 //! until a Rust ECDSA verifier exists.
 
 use crate::{
-    es_rsa::{verify_rsa_pkcs1_sha1, verify_rsa_pkcs1_sha256},
+    es_rsa::{
+        verify_rsa_pkcs1_sha1, verify_rsa_pkcs1_sha1_detailed,
+        verify_rsa_pkcs1_sha256, verify_rsa_pkcs1_sha256_detailed,
+        RsaVerificationError,
+    },
     ticket::{ParsedTicket, TicketSignatureType},
 };
 
@@ -232,6 +236,16 @@ pub enum TicketPkiError {
     UnsupportedEcdsaSignature,
     /// The ticket body failed RSA verification with its resolved signer key.
     TicketSignatureVerificationFailed,
+    /// Detailed, non-secret ticket RSA failure context for device diagnostics.
+    TicketSignatureVerificationFailedDetailed {
+        stage: RsaVerificationError,
+        signature_type: u32,
+        signature_len: usize,
+        signer_modulus_len: usize,
+        signed_body_offset: usize,
+        signed_body_len: usize,
+        section_header_offset: u32,
+    },
     /// A certificate's signed body failed RSA verification with its resolved issuer key.
     CertificateSignatureVerificationFailed { certificate_id: u32 },
     /// Internal low-level mismatch, mapped to the ticket or certificate context by callers.
@@ -511,13 +525,30 @@ fn verify_ticket_signature(
     if modulus.len() != expected_size {
         return Err(TicketPkiError::UnsupportedSignatureType(ticket.signature_type().raw_value()));
     }
-    verify_es_signature(ticket.signature_type(), ticket.signature(), modulus, ticket.signed_ticket_body())
-        .map_err(|error| match error {
-            TicketPkiError::SignatureVerificationFailed => {
-                TicketPkiError::TicketSignatureVerificationFailed
-            }
-            other => other,
-        })
+
+    let verification = match ticket.signature_type() {
+        TicketSignatureType::Rsa2048Sha1 | TicketSignatureType::Rsa4096Sha1 => {
+            verify_rsa_pkcs1_sha1_detailed(ticket.signature(), modulus, ticket.signed_ticket_body())
+        }
+        TicketSignatureType::Rsa2048Sha256 | TicketSignatureType::Rsa4096Sha256 => {
+            verify_rsa_pkcs1_sha256_detailed(ticket.signature(), modulus, ticket.signed_ticket_body())
+        }
+        TicketSignatureType::EcdsaSha1 | TicketSignatureType::EcdsaSha256 => {
+            return Err(TicketPkiError::UnsupportedEcdsaSignature)
+        }
+    };
+
+    verification.map_err(|stage| {
+        TicketPkiError::TicketSignatureVerificationFailedDetailed {
+            stage,
+            signature_type: ticket.signature_type().raw_value(),
+            signature_len: ticket.signature().len(),
+            signer_modulus_len: modulus.len(),
+            signed_body_offset: ticket.signature_body_offset(),
+            signed_body_len: ticket.signed_ticket_body().len(),
+            section_header_offset: ticket.section_header_offset(),
+        }
+    })
 }
 
 fn verify_certificate_path(
@@ -816,10 +847,17 @@ mod tests {
         let mut tampered_metadata = signed_ticket();
         tampered_metadata[body_offset + 0x80] ^= 1;
         let parsed = crate::ticket::parse_ticket(&tampered_metadata).unwrap();
-        assert_eq!(
-            authenticate_ticket(parsed, &chain, &root).err(),
-            Some(TicketPkiError::TicketSignatureVerificationFailed)
-        );
+        assert!(matches!(
+            authenticate_ticket(parsed, &chain, &root),
+            Err(TicketPkiError::TicketSignatureVerificationFailedDetailed {
+                stage: RsaVerificationError::DigestMismatch,
+                signature_type: 0x0001_0004,
+                signature_len: 0x100,
+                signer_modulus_len: 0x100,
+                signed_body_len: crate::ticket::TICKET_BODY_SIZE,
+                ..
+            })
+        ));
 
         // Appended ticket sections follow the fixed 0x180-byte TicketBody_v2.
         // They are retained as opaque bytes but are not covered by its ES
