@@ -650,20 +650,17 @@ impl AuthenticatedTicket<'_> {
     }
 }
 
-/// Verify a parsed ticket using a certificate chain which terminates at the
-/// user-supplied Root RSA-4096 modulus. The parsed ticket is consumed so callers
-/// cannot accidentally keep using its untrusted wrapper after authentication.
-/// Ticket and certificate ECDSA signatures are rejected until ECDSA support is
-/// implemented.
-pub fn authenticate_ticket<'a>(
-    ticket: ParsedTicket<'a>,
+/// Verify the certificate chain and ticket signature without consuming the
+/// parsed ticket. This is useful for diagnostics and carefully scoped fallback
+/// decisions; success or failure does not change the ParsedTicket's untrusted
+/// status and never creates an AuthenticatedTicket capability.
+pub fn verify_ticket_signature_with_chain(
+    ticket: &ParsedTicket<'_>,
     chain: &ParsedCertificateChain<'_>,
     root: &PkiRootModulus,
-) -> Result<AuthenticatedTicket<'a>, TicketPkiError> {
+) -> Result<(), TicketPkiError> {
     let issuer = decode_fixed_name(ticket.issuer())?;
     if issuer == CERTIFICATE_ROOT_ISSUER {
-        // A ticket must be signed by the type-specific ES ticket certificate;
-        // accepting a direct Root signature would bypass that policy binding.
         return Err(TicketPkiError::TicketSignerTypeMismatch);
     }
 
@@ -676,11 +673,22 @@ pub fn authenticate_ticket<'a>(
     ) {
         return Err(TicketPkiError::TicketSignerTypeMismatch);
     }
-    // Do not use a leaf public key as a trust basis until its complete
-    // certificate path has been authenticated to the pinned retail root.
-    verify_certificate_path(leaf_index, chain, root)?;
-    verify_ticket_signature(&ticket, leaf.modulus)?;
 
+    // A signer key is usable only after its entire issuer path has verified
+    // up to the pinned retail root.
+    verify_certificate_path(leaf_index, chain, root)?;
+    verify_ticket_signature(ticket, leaf.modulus)
+}
+
+/// Authenticate a parsed ticket and consume its untrusted wrapper. The
+/// returned capability is created only after the certificate path and ticket
+/// RSA signature both pass.
+pub fn authenticate_ticket<'a>(
+    ticket: ParsedTicket<'a>,
+    chain: &ParsedCertificateChain<'_>,
+    root: &PkiRootModulus,
+) -> Result<AuthenticatedTicket<'a>, TicketPkiError> {
+    verify_ticket_signature_with_chain(&ticket, chain, root)?;
     Ok(AuthenticatedTicket { ticket })
 }
 
