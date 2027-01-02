@@ -383,6 +383,7 @@ impl Geometry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TitlePickerMode {
     Package,
+    UpdatePackage,
     ProdKeys,
     TitleKeys,
 }
@@ -390,7 +391,8 @@ enum TitlePickerMode {
 impl TitlePickerMode {
     const fn title(self) -> &'static str {
         match self {
-            Self::Package => "SELECT NSP PACKAGE",
+            Self::Package => "SELECT BASE NSP PACKAGE",
+            Self::UpdatePackage => "SELECT UPDATE NSP (OPTIONAL)",
             Self::ProdKeys => "SELECT PROD.KEYS",
             Self::TitleKeys => "SELECT TITLE.KEYS (OPTIONAL)",
         }
@@ -398,7 +400,7 @@ impl TitlePickerMode {
 
     const fn file_label(self) -> &'static str {
         match self {
-            Self::Package => "NSP",
+            Self::Package | Self::UpdatePackage => "NSP",
             Self::ProdKeys => "PROD.KEYS",
             Self::TitleKeys => "TITLE.KEYS",
         }
@@ -444,6 +446,7 @@ pub struct DiagnosticUiModel {
     title_picker_error: Option<String>,
     title_picker_mode: TitlePickerMode,
     selected_title_package: Option<PathBuf>,
+    selected_update_package: Option<PathBuf>,
     selected_prod_keys: Option<PathBuf>,
     selected_title_keys: Option<PathBuf>,
     title_launch_pending: bool,
@@ -502,6 +505,7 @@ impl Default for DiagnosticUiModel {
             title_picker_error: None,
             title_picker_mode: TitlePickerMode::Package,
             selected_title_package: None,
+            selected_update_package: None,
             selected_prod_keys: None,
             selected_title_keys: None,
             title_launch_pending: false,
@@ -523,6 +527,7 @@ impl DiagnosticUiModel {
     pub fn folder_path(&self) -> &Path { &self.folder_path }
     pub fn title_picker_open(&self) -> bool { self.title_picker_open }
     pub fn selected_title_package(&self) -> Option<&Path> { self.selected_title_package.as_deref() }
+    pub fn selected_update_package(&self) -> Option<&Path> { self.selected_update_package.as_deref() }
     pub fn selected_prod_keys(&self) -> Option<&Path> { self.selected_prod_keys.as_deref() }
     pub fn selected_title_keys(&self) -> Option<&Path> { self.selected_title_keys.as_deref() }
     pub fn title_launch_pending(&self) -> bool { self.title_launch_pending }
@@ -575,6 +580,7 @@ impl DiagnosticUiModel {
         self.title_picker_scroll = 0;
         self.title_picker_error = None;
         self.selected_title_package = None;
+        self.selected_update_package = None;
         self.selected_prod_keys = None;
         self.selected_title_keys = None;
         match root.canonicalize() {
@@ -597,7 +603,7 @@ impl DiagnosticUiModel {
         let name = path.file_name().and_then(|value| value.to_str())
             .unwrap_or_default().to_ascii_lowercase();
         match self.title_picker_mode {
-            TitlePickerMode::Package => name.ends_with(".nsp"),
+            TitlePickerMode::Package | TitlePickerMode::UpdatePackage => name.ends_with(".nsp"),
             TitlePickerMode::ProdKeys => name == "prod.keys",
             TitlePickerMode::TitleKeys => name == "title.keys",
         }
@@ -662,7 +668,8 @@ impl DiagnosticUiModel {
             .min(self.title_picker_entries.len().saturating_sub(7));
         if self.title_picker_entries.is_empty() && self.title_picker_error.is_none() {
             self.title_picker_error = Some(match self.title_picker_mode {
-                TitlePickerMode::Package => "NO NSP FILES OR SUBFOLDERS HERE".to_owned(),
+                TitlePickerMode::Package => "NO BASE NSP FILES OR SUBFOLDERS HERE".to_owned(),
+                TitlePickerMode::UpdatePackage => "NO UPDATE NSP FILES; YOU MAY SKIP THIS STEP".to_owned(),
                 TitlePickerMode::ProdKeys => "PROD.KEYS NOT FOUND IN THIS FOLDER".to_owned(),
                 TitlePickerMode::TitleKeys => "TITLE.KEYS NOT FOUND; YOU MAY SKIP THIS STEP".to_owned(),
             });
@@ -688,8 +695,15 @@ impl DiagnosticUiModel {
                 match self.title_picker_mode {
                     TitlePickerMode::Package => {
                         self.selected_title_package = Some(path);
+                        self.selected_update_package = None;
                         self.selected_prod_keys = None;
                         self.selected_title_keys = None;
+                        self.title_picker_mode = TitlePickerMode::UpdatePackage;
+                        self.title_picker_error = Some("OPTIONAL UPDATE NSP: SELECT ONE OR SKIP".to_owned());
+                        self.refresh_title_picker_entries();
+                    }
+                    TitlePickerMode::UpdatePackage => {
+                        self.selected_update_package = Some(path);
                         self.title_picker_mode = TitlePickerMode::ProdKeys;
                         self.title_picker_error = Some("NOW SELECT PROD.KEYS".to_owned());
                         self.refresh_title_picker_entries();
@@ -734,24 +748,35 @@ impl DiagnosticUiModel {
         self.touch_revision();
     }
 
-    fn skip_title_keys(&mut self) {
-        if self.title_picker_mode == TitlePickerMode::TitleKeys {
-            self.selected_title_keys = None;
-            self.title_picker_open = false;
-            self.title_picker_error = None;
-            self.title_launch_status = "TITLE.KEYS OMITTED; PROD.KEYS SELECTED".to_owned();
-            self.touch_revision();
+    fn skip_optional_title_selection(&mut self) {
+        match self.title_picker_mode {
+            TitlePickerMode::UpdatePackage => {
+                self.selected_update_package = None;
+                self.title_picker_mode = TitlePickerMode::ProdKeys;
+                self.title_picker_error = Some("UPDATE NSP OMITTED; NOW SELECT PROD.KEYS".to_owned());
+                self.refresh_title_picker_entries();
+            }
+            TitlePickerMode::TitleKeys => {
+                self.selected_title_keys = None;
+                self.title_picker_open = false;
+                self.title_picker_error = None;
+                self.title_launch_status = "TITLE.KEYS OMITTED; PROD.KEYS SELECTED".to_owned();
+                self.touch_revision();
+            }
+            TitlePickerMode::Package | TitlePickerMode::ProdKeys => {}
         }
     }
 
     pub fn title_selection_summary(&self) -> String {
         let package = self.selected_title_package.as_deref()
             .and_then(Path::file_name).and_then(|name| name.to_str()).unwrap_or("NOT SELECTED");
+        let update = self.selected_update_package.as_deref()
+            .and_then(Path::file_name).and_then(|name| name.to_str()).unwrap_or("NONE");
         let prod = self.selected_prod_keys.as_deref()
             .and_then(Path::file_name).and_then(|name| name.to_str()).unwrap_or("NOT SELECTED");
         let title = self.selected_title_keys.as_deref()
             .and_then(Path::file_name).and_then(|name| name.to_str()).unwrap_or("OPTIONAL");
-        format!("NSP: {package}  /  PROD: {prod}  /  TITLE: {title}")
+        format!("BASE: {package}  /  UPDATE: {update}  /  PROD: {prod}  /  TITLE: {title}")
     }
 
     fn touch_revision(&mut self) {
@@ -1557,8 +1582,8 @@ impl DiagnosticUiModel {
             }
             if (440.0..492.0).contains(&py) {
                 if px < 310.0 {
-                    if self.title_picker_mode == TitlePickerMode::TitleKeys {
-                        self.skip_title_keys();
+                    if matches!(self.title_picker_mode, TitlePickerMode::UpdatePackage | TitlePickerMode::TitleKeys) {
+                        self.skip_optional_title_selection();
                         return DiagnosticUiAction::None;
                     }
                     self.cancel_title_picker();
@@ -1956,9 +1981,14 @@ impl DiagnosticUiModel {
             g.text(52.0, 235.0, "NO MATCHING ITEMS. CHECK STORAGE PERMISSION OR NAVIGATE.",
                 0.9, muted, 820.0)?;
         }
-        if self.title_picker_mode == TitlePickerMode::TitleKeys {
+        if matches!(self.title_picker_mode, TitlePickerMode::UpdatePackage | TitlePickerMode::TitleKeys) {
             g.rect(36.0, 440.0, 270.0, 42.0, [0.10, 0.32, 0.50, 1.0])?;
-            g.text(52.0, 455.0, "SKIP TITLE.KEYS", 1.05, white, 240.0)?;
+            let label = if self.title_picker_mode == TitlePickerMode::UpdatePackage {
+                "SKIP UPDATE NSP"
+            } else {
+                "SKIP TITLE.KEYS"
+            };
+            g.text(52.0, 455.0, label, 1.05, white, 240.0)?;
         } else {
             g.rect(36.0, 440.0, 270.0, 42.0, [0.12, 0.18, 0.26, 1.0])?;
             g.text(55.0, 455.0, "CANCEL", 1.25, white, 230.0)?;
@@ -2298,6 +2328,12 @@ mod tests {
         assert_eq!(ui.title_picker_entries[0].path.extension().unwrap(), "nsp");
         ui.enter_title_picker_entry(0);
         assert_eq!(ui.selected_title_package().unwrap().file_name().unwrap(), "demo.nsp");
+        assert_eq!(ui.title_picker_mode, TitlePickerMode::UpdatePackage);
+        let update_index = ui.title_picker_entries.iter().position(|entry| {
+            entry.path.file_name().is_some_and(|name| name == "demo.nsp")
+        }).unwrap();
+        ui.enter_title_picker_entry(update_index);
+        assert_eq!(ui.selected_update_package().unwrap().file_name().unwrap(), "demo.nsp");
         assert_eq!(ui.title_picker_mode, TitlePickerMode::ProdKeys);
         let prod_index = ui.title_picker_entries.iter().position(|entry| {
             entry.path.file_name().is_some_and(|name| name == "prod.keys")
@@ -2326,11 +2362,14 @@ mod tests {
         assert_eq!(ui.title_picker_entries.len(), 1);
         ui.enter_title_picker_entry(0);
         assert_eq!(ui.selected_title_package().unwrap().file_name().unwrap(), "game.nsp");
+        assert_eq!(ui.title_picker_mode, TitlePickerMode::UpdatePackage);
+        ui.skip_optional_title_selection();
+        assert!(ui.selected_update_package().is_none());
         assert_eq!(ui.title_picker_mode, TitlePickerMode::ProdKeys);
         ui.enter_title_picker_entry(0);
         assert_eq!(ui.selected_prod_keys().unwrap().file_name().unwrap(), "prod.keys");
         assert_eq!(ui.title_picker_mode, TitlePickerMode::TitleKeys);
-        ui.skip_title_keys();
+        ui.skip_optional_title_selection();
         assert!(ui.title_can_start());
         assert!(ui.selected_title_keys().is_none());
         assert!(!ui.title_picker_open());
@@ -2341,6 +2380,7 @@ mod tests {
     fn title_launch_state_blocks_duplicate_start_requests_until_worker_finishes() {
         let mut ui = DiagnosticUiModel::default();
         ui.selected_title_package = Some(PathBuf::from("/tmp/game.nsp"));
+        ui.selected_update_package = None;
         ui.selected_prod_keys = Some(PathBuf::from("/tmp/prod.keys"));
         assert!(ui.title_can_start());
         ui.title_launch_started();
@@ -2354,6 +2394,7 @@ mod tests {
     fn title_launch_notice_does_not_clear_pending_worker_state() {
         let mut ui = DiagnosticUiModel::default();
         ui.selected_title_package = Some(PathBuf::from("/tmp/game.nsp"));
+        ui.selected_update_package = None;
         ui.selected_prod_keys = Some(PathBuf::from("/tmp/prod.keys"));
         ui.title_launch_started();
 
