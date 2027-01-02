@@ -21,6 +21,7 @@ pub enum Pfs0Error {
     InvalidMagic,
     EntryCountOutOfRange,
     StringTableTooLarge,
+    NameStorageLimitExceeded,
     MetadataOutOfBounds,
     EntryTableReadFailed,
     StringTableReadFailed,
@@ -176,6 +177,35 @@ impl<'a> Pfs0Archive<'a> {
                 .read_exact_at(string_table_offset, &mut strings, source_len)
                 .map_err(|error| map_read_error(error, Pfs0Error::StringTableReadFailed))?;
         }
+
+        // PFS0 offsets are attacker-controlled and may point into the middle
+        // of another string. Without an aggregate bound, many distinct
+        // overlapping suffixes can make retained names consume entry_count
+        // times the bounded string-table size. Charge at most one table's
+        // worth of referenced name bytes before cloning any names.
+        let mut total_entry_name_bytes = 0usize;
+        for index in 0..count {
+            let raw_offset = index * ENTRY_SIZE as usize;
+            let raw = &raw_entries[raw_offset..raw_offset + ENTRY_SIZE as usize];
+            let name_offset = read_u32_le(&raw[16..20]) as usize;
+            if name_offset >= strings.len() {
+                return Err(Pfs0Error::InvalidNameOffset);
+            }
+            let name_length = strings[name_offset..]
+                .iter()
+                .position(|byte| *byte == 0)
+                .ok_or(Pfs0Error::UnterminatedName)?;
+            if name_length == 0 {
+                return Err(Pfs0Error::EmptyName);
+            }
+            total_entry_name_bytes = total_entry_name_bytes
+                .checked_add(name_length)
+                .ok_or(Pfs0Error::NameStorageLimitExceeded)?;
+            if total_entry_name_bytes > strings.len() {
+                return Err(Pfs0Error::NameStorageLimitExceeded);
+            }
+        }
+
         let mut entries = Vec::new();
         entries.try_reserve_exact(count).map_err(|_| Pfs0Error::AllocationFailure)?;
         let mut names = HashSet::new();
@@ -522,6 +552,28 @@ mod tests {
         let second_offset = HEADER_SIZE as usize + ENTRY_SIZE as usize;
         overlap[second_offset..second_offset + 8].copy_from_slice(&2u64.to_le_bytes());
         assert_eq!(Pfs0Archive::parse(&SliceSource::new(&overlap)).err(), Some(Pfs0Error::OverlappingFileRanges));
+    }
+
+    #[test]
+    fn rejects_overlapping_name_offsets_that_amplify_retained_storage() {
+        // Both names are distinct, valid suffixes of one four-byte string
+        // table. Their combined cloned storage exceeds the original table.
+        let mut archive = Vec::new();
+        archive.extend_from_slice(b"PFS0");
+        archive.extend_from_slice(&2u32.to_le_bytes());
+        archive.extend_from_slice(&4u32.to_le_bytes());
+        archive.extend_from_slice(&0u32.to_le_bytes());
+        for name_offset in [0u32, 1u32] {
+            archive.extend_from_slice(&0u64.to_le_bytes());
+            archive.extend_from_slice(&0u64.to_le_bytes());
+            archive.extend_from_slice(&name_offset.to_le_bytes());
+            archive.extend_from_slice(&0u32.to_le_bytes());
+        }
+        archive.extend_from_slice(b"abc\\0");
+        assert_eq!(
+            Pfs0Archive::parse(&SliceSource::new(&archive)).err(),
+            Some(Pfs0Error::NameStorageLimitExceeded),
+        );
     }
 
     #[test]
