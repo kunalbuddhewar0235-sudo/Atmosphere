@@ -25,6 +25,7 @@ use crate::guest_thread_transaction::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum HorizonSvcId {
+    QueryMemory = 0x06,
     SetMemoryAttribute = 0x03,
     ExitProcess = 0x07,
     CreateThread = 0x08,
@@ -1095,6 +1096,7 @@ mod tests {
 
     #[test]
     fn start_thread_svc_id_and_result_values_match_native_abi() {
+        assert_eq!(HorizonSvcId::QueryMemory as u32, 0x06);
         assert_eq!(HorizonSvcId::StartThread as u32, 0x09);
         assert_eq!(HorizonThreadSvcResult::Success as u32, 0);
         assert_eq!(HorizonThreadSvcResult::InvalidHandle as u32, 0xE401);

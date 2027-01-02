@@ -3,10 +3,9 @@
 //! Select a program record from a digest-verified CNMT, confirm the catalog
 //! points to that exact record, stream-check the NCA against its CNMT SHA-256,
 //! verify production NCA Sign1 on the strict APIs, check the filesystem tree,
-//! authenticate NPDM ACID where requested, discover MOD0, apply supported
-//! relative RELA/RELR relocations, and transactionally map main.nso.
-//! Legacy integrity-only entry points are retained for diagnostics and tests.
-//! Ticket authenticity, Sign2, title-key provenance and Horizon startup remain separate gates.
+//! authenticate NPDM ACID, verify NCA Sign2, and transactionally map the full
+//! Horizon ExeFS NSO module set. Relocation and dynamic symbol resolution are
+//! left to the guest rtld after all canonical modules are mapped.
 
 use crate::{
     cnmt::CnmtContentRecordFfi,
@@ -34,8 +33,8 @@ use crate::{
     },
     nso_loader::LoadedNsoModule,
     nso_title_loader::{
-        load_nso_entry_with_mod0_from_verified_nca_pfs0,
-        load_nso_entry_with_mod0_from_verified_nca_pfs0_and_memory_pools,
+        load_nso_module_set_from_verified_nca_pfs0,
+        load_nso_module_set_from_verified_nca_pfs0_and_memory_pools,
         NsoTitleLoadError,
     },
     package::pfs0::{Pfs0Archive, Pfs0Error},
@@ -122,8 +121,21 @@ fn select_program_record(
 /// Loaded program executable together with its opaque authenticated NPDM
 /// policy. The NPDM result cannot be fabricated by filling raw metadata fields.
 pub struct LoadedAuthenticatedProgramNso {
+    /// First module in the Horizon autoload order (rtld, or main if no rtld).
     pub module: LoadedNsoModule,
+    /// Remaining autoloaded modules in canonical order after the entry module.
+    pub additional_modules: Vec<LoadedNsoModule>,
     pub npdm: AuthenticatedNpdmMetadata,
+}
+
+impl LoadedAuthenticatedProgramNso {
+    pub fn module_count(&self) -> usize {
+        1 + self.additional_modules.len()
+    }
+
+    pub fn modules(&self) -> impl Iterator<Item = &LoadedNsoModule> {
+        std::iter::once(&self.module).chain(self.additional_modules.iter())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -405,7 +417,7 @@ fn load_program_nso_with_authenticated_npdm_from_integrity_verified_title(
             module_base,
         )
         .map_err(AuthenticatedProgramNsoLoadError::Nso)?;
-        Ok(LoadedAuthenticatedProgramNso { module, npdm })
+        Ok(LoadedAuthenticatedProgramNso { module, additional_modules: Vec::new(), npdm })
     };
 
     let loaded = match title_keys_contents {
@@ -598,23 +610,33 @@ fn load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
         )
         .map_err(AuthenticatedProgramNsoLoadError::NcaHeaderSign2)?;
         let loaded = match memory_pools {
-            Some(pools) => load_nso_entry_with_mod0_from_verified_nca_pfs0_and_memory_pools(
+            Some(pools) => load_nso_module_set_from_verified_nca_pfs0_and_memory_pools(
                 verified_data,
                 nso_entry_name,
                 memory,
                 module_base,
                 pools,
+                npdm.loads_browser_core_dlls(),
             ),
-            None => load_nso_entry_with_mod0_from_verified_nca_pfs0(
+            None => load_nso_module_set_from_verified_nca_pfs0(
                 verified_data,
                 nso_entry_name,
                 memory,
                 module_base,
+                npdm.loads_browser_core_dlls(),
             ),
         }
         .map_err(AuthenticatedProgramNsoLoadError::Nso)?;
+        let mut modules = loaded.modules;
+        if modules.is_empty() {
+            return Err(AuthenticatedProgramNsoLoadError::Nso(
+                NsoTitleLoadError::InvalidModuleSet,
+            ));
+        }
+        let module = modules.remove(0);
         Ok(LoadedAuthenticatedProgramNso {
-            module: loaded.module,
+            module,
+            additional_modules: modules,
             npdm,
         })
     };

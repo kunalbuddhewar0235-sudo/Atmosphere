@@ -501,8 +501,8 @@ impl GuestProcessSessionCoordinator {
     ///
     /// The caller must have passed the same GuestMemory to create_process that
     /// it supplied to the production title loader. That memory must contain the
-    /// relocated NSO mappings and a separately mapped writable stack region.
-    /// The entry PC is taken from the loaded NSO text address; stack_base and
+    /// complete ordered NSO module set and a separately mapped writable stack.
+    /// The entry PC is the first loaded module (rtld when present); stack_base and
     /// stack_size identify the caller-selected, page-bounded stack allocation.
     /// No guessed stack size or unauthenticated affinity fields are introduced here.
     ///
@@ -602,39 +602,50 @@ impl GuestProcessSessionCoordinator {
                     GuestProcessError::InvalidState,
                 ));
             }
-            if loaded.module.image_size == 0 {
-                return Err(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid);
-            }
-            let image_end = loaded
-                .module
-                .module_base
-                .checked_add(loaded.module.image_size)
-                .ok_or(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid)?;
-            if loaded.module.text_address < loaded.module.module_base
-                || loaded.module.text_address >= image_end
-            {
-                return Err(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid);
-            }
             let memory = record
                 .session
                 .address_space()
                 .ok_or(GuestProcessCoordinatorError::Process(
                     GuestProcessError::InvalidState,
                 ))?;
-            if !memory.validate_execute(loaded.module.text_address, 4) {
-                return Err(GuestProcessCoordinatorError::LoadedProgramEntryInvalid);
+            let mut previous_module_end = None;
+            for module in loaded.modules() {
+                if module.image_size == 0 {
+                    return Err(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid);
+                }
+                let module_end = module.module_base
+                    .checked_add(module.image_size)
+                    .ok_or(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid)?;
+                if module.text_address < module.module_base
+                    || module.text_address >= module_end
+                    || previous_module_end.is_some_and(|previous_end| {
+                        module.module_base < previous_end
+                    })
+                {
+                    return Err(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid);
+                }
+                if !memory.validate_execute(module.text_address, 4) {
+                    return Err(GuestProcessCoordinatorError::LoadedProgramEntryInvalid);
+                }
+                previous_module_end = Some(module_end);
             }
             let stack_size_u64 = u64::try_from(stack_size)
                 .map_err(|_| GuestProcessCoordinatorError::LoadedProgramStackInvalid)?;
             let stack_top = stack_base
                 .checked_add(stack_size_u64)
                 .ok_or(GuestProcessCoordinatorError::LoadedProgramStackInvalid)?;
+            let stack_overlaps_module = loaded.modules().any(|module| {
+                module.module_base.checked_add(module.image_size).map_or(
+                    true,
+                    |module_end| stack_base < module_end && stack_top > module.module_base,
+                )
+            });
             if stack_size < 16
                 || stack_base % crate::guest_memory::PAGE_SIZE as u64 != 0
                 || stack_size % crate::guest_memory::PAGE_SIZE != 0
                 || stack_top & 0xF != 0
                 || !memory.validate_write(stack_base, stack_size)
-                || (stack_base < image_end && stack_top > loaded.module.module_base)
+                || stack_overlaps_module
             {
                 return Err(GuestProcessCoordinatorError::LoadedProgramStackInvalid);
             }
@@ -2660,6 +2671,7 @@ mod tests {
                 mapped_segment_count: 1,
                 mapped_bytes: PAGE_SIZE as u64,
             },
+            additional_modules: Vec::new(),
             npdm: metadata,
         };
 

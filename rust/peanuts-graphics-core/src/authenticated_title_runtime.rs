@@ -3,9 +3,9 @@
 //! One Rust launch-session boundary for a program whose CNMT has already been
 //! loaded from an integrity-verified metadata NCA. The constructor reconciles
 //! the complete outer PFS0 catalog, verifies the selected Program NCA content
-//! hash, authenticates NCA Sign1 / NPDM ACID / NCA Sign2, maps the NSO and
-//! supported MOD0 relative relocations, creates the owned process stack, and
-//! publishes the authenticated main thread.
+//! hash, authenticates NCA Sign1 / NPDM ACID / NCA Sign2, maps the complete
+//! Horizon-ordered ExeFS NSO set, creates the owned process stack, and publishes
+//! the authenticated main thread. Guest rtld performs dynamic relocation/linking.
 //!
 //! This API deliberately does not accept raw CNMT structs, raw NPDM, or
 //! arbitrary NSO bytes. Those values cannot bypass typed verification gates.
@@ -342,8 +342,8 @@ impl AuthenticatedTitleRuntime {
 
         // Performs program-record selection, streamed CNMT hash comparison,
         // authenticated NCA Sign1 and section integrity, NPDM ACID and NCA
-        // Sign2 validation, NSO/MOD0 loading, relative relocations, and
-        // transactional guest-memory mapping.
+        // Sign2 validation, then maps every ExeFS NSO in Horizon loader order.
+        // The first module is rtld when present; guest rtld performs relocations.
         let loaded_program = coordinator.load_authenticated_program_nso_for_process(
             &token,
             package,
@@ -1521,6 +1521,11 @@ impl AuthenticatedTitleRuntime {
         &self.loaded_program.module
     }
 
+    /// All NSO modules mapped for this process, in Horizon loader order.
+    pub fn loaded_modules(&self) -> impl Iterator<Item = &crate::nso_loader::LoadedNsoModule> {
+        self.loaded_program.modules()
+    }
+
     /// Release only after the scheduler reaches Stopped or Faulted and the
     /// coordinator has reconciled terminal thread and TLS resources.
     pub fn release_terminal(
@@ -1649,6 +1654,8 @@ pub(crate) mod tests {
                 mapped_segment_count: 1,
                 mapped_bytes: PAGE_SIZE as u64,
             },
+            additional_modules: Vec::new(),
+
             npdm: authenticated_test_metadata(),
         };
         let config = AuthenticatedTitleRuntimeConfig {
@@ -1690,6 +1697,8 @@ pub(crate) mod tests {
                 mapped_segment_count: 1,
                 mapped_bytes: PAGE_SIZE as u64,
             },
+            additional_modules: Vec::new(),
+
             npdm: authenticated_test_metadata(),
         };
         let config = AuthenticatedTitleRuntimeConfig {
@@ -2040,6 +2049,8 @@ pub(crate) mod tests {
                 mapped_segment_count: 1,
                 mapped_bytes: PAGE_SIZE as u64,
             },
+            additional_modules: Vec::new(),
+
             npdm: authenticated_test_metadata(),
         };
         let config = AuthenticatedTitleRuntimeConfig {
@@ -2286,6 +2297,8 @@ pub(crate) mod tests {
                 mapped_segment_count: 1,
                 mapped_bytes: PAGE_SIZE as u64,
             },
+            additional_modules: Vec::new(),
+
             npdm: authenticated_test_metadata(),
         };
         let config = AuthenticatedTitleRuntimeConfig {
