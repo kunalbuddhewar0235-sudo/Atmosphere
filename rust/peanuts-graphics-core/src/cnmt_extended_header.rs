@@ -97,37 +97,57 @@ fn system_update(data:&[u8],out:&mut CnmtExtendedMetadataSummaryFfi)->i32 {
     let count=u32le(data,4);
     if count>MAX_VARIATIONS { return COUNT_OUT_OF_RANGE; }
     let n=count as usize;
-    let ids=n.checked_mul(VARIATION_ID);
-    let infos_start=ids.and_then(|v|UPDATE_DATA_HEADER.checked_add(v));
-    let infos=n.checked_mul(VARIATION_INFO);
-    let base=infos_start.and_then(|v|infos.and_then(|x|v.checked_add(x)));
-    let base=match base { Some(v) if v<=data.len()=>v, _=>return LAYOUT_OUT_OF_BOUNDS };
     out.system_update_data_version=version;
     out.firmware_variation_count=count;
+
+    // Version 1 stores FirmwareVariationInfo records immediately after the
+    // 8-byte header. The separate FirmwareVariationId table exists only in
+    // version 2; including it here would reject valid retail v1 CNMT data.
     if version==1 {
-        if base!=data.len(){return LAYOUT_OUT_OF_BOUNDS;}
+        let infos_bytes=n.checked_mul(VARIATION_INFO);
+        let expected_size=infos_bytes.and_then(|value|UPDATE_DATA_HEADER.checked_add(value));
+        if expected_size!=Some(data.len()){return LAYOUT_OUT_OF_BOUNDS;}
         out.nested_extended_data_validated=1;
         return OK;
     }
     if version!=2{return UNSUPPORTED_UPDATE_VERSION;}
-    let start=match infos_start {Some(value)=>value,None=>return LAYOUT_OUT_OF_BOUNDS};
+
+    // Version 2 starts with the FirmwareVariationId table, followed by the
+    // fixed-size FirmwareVariationInfo table and then optional ContentMetaInfo
+    // records for entries that do not refer to the base.
+    let ids_bytes=match n.checked_mul(VARIATION_ID) {
+        Some(value)=>value, None=>return LAYOUT_OUT_OF_BOUNDS
+    };
+    let infos_start=match UPDATE_DATA_HEADER.checked_add(ids_bytes) {
+        Some(value)=>value, None=>return LAYOUT_OUT_OF_BOUNDS
+    };
+    let infos_bytes=match n.checked_mul(VARIATION_INFO) {
+        Some(value)=>value, None=>return LAYOUT_OUT_OF_BOUNDS
+    };
+    let base=match infos_start.checked_add(infos_bytes) {
+        Some(value) if value<=data.len()=>value, _=>return LAYOUT_OUT_OF_BOUNDS
+    };
     let mut total=0u64;
     for index in 0..n {
-        let offset=match index.checked_mul(VARIATION_INFO).and_then(|v|start.checked_add(v)) {
-            Some(v)=>v, None=>return LAYOUT_OUT_OF_BOUNDS
+        let offset=match index.checked_mul(VARIATION_INFO).and_then(|value|infos_start.checked_add(value)) {
+            Some(value)=>value, None=>return LAYOUT_OUT_OF_BOUNDS
         };
-        let end=match offset.checked_add(VARIATION_INFO) {Some(v) if v<=base=>v,_=>return LAYOUT_OUT_OF_BOUNDS};
+        let end=match offset.checked_add(VARIATION_INFO) {
+            Some(value) if value<=base=>value, _=>return LAYOUT_OUT_OF_BOUNDS
+        };
         let info=&data[offset..end];
         if info[0]>1{return INVALID_VARIATION_FLAG;}
         let amount=u32le(info,4);
         if u64::from(amount)>MAX_VARIATION_META{return COUNT_OUT_OF_RANGE;}
         if info[0]==0 {
-            total+=u64::from(amount);
-            if total>MAX_VARIATION_META{return COUNT_OUT_OF_RANGE;}
+            total=match total.checked_add(u64::from(amount)) {
+                Some(value) if value<=MAX_VARIATION_META=>value,
+                _=>return COUNT_OUT_OF_RANGE
+            };
         }
     }
-    let extra=match usize::try_from(total).ok().and_then(|v|v.checked_mul(META_RECORD)) {
-        Some(v)=>v,None=>return LAYOUT_OUT_OF_BOUNDS
+    let extra=match usize::try_from(total).ok().and_then(|value|value.checked_mul(META_RECORD)) {
+        Some(value)=>value, None=>return LAYOUT_OUT_OF_BOUNDS
     };
     if base.checked_add(extra)!=Some(data.len()){return LAYOUT_OUT_OF_BOUNDS;}
     out.firmware_variation_meta_count=total as u32;
@@ -305,7 +325,8 @@ mod tests {
         let mut o=Default::default();let s=parse_inner(b,i,&mut o);(s,o)
     }
     fn update_v1(n:u32)->Vec<u8>{
-        let mut d=vec![0;8+n as usize*(4+32)];put32(&mut d,0,1);put32(&mut d,4,n);d
+        // Version 1 has no separate FirmwareVariationId table.
+        let mut d=vec![0;8+n as usize*32];put32(&mut d,0,1);put32(&mut d,4,n);d
     }
     fn update_v2(entries:&[(u8,u32)])->Vec<u8>{
         let metas:usize=entries.iter().filter(|e|e.0==0).map(|e|e.1 as usize).sum();
@@ -323,8 +344,13 @@ mod tests {
         let(s,o)=run(&b,&i);assert_eq!(s,OK);assert_eq!(o.extended_data_opaque,1);
     }
     #[test] fn validates_system_update_v1_v2(){
-        let d=update_v1(2);let(mut b,i)=fixture(SYSTEM_UPDATE,4,&d);put32(&mut b,0x20,d.len() as u32);
+        let d=update_v1(2);assert_eq!(d.len(),8+2*VARIATION_INFO);
+        let(mut b,i)=fixture(SYSTEM_UPDATE,4,&d);put32(&mut b,0x20,d.len() as u32);
         let(s,o)=run(&b,&i);assert_eq!(s,OK);assert_eq!(o.firmware_variation_count,2);
+        let mut invalid_v1=d.clone();invalid_v1.splice(8..8,[0,0,0,0]);
+        let(mut b,i)=fixture(SYSTEM_UPDATE,4,&invalid_v1);put32(&mut b,0x20,invalid_v1.len() as u32);
+        assert_eq!(run(&b,&i).0,LAYOUT_OUT_OF_BOUNDS);
+
         let d=update_v2(&[(0,2),(1,3)]);let(mut b,i)=fixture(SYSTEM_UPDATE,4,&d);put32(&mut b,0x20,d.len() as u32);
         let(s,o)=run(&b,&i);assert_eq!(s,OK);assert_eq!(o.firmware_variation_meta_count,2);
     }
