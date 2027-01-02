@@ -1017,9 +1017,10 @@ pub unsafe fn peanuts_title_session_trim_cached_guest_memory(
     }
 }
 
-/// Adaptive title creation. The same Rust-computed plan is passed directly to
-/// process-owned GuestMemory creation. A rejected plan closes the transferred
-/// descriptor and returns before NSP parsing or guest-memory construction.
+/// Backward-compatible single-NSP memory-sample entry point.
+///
+/// # Safety
+/// Same ownership and pointer requirements as the base/update memory-sample API.
 pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
     owned_fd: i32,
     prod_keys: *const u8,
@@ -1034,8 +1035,38 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
     output: *mut PeanutsTitleSessionCreateReport,
     plan_output: *mut PeanutsGuestMemoryBudgetReport,
 ) -> i32 {
+    unsafe {
+        peanuts_title_session_create_from_base_and_update_pfs0_owned_fds_with_memory_sample(
+            owned_fd, -1, prod_keys, prod_keys_size, title_keys, title_keys_size,
+            total_memory_bytes, available_memory_bytes, memory_threshold_bytes,
+            low_memory, low_ram_device, output, plan_output,
+        )
+    }
+}
+
+/// Adaptive title creation. The same Rust-computed plan is passed directly to
+/// process-owned GuestMemory creation. A rejected plan closes the transferred
+/// descriptor and returns before NSP parsing or guest-memory construction.
+pub unsafe fn peanuts_title_session_create_from_base_and_update_pfs0_owned_fds_with_memory_sample(
+    owned_fd: i32,
+    update_owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    memory_threshold_bytes: u64,
+    low_memory: u32,
+    low_ram_device: u32,
+    output: *mut PeanutsTitleSessionCreateReport,
+    plan_output: *mut PeanutsGuestMemoryBudgetReport,
+) -> i32 {
     set_last_title_session_load_error(None);
     if owned_fd < 0 {
+        if update_owned_fd >= 0 {
+            unsafe { drop(File::from_raw_fd(update_owned_fd)); }
+        }
         if let Some(output) = unsafe { output.as_mut() } {
             write_create_report(output, TITLE_SESSION_INVALID_FD);
         }
@@ -1051,6 +1082,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
 
     if output.is_null() {
         unsafe { drop(File::from_raw_fd(owned_fd)); }
+        if update_owned_fd >= 0 && update_owned_fd != owned_fd {
+            unsafe { drop(File::from_raw_fd(update_owned_fd)); }
+        }
         if let Some(plan) = unsafe { plan_output.as_mut() } {
             *plan = PeanutsGuestMemoryBudgetReport {
                 abi_version: TITLE_SESSION_ABI_VERSION,
@@ -1080,6 +1114,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
             "GUEST_MEMORY_PLAN_REJECTED: status={plan_status}; total={total_memory_bytes}; available={available_memory_bytes}; threshold={memory_threshold_bytes}; low_memory={low_memory}; low_ram_device={low_ram_device}"
         )));
         unsafe { drop(File::from_raw_fd(owned_fd)); }
+        if update_owned_fd >= 0 && update_owned_fd != owned_fd {
+            unsafe { drop(File::from_raw_fd(update_owned_fd)); }
+        }
         unsafe { write_create_report(&mut *output, plan_status); }
         return plan_status;
     }
@@ -1090,8 +1127,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
     let (cpu_guest_memory_budget_bytes, _) =
         split_guest_memory_backing_budget(plan.guest_memory_budget_bytes);
     let status = unsafe {
-        peanuts_title_session_create_from_pfs0_owned_fd(
+        peanuts_title_session_create_from_base_and_update_pfs0_owned_fds(
             owned_fd,
+            update_owned_fd,
             prod_keys,
             prod_keys_size,
             title_keys,
@@ -1108,12 +1146,10 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
     status
 }
 
-/// Load a complete NSP/PFS0 title and retain its process runtime.
+/// Backward-compatible single-NSP entry point.
 ///
 /// # Safety
-/// owned_fd must be an open descriptor transferred to this function; it is
-/// closed on all return paths. Key pointers must reference their declared
-/// readable byte ranges. output must point to one writable report structure.
+/// Same ownership and pointer requirements as the base/update entry point.
 pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
     owned_fd: i32,
     prod_keys: *const u8,
@@ -1123,17 +1159,62 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
     guest_memory_budget_bytes: u64,
     output: *mut PeanutsTitleSessionCreateReport,
 ) -> i32 {
+    unsafe {
+        peanuts_title_session_create_from_base_and_update_pfs0_owned_fds(
+            owned_fd, -1, prod_keys, prod_keys_size, title_keys, title_keys_size,
+            guest_memory_budget_bytes, output,
+        )
+    }
+}
+
+/// Load a base NSP and an optional separate update NSP and retain its process
+/// runtime. Use -1 for update_owned_fd when no update package is selected.
+///
+/// # Safety
+/// Both nonnegative descriptors are independently owned and transferred to
+/// this function. They are closed on every return path. Key pointers must
+/// reference their declared readable byte ranges and output must be writable.
+pub unsafe fn peanuts_title_session_create_from_base_and_update_pfs0_owned_fds(
+    owned_fd: i32,
+    update_owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    guest_memory_budget_bytes: u64,
+    output: *mut PeanutsTitleSessionCreateReport,
+) -> i32 {
     set_last_title_session_load_error(None);
     if owned_fd < 0 {
+        if update_owned_fd >= 0 {
+            unsafe { drop(File::from_raw_fd(update_owned_fd)); }
+        }
         if let Some(output) = unsafe { output.as_mut() } {
             write_create_report(output, TITLE_SESSION_INVALID_FD);
         }
         return TITLE_SESSION_INVALID_FD;
     }
-
     let file = unsafe { File::from_raw_fd(owned_fd) };
+    if update_owned_fd < -1 || update_owned_fd == owned_fd {
+        drop(file);
+        if update_owned_fd >= 0 && update_owned_fd != owned_fd {
+            unsafe { drop(File::from_raw_fd(update_owned_fd)); }
+        }
+        set_last_title_session_load_error(Some("UPDATE_PACKAGE_DESCRIPTOR_INVALID".to_owned()));
+        if let Some(output) = unsafe { output.as_mut() } {
+            write_create_report(output, TITLE_SESSION_INVALID_ARGUMENT);
+        }
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let update_file = if update_owned_fd >= 0 {
+        Some(unsafe { File::from_raw_fd(update_owned_fd) })
+    } else {
+        None
+    };
     let Some(output_ref) = (unsafe { output.as_mut() }) else {
         drop(file);
+        drop(update_file);
         return TITLE_SESSION_INVALID_ARGUMENT;
     };
     write_create_report(output_ref, TITLE_SESSION_INVALID_ARGUMENT);
@@ -1202,11 +1283,24 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         Ok(source) => source,
         Err(error) => {
             set_last_title_session_load_error(Some(format!(
-                "PACKAGE_SOURCE_OPEN_FAILED: {error:?}"
+                "BASE_PACKAGE_SOURCE_OPEN_FAILED: {error:?}"
             )));
             output_ref.status = TITLE_SESSION_SOURCE_OPEN_FAILED;
             return TITLE_SESSION_SOURCE_OPEN_FAILED;
         }
+    };
+    let update_source = match update_file {
+        Some(file) => match FileSource::from_file(file) {
+            Ok(source) => Some(source),
+            Err(error) => {
+                set_last_title_session_load_error(Some(format!(
+                    "UPDATE_PACKAGE_SOURCE_OPEN_FAILED: {error:?}"
+                )));
+                output_ref.status = TITLE_SESSION_SOURCE_OPEN_FAILED;
+                return TITLE_SESSION_SOURCE_OPEN_FAILED;
+            }
+        },
+        None => None,
     };
 
     let memory_budget = if guest_memory_budget_bytes == 0 {
@@ -1226,8 +1320,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         ..AuthenticatedTitleRuntimeConfig::default()
     };
 
-    let runtime = match AuthenticatedTitleRuntime::load_from_pfs0_source(
+    let runtime = match AuthenticatedTitleRuntime::load_from_base_and_update_pfs0_sources(
         &source,
+        update_source.as_ref().map(|source| source as &dyn crate::package::ReadAt),
         prod_key_bytes,
         title_key_bytes,
         config,
@@ -1238,6 +1333,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
             let detail = match &error {
                 AuthenticatedTitleRuntimeError::MetadataNcaDiscovery(discovery) => {
                     discovery.diagnostic_summary()
+                }
+                AuthenticatedTitleRuntimeError::PatchMetadataDiscovery(discovery) => {
+                    format!("PATCH_METADATA_DISCOVERY:{discovery:?}")
                 }
                 other => format!("{other:?}"),
             };
