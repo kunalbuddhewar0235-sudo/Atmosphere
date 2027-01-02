@@ -411,6 +411,14 @@ struct TitlePickerEntry {
     is_directory: bool,
 }
 
+fn title_picker_directory_error(error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        "STORAGE ACCESS DENIED. ENABLE ALL FILES ACCESS FOR PEANUTS ATMOSPHERE IN SETTINGS > APPS > SPECIAL APP ACCESS, THEN REOPEN THE PICKER.".to_owned()
+    } else {
+        format!("CANNOT READ FOLDER: {error}")
+    }
+}
+
 #[derive(Debug)]
 pub struct DiagnosticUiModel {
     selected_tab: DiagnosticTab,
@@ -600,11 +608,7 @@ impl DiagnosticUiModel {
             Ok(entries) => entries,
             Err(error) => {
                 self.title_picker_entries.clear();
-                self.title_picker_error = Some(if error.kind() == std::io::ErrorKind::PermissionDenied {
-                    "STORAGE ACCESS DENIED. ENABLE ALL FILES ACCESS FOR PEANUTS ATMOSPHERE IN SETTINGS > APPS > SPECIAL APP ACCESS, THEN REOPEN THE PICKER.".to_owned()
-                } else {
-                    format!("CANNOT READ FOLDER: {error}")
-                });
+                self.title_picker_error = Some(title_picker_directory_error(&error));
                 self.title_picker_scroll = 0;
                 self.touch_revision();
                 return;
@@ -2349,6 +2353,15 @@ mod tests {
         assert!(!ui.title_can_start());
         assert_eq!(ui.title_launch_status, "WAIT FOR AUTHENTICATION TO FINISH");
         assert!(ui.logs().iter().any(|entry| entry.message == "WAIT FOR AUTHENTICATION TO FINISH"));
+    }
+
+    #[test]
+    fn title_picker_explains_all_files_access_when_shared_storage_is_denied() {
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let message = title_picker_directory_error(&error);
+        assert!(message.contains("ALL FILES ACCESS"));
+        assert!(message.contains("SPECIAL APP ACCESS"));
+        assert!(message.contains("REOPEN THE PICKER"));
     }
 
     #[test]
