@@ -587,7 +587,7 @@ impl DiagnosticUiModel {
                 self.title_picker_root = root.clone();
                 self.title_picker_path = root;
                 self.title_picker_entries.clear();
-                self.title_picker_error = Some(format!("CANNOT OPEN SHARED STORAGE: {error}"));
+                self.title_picker_error = Some(title_picker_directory_error(&error));
             }
         }
         self.touch_revision();
