@@ -23,6 +23,7 @@ use crate::{
         with_authenticated_nca_filesystem_with_decrypted_header_and_memory_pools,
         with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header_and_memory_pools,
         with_authenticated_nca_filesystem_with_ticket_and_decrypted_header_and_memory_pools,
+        with_authenticated_nca_filesystem_with_ticket_key_candidate_and_decrypted_header_and_memory_pools,
         NcaFilesystemOpenError,
     },
     npdm::AuthenticatedNpdmMetadata,
@@ -836,17 +837,47 @@ fn load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
                 }
             };
 
-            with_authenticated_nca_filesystem_with_ticket_and_decrypted_header_and_memory_pools(
-                &matched,
-                prod_keys_contents,
-                &material.certificate_chain,
-                &material.ticket,
-                filesystem_index,
-                pools,
-                |verified_data, nca_header, _, decrypted_main_header| {
-                    load_from_verified_data(verified_data, nca_header, decrypted_main_header)
-                },
-            )
+            let authenticated_ticket_open =
+                with_authenticated_nca_filesystem_with_ticket_and_decrypted_header_and_memory_pools(
+                    &matched,
+                    prod_keys_contents,
+                    &material.certificate_chain,
+                    &material.ticket,
+                    filesystem_index,
+                    pools,
+                    |verified_data, nca_header, _, decrypted_main_header| {
+                        load_from_verified_data(verified_data, nca_header, decrypted_main_header)
+                    },
+                );
+
+            match authenticated_ticket_open {
+                Err(NcaFilesystemOpenError::TicketAuthentication(
+                    cause @ crate::ticket_pki::TicketPkiError::TicketSignatureVerificationFailedDetailed {
+                        stage: crate::es_rsa::RsaVerificationError::PublicOperationFailed(
+                            crate::es_rsa::RsaPublicOperationError::SignatureOutOfRange,
+                        ),
+                        ..
+                    },
+                )) => {
+                    // Do not mark the ticket authenticated. Re-check the
+                    // certificate chain and use its parsed key block only as a
+                    // candidate; the candidate opener independently requires
+                    // NCA Sign1, exact Rights ID, and a passing section HTree.
+                    let _diagnosed_ticket_failure = cause;
+                    with_authenticated_nca_filesystem_with_ticket_key_candidate_and_decrypted_header_and_memory_pools(
+                        &matched,
+                        prod_keys_contents,
+                        &material.certificate_chain,
+                        &material.ticket,
+                        filesystem_index,
+                        pools,
+                        |verified_data, nca_header, _, decrypted_main_header| {
+                            load_from_verified_data(verified_data, nca_header, decrypted_main_header)
+                        },
+                    )
+                }
+                other => other,
+            }
             .map_err(|error| match error {
                 NcaFilesystemOpenError::TicketAuthentication(cause) => {
                     NcaFilesystemOpenError::TicketAuthenticationContext {
