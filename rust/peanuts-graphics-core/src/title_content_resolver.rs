@@ -271,7 +271,7 @@ mod tests {
     fn rejects_duplicate_patch_versions_instead_of_choosing_arbitrarily() {
         let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 5, 0, 0x0100_1234_0000_0800, &[]);
         let first = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 7, 0x0100_1234_0000_0000, 0, &[]);
-        let second = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 7, 0x0100_1234_0000_0000, 0, 4, &[]);
+        let second = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 7, 0x0100_1234_0000_0000, 0, &[]);
         assert_eq!(
             resolve_verified_title_content(&base, &[first, second]).err(),
             Some(TitleContentResolveError::AmbiguousPatchVersion(7)),
