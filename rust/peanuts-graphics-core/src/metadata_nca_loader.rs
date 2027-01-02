@@ -255,18 +255,25 @@ impl MetadataNcaDiscoveryError {
                 )
             },
             Self::Cnmt(VerifiedCnmtLoadError::DigestMismatch {
+                metadata_nca_entry_name,
                 entry_name,
                 entry_size,
+                raw_title_id,
+                raw_version,
+                raw_content_meta_type,
+                raw_content_count,
+                raw_content_meta_count,
                 hashed_bytes,
                 calculated_digest,
                 stored_digest,
             }) => {
-                // Keep both 32-byte digests visible in the 384-byte Android
-                // diagnostic. A Debug array expansion can be truncated before
-                // the stored digest, which defeats the device-side comparison.
+                // Put exact package/metadata filenames and CNMT header identity
+                // before the two complete digest values. Canonical NCA/CNMT
+                // names fit inside the bounded Android diagnostic.
                 use std::fmt::Write as _;
+                let nca_name = metadata_nca_entry_name.as_deref().unwrap_or("unknown");
                 let mut summary = format!(
-                    "CNMT_DIGEST_MISMATCH:size={entry_size}:hashed={hashed_bytes}:calc="
+                    "CNMT_DIGEST_MISMATCH:nca={nca_name}:cnmt={entry_name}:size={entry_size}:hash={hashed_bytes}:id={raw_title_id:016x}:v={raw_version}:type={raw_content_meta_type:02x}:c={raw_content_count}:m={raw_content_meta_count}:calc="
                 );
                 for byte in calculated_digest {
                     let _ = write!(&mut summary, "{byte:02x}");
@@ -275,8 +282,6 @@ impl MetadataNcaDiscoveryError {
                 for byte in stored_digest {
                     let _ = write!(&mut summary, "{byte:02x}");
                 }
-                summary.push_str(":file=");
-                summary.push_str(entry_name);
                 summary
             }
             Self::NcaFilesystem(NcaFilesystemOpenError::FileSystemHeader(
@@ -426,7 +431,7 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
                 filesystem_index,
                 pools,
                 |verified_data, _metadata, _filesystem| {
-                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca_with_memory_pools(verified_data, pools)
+                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca_with_memory_pools(verified_data, pools, &entry.name)
                 },
             ),
             None => with_authenticated_metadata_nca_filesystem_from_package_entry(
@@ -435,7 +440,7 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
                 title_keys_contents,
                 filesystem_index,
                 |verified_data, _metadata, _filesystem| {
-                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca(verified_data)
+                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca(verified_data, &entry.name)
                 },
             ),
         };
@@ -598,7 +603,7 @@ fn discover_verified_cnmt_from_xci_package_inner(
                 filesystem_index,
                 pools,
                 |verified_data, _metadata, _filesystem| {
-                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca_with_memory_pools(verified_data, pools)
+                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca_with_memory_pools(verified_data, pools, &entry.name)
                 },
             ),
             None => with_authenticated_metadata_nca_filesystem_from_package_entry(
@@ -607,7 +612,7 @@ fn discover_verified_cnmt_from_xci_package_inner(
                 title_keys_contents,
                 filesystem_index,
                 |verified_data, _metadata, _filesystem| {
-                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca(verified_data)
+                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca(verified_data, &entry.name)
                 },
             ),
         };
@@ -692,8 +697,14 @@ mod tests {
         let filename = "0100abcd12340000.cnmt";
         let error = MetadataNcaDiscoveryError::Cnmt(
             VerifiedCnmtLoadError::DigestMismatch {
+                metadata_nca_entry_name: Some("0123456789abcdef0123456789abcdef.cnmt.nca".to_owned()),
                 entry_name: filename.to_owned(),
                 entry_size: 6_504,
+                raw_title_id: 0x0100_abcd_1234_0000,
+                raw_version: 42,
+                raw_content_meta_type: 0x80,
+                raw_content_count: 3,
+                raw_content_meta_count: 1,
                 hashed_bytes: 6_472,
                 calculated_digest: [0x11; 32],
                 stored_digest: [0x22; 32],
@@ -701,9 +712,15 @@ mod tests {
         );
         let summary = error.diagnostic_summary();
         assert!(summary.len() <= MAXIMUM_METADATA_DIAGNOSTIC_BYTES);
+        assert!(summary.contains("0123456789abcdef0123456789abcdef.cnmt.nca"));
         assert!(summary.contains(filename));
         assert!(summary.contains("size=6504"));
-        assert!(summary.contains("hashed=6472"));
+        assert!(summary.contains("hash=6472"));
+        assert!(summary.contains("id=0100abcd12340000"));
+        assert!(summary.contains("v=42"));
+        assert!(summary.contains("type=80"));
+        assert!(summary.contains("c=3"));
+        assert!(summary.contains("m=1"));
         assert!(summary.contains(&format!("calc={}", "11".repeat(32))));
         assert!(summary.contains(&format!("stored={}", "22".repeat(32))));
     }
