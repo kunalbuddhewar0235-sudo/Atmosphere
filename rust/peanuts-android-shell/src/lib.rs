@@ -1481,22 +1481,7 @@ fn read_title_key_file(path: &Path, maximum_bytes: usize) -> Result<Zeroizing<Ve
 #[cfg(target_os = "android")]
 fn execute_authenticated_title_launch(
     selection: TitleLaunchSelection,
-    sample: GuestMemoryBudgetSample,
 ) -> TitleLaunchResult {
-    let plan = calculate_guest_memory_budget(sample);
-    if plan.status != GuestMemoryBudgetStatus::Ready.code() {
-        return TitleLaunchResult {
-            success: false,
-            session_handle: None,
-            detail: format!(
-                "TITLE START BLOCKED BY HOST MEMORY ADMISSION: status={}; available={} MiB; required reserve={} MiB",
-                plan.status,
-                sample.available_memory_bytes / (1024 * 1024),
-                plan.host_reserve_bytes / (1024 * 1024),
-            ),
-        };
-    }
-
     let prod_keys = match read_title_key_file(
         &selection.prod_keys_path, MAXIMUM_PROD_KEYS_BYTES,
     ) {
@@ -1537,6 +1522,31 @@ fn execute_authenticated_title_launch(
         },
     };
     let package_size = metadata.len();
+
+    // Refresh host headroom after key/package I/O, immediately before guest
+    // memory admission. A UI-thread sample could be stale by the time this
+    // worker finishes reading files and begins allocating.
+    let Some(sample) = current_guest_memory_sample() else {
+        return TitleLaunchResult {
+            success: false,
+            session_handle: None,
+            detail: "CANNOT READ /PROC/MEMINFO; TITLE START DENIED".to_owned(),
+        };
+    };
+    let plan = calculate_guest_memory_budget(sample);
+    if plan.status != GuestMemoryBudgetStatus::Ready.code() {
+        return TitleLaunchResult {
+            success: false,
+            session_handle: None,
+            detail: format!(
+                "TITLE START BLOCKED BY HOST MEMORY ADMISSION: status={}; available={} MiB; required reserve={} MiB",
+                plan.status,
+                sample.available_memory_bytes / (1024 * 1024),
+                plan.host_reserve_bytes / (1024 * 1024),
+            ),
+        };
+    }
+
     let owned_fd = package.into_raw_fd();
 
     let mut report = PeanutsTitleSessionCreateReport::default();
@@ -1590,6 +1600,14 @@ fn start_authenticated_title_worker(
     ui: &mut DiagnosticUiModel,
     sender: &Sender<TitleLaunchResult>,
 ) {
+    if ui.title_launch_pending() {
+        ui.title_launch_notice("TITLE AUTHENTICATION IS ALREADY IN PROGRESS");
+        return;
+    }
+    if active_title_session_handle().is_some() {
+        ui.title_launch_notice("STOP THE ACTIVE TITLE BEFORE STARTING ANOTHER");
+        return;
+    }
     if !ui.title_can_start() {
         ui.title_launch_finished(false, "SELECT AN NSP AND PROD.KEYS BEFORE STARTING");
         return;
@@ -1603,10 +1621,6 @@ fn start_authenticated_title_worker(
         return;
     };
     let title_keys_path = ui.selected_title_keys().map(Path::to_path_buf);
-    let Some(sample) = current_guest_memory_sample() else {
-        ui.title_launch_finished(false, "CANNOT READ /PROC/MEMINFO; TITLE START DENIED");
-        return;
-    };
     let selection = TitleLaunchSelection {
         package_path,
         prod_keys_path,
@@ -1617,7 +1631,7 @@ fn start_authenticated_title_worker(
     let spawn = thread::Builder::new()
         .name("peanuts-title-loader".to_owned())
         .spawn(move || {
-            let result = execute_authenticated_title_launch(selection, sample);
+            let result = execute_authenticated_title_launch(selection);
             let orphan_handle = result.session_handle;
             if sender.send(result).is_err() {
                 if let Some(handle) = orphan_handle {
@@ -1740,7 +1754,7 @@ fn dispatch_diagnostic_ui_action(
         }
         DiagnosticUiAction::OpenTitlePicker => {
             if active_title_session_handle().is_some() || ui.title_launch_pending() {
-                ui.title_launch_finished(false, "STOP OR WAIT FOR THE CURRENT TITLE BEFORE SELECTING ANOTHER");
+                ui.title_launch_notice("STOP OR WAIT FOR THE CURRENT TITLE BEFORE SELECTING ANOTHER");
             } else {
                 ui.open_title_picker();
             }
