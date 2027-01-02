@@ -943,16 +943,16 @@ mod tests {
     #[test]
     fn ordinary_prod_keys_use_the_embedded_retail_root_without_custom_entry() {
         // A standard key file has normal NCA material but no custom PKI root line.
-        let ordinary_prod_keys = b"header_key = 0000000000000000000000000000000000000000000000000000000000000000\\nmaster_key_00 = 00000000000000000000000000000000\\n";
+        let ordinary_prod_keys = b"header_key = 0000000000000000000000000000000000000000000000000000000000000000\nmaster_key_00 = 00000000000000000000000000000000\n";
         let root = resolve_pki_root_modulus(ordinary_prod_keys).unwrap();
         assert_eq!(root.as_bytes(), &PRODUCTION_ROOT_SIGNING_MODULUS);
         assert_eq!(&root.as_bytes()[..8], &[0xf8, 0x24, 0x6c, 0x58, 0xba, 0xe7, 0x50, 0x03]);
-        assert_eq!(&root.as_bytes()[504..], &[0x4c, 0xfc, 0x44, 0xe1, 0xf9, 0x1c, 0xbd, 0x49, 0x5]);
+        assert_eq!(&root.as_bytes()[504..], &[0xcf, 0xc4, 0x4e, 0x1f, 0x91, 0xcb, 0xd4, 0x95]);
     }
 
     #[test]
     fn prod_keys_cannot_replace_the_pinned_retail_trust_anchor() {
-        let override_file = format!("pki_root_sign_key_modulus = {}\\n", ROOT_MODULUS_HEX);
+        let override_file = format!("pki_root_sign_key_modulus = {}\n", ROOT_MODULUS_HEX);
         assert_eq!(
             resolve_pki_root_modulus(override_file.as_bytes()).err(),
             Some(PkiRootKeyError::UntrustedOverride),
