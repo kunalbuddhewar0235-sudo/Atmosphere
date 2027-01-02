@@ -42,6 +42,9 @@ use std::{
 };
 
 pub const TITLE_SESSION_ABI_VERSION: u32 = 1;
+/// Descriptor sentinel: inspect the base NSP as the update package too.
+pub const TITLE_SESSION_UPDATE_SAME_AS_BASE_FD: i32 = -2;
+
 pub const TITLE_SESSION_OK: i32 = 0;
 pub const TITLE_SESSION_INVALID_ARGUMENT: i32 = -1;
 pub const TITLE_SESSION_INVALID_FD: i32 = -2;
@@ -1171,7 +1174,8 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
 }
 
 /// Load a base NSP and an optional separate update NSP and retain its process
-/// runtime. Use -1 for update_owned_fd when no update package is selected.
+/// runtime. Use -1 for no update, or TITLE_SESSION_UPDATE_SAME_AS_BASE_FD
+/// when the selected NSP contains both the base Application and Patch.
 ///
 /// # Safety
 /// Both nonnegative descriptors are independently owned and transferred to
@@ -1198,7 +1202,7 @@ pub unsafe fn peanuts_title_session_create_from_base_and_update_pfs0_owned_fds(
         return TITLE_SESSION_INVALID_FD;
     }
     let file = unsafe { File::from_raw_fd(owned_fd) };
-    if update_owned_fd < -1 || update_owned_fd == owned_fd {
+    if update_owned_fd < TITLE_SESSION_UPDATE_SAME_AS_BASE_FD || update_owned_fd == owned_fd {
         drop(file);
         if update_owned_fd >= 0 && update_owned_fd != owned_fd {
             unsafe { drop(File::from_raw_fd(update_owned_fd)); }
@@ -1209,6 +1213,7 @@ pub unsafe fn peanuts_title_session_create_from_base_and_update_pfs0_owned_fds(
         }
         return TITLE_SESSION_INVALID_ARGUMENT;
     }
+    let update_same_as_base = update_owned_fd == TITLE_SESSION_UPDATE_SAME_AS_BASE_FD;
     let update_file = if update_owned_fd >= 0 {
         Some(unsafe { File::from_raw_fd(update_owned_fd) })
     } else {
@@ -1322,9 +1327,14 @@ pub unsafe fn peanuts_title_session_create_from_base_and_update_pfs0_owned_fds(
         ..AuthenticatedTitleRuntimeConfig::default()
     };
 
+    let update_source_ref: Option<&dyn crate::package::ReadAt> = if update_same_as_base {
+        Some(&source)
+    } else {
+        update_source.as_ref().map(|source| source as &dyn crate::package::ReadAt)
+    };
     let runtime = match AuthenticatedTitleRuntime::load_from_base_and_update_pfs0_sources(
         &source,
-        update_source.as_ref().map(|source| source as &dyn crate::package::ReadAt),
+        update_source_ref,
         prod_key_bytes,
         title_key_bytes,
         config,
