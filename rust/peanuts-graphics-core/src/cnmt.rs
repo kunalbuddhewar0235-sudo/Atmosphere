@@ -170,6 +170,29 @@ fn checked_layout(bytes: &[u8]) -> Result<(Layout, CnmtSummaryFfi), i32> {
     ))
 }
 
+/// Conservative System-pool reservation for the two owned CNMT record vectors.
+/// The validated record counts bound their requested capacities; the 2x factor
+/// covers allocator capacity slack, with fixed space for the parsed summary and
+/// the retained VerifiedCnmt/Arc bookkeeping.
+pub(crate) fn parsed_cnmt_memory_reservation_bytes(bytes: &[u8]) -> Result<u64, i32> {
+    let (layout, _) = checked_layout(bytes)?;
+    let content_bytes = u64::try_from(layout.content_count)
+        .ok()
+        .and_then(|count| count.checked_mul(core::mem::size_of::<CnmtContentRecordFfi>() as u64))
+        .ok_or(CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS)?;
+    let meta_bytes = u64::try_from(layout.meta_count)
+        .ok()
+        .and_then(|count| count.checked_mul(core::mem::size_of::<CnmtContentMetaRecordFfi>() as u64))
+        .ok_or(CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS)?;
+    content_bytes
+        .checked_add(meta_bytes)
+        .and_then(|bytes| bytes.checked_mul(2))
+        .and_then(|bytes| bytes.checked_add(
+            (core::mem::size_of::<ParsedCnmt>() + core::mem::size_of::<VerifiedCnmt>() + 128) as u64
+        ))
+        .ok_or(CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS)
+}
+
 /// Fully owned CNMT result for Rust callers. The trailing digest is present
 /// in the input but is not considered verified by this structural parser.
 /// The summary's verification flag remains clear until a digest-authenticated
