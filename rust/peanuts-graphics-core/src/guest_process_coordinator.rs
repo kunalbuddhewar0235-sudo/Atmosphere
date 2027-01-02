@@ -58,6 +58,7 @@ use crate::package::pfs0::Pfs0Archive;
 use crate::title_program_loader::{
     load_program_nso_with_authenticated_npdm_from_verified_title,
     load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools,
+    load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools_and_ticket_packages,
     AuthenticatedProgramNsoLoadError, LoadedAuthenticatedProgramNso,
 };
 
@@ -434,6 +435,41 @@ impl GuestProcessSessionCoordinator {
         nso_entry_name: &str,
         module_base: u64,
     ) -> Result<LoadedAuthenticatedProgramNso, GuestProcessCoordinatorError> {
+        self.load_authenticated_program_nso_for_process_with_ticket_packages(
+            token,
+            package,
+            &[package],
+            cnmt,
+            catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            program_id_offset,
+            filesystem_index,
+            npdm_entry_name,
+            nso_entry_name,
+            module_base,
+        )
+    }
+
+    /// Variant used when the Program NCA is selected from an update package
+    /// but its matching embedded ticket/certificate pair may reside in the
+    /// base package. Program metadata/catalog reconciliation still uses only
+    /// the selected owning package.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_authenticated_program_nso_for_process_with_ticket_packages(
+        token: &GuestProcessToken,
+        package: &Pfs0Archive<'_>,
+        ticket_packages: &[&Pfs0Archive<'_>],
+        cnmt: &VerifiedCnmt,
+        catalog: &VerifiedPackageCatalog,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        program_id_offset: u8,
+        filesystem_index: usize,
+        npdm_entry_name: &str,
+        nso_entry_name: &str,
+        module_base: u64,
+    ) -> Result<LoadedAuthenticatedProgramNso, GuestProcessCoordinatorError> {
         let process_id = self
             .manager
             .process_id_for_token(token)
@@ -465,8 +501,9 @@ impl GuestProcessSessionCoordinator {
         )?;
 
         let result = match memory_pools.as_ref() {
-            Some(pools) => load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools(
+            Some(pools) => load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools_and_ticket_packages(
                 package,
+                ticket_packages,
                 cnmt,
                 catalog,
                 prod_keys_contents,
@@ -479,8 +516,9 @@ impl GuestProcessSessionCoordinator {
                 module_base,
                 pools,
             ),
-            None => load_program_nso_with_authenticated_npdm_from_verified_title(
+            None => load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools_and_ticket_packages(
                 package,
+                ticket_packages,
                 cnmt,
                 catalog,
                 prod_keys_contents,
