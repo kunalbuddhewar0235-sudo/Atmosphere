@@ -49,8 +49,14 @@ pub enum VerifiedCnmtLoadError {
     SourceRead(SourceReadError),
     Digest(i32),
     DigestMismatch {
+        metadata_nca_entry_name: Option<String>,
         entry_name: String,
         entry_size: u64,
+        raw_title_id: u64,
+        raw_version: u32,
+        raw_content_meta_type: u8,
+        raw_content_count: u16,
+        raw_content_meta_count: u16,
         hashed_bytes: usize,
         calculated_digest: [u8; 32],
         stored_digest: [u8; 32],
@@ -174,7 +180,7 @@ pub fn load_verified_cnmt_from_nca_pfs0(
     entry_name: &str,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     load_verified_cnmt_from_nca_pfs0_inner(
-        verified_data, entry_name, None, CnmtDigestPolicy::RequireMatch,
+        verified_data, entry_name, None, CnmtDigestPolicy::RequireMatch, None,
     )
 }
 
@@ -184,7 +190,7 @@ pub fn load_verified_cnmt_from_nca_pfs0_with_memory_pools(
     memory_pools: &GuestMemoryPools,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     load_verified_cnmt_from_nca_pfs0_inner(
-        verified_data, entry_name, Some(memory_pools), CnmtDigestPolicy::RequireMatch,
+        verified_data, entry_name, Some(memory_pools), CnmtDigestPolicy::RequireMatch, None,
     )
 }
 
@@ -193,12 +199,13 @@ fn load_verified_cnmt_from_nca_pfs0_inner(
     entry_name: &str,
     memory_pools: Option<&GuestMemoryPools>,
     digest_policy: CnmtDigestPolicy,
+    metadata_nca_entry_name: Option<&str>,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     let pfs0 = match memory_pools {
         Some(pools) => Pfs0Archive::parse_with_memory_pools(verified_data, pools),
         None => Pfs0Archive::parse(verified_data),
     }?;
-    load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name, memory_pools, digest_policy)
+    load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name, memory_pools, digest_policy, None)
 }
 
 /// Discover the unique CNMT file in a section-integrity-verified metadata-NCA
@@ -208,7 +215,7 @@ pub fn load_verified_cnmt_from_nca_pfs0_auto(
     verified_data: &NcaVerifiedDataSource<'_>,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     load_verified_cnmt_from_nca_pfs0_auto_inner(
-        verified_data, None, CnmtDigestPolicy::RequireMatch,
+        verified_data, None, CnmtDigestPolicy::RequireMatch, None,
     )
 }
 
@@ -217,7 +224,7 @@ pub fn load_verified_cnmt_from_nca_pfs0_auto_with_memory_pools(
     memory_pools: &GuestMemoryPools,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     load_verified_cnmt_from_nca_pfs0_auto_inner(
-        verified_data, Some(memory_pools), CnmtDigestPolicy::RequireMatch,
+        verified_data, Some(memory_pools), CnmtDigestPolicy::RequireMatch, None,
     )
 }
 
@@ -227,20 +234,24 @@ pub fn load_verified_cnmt_from_nca_pfs0_auto_with_memory_pools(
 /// NCA Sign1 and the selected section's Hierarchical-SHA256 tree have passed.
 pub(crate) fn load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca(
     verified_data: &NcaVerifiedDataSource<'_>,
+    metadata_nca_entry_name: &str,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     load_verified_cnmt_from_nca_pfs0_auto_inner(
         verified_data, None, CnmtDigestPolicy::AllowInheritedDevelopmentDigest,
+        Some(metadata_nca_entry_name),
     )
 }
 
 pub(crate) fn load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca_with_memory_pools(
     verified_data: &NcaVerifiedDataSource<'_>,
     memory_pools: &GuestMemoryPools,
+    metadata_nca_entry_name: &str,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     load_verified_cnmt_from_nca_pfs0_auto_inner(
         verified_data,
         Some(memory_pools),
         CnmtDigestPolicy::AllowInheritedDevelopmentDigest,
+        Some(metadata_nca_entry_name),
     )
 }
 
@@ -248,6 +259,7 @@ fn load_verified_cnmt_from_nca_pfs0_auto_inner(
     verified_data: &NcaVerifiedDataSource<'_>,
     memory_pools: Option<&GuestMemoryPools>,
     digest_policy: CnmtDigestPolicy,
+    metadata_nca_entry_name: Option<&str>,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     let pfs0 = match memory_pools {
         Some(pools) => Pfs0Archive::parse_with_memory_pools(verified_data, pools),
@@ -265,7 +277,9 @@ fn load_verified_cnmt_from_nca_pfs0_auto_inner(
     }
 
     let entry_name = selected.ok_or(VerifiedCnmtLoadError::NoCnmtEntry)?;
-    load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name, memory_pools, digest_policy)
+    load_verified_cnmt_from_pfs0_archive(
+        &pfs0, entry_name, memory_pools, digest_policy, metadata_nca_entry_name,
+    )
 }
 
 fn load_verified_cnmt_from_pfs0_archive(
@@ -273,6 +287,7 @@ fn load_verified_cnmt_from_pfs0_archive(
     entry_name: &str,
     memory_pools: Option<&GuestMemoryPools>,
     digest_policy: CnmtDigestPolicy,
+    metadata_nca_entry_name: Option<&str>,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     let entry = pfs0.entry_source(entry_name)?;
 
@@ -316,8 +331,19 @@ fn load_verified_cnmt_from_pfs0_archive(
         VerifiedCnmtDigestStatus::InheritedDevelopmentDigest
     } else {
         return Err(VerifiedCnmtLoadError::DigestMismatch {
+            metadata_nca_entry_name: metadata_nca_entry_name
+                .map(try_copy_diagnostic_name)
+                .transpose()?,
             entry_name: try_copy_diagnostic_name(entry_name)?,
             entry_size: entry_len,
+            raw_title_id: u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3],
+                bytes[4], bytes[5], bytes[6], bytes[7],
+            ]),
+            raw_version: u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+            raw_content_meta_type: bytes[0x0c],
+            raw_content_count: u16::from_le_bytes([bytes[0x10], bytes[0x11]]),
+            raw_content_meta_count: u16::from_le_bytes([bytes[0x12], bytes[0x13]]),
             hashed_bytes: digest_evidence.hashed_bytes,
             calculated_digest: digest_evidence.calculated_digest,
             stored_digest: digest_evidence.stored_digest,
