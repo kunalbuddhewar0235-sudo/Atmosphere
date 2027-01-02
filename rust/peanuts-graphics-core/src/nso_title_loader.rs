@@ -1,10 +1,10 @@
 //! Verified NCA/PFS0 entry to Rust NSO guest loader integration.
 //!
-//! This API accepts only an NcaVerifiedDataSource, parses PFS0 from that exact
-//! integrity-verified data view, obtains a bounded entry source, parses NSO0,
-//! then validates MOD0 and invokes the transactional NSO mapper with supported
-//! relative RELA/RELR relocations. Symbol resolution, process services and
-//! Horizon process startup remain separate work.
+//! These APIs accept only an NcaVerifiedDataSource and parse PFS0/NSO0 through
+//! bounded views. The single-module diagnostic entry point can inspect/apply
+//! supported relative relocations; the production module-set entry point maps
+//! rtld/main/subsdk/sdk in Horizon order and leaves relocation/symbol linking to
+//! the guest rtld after the complete module set is present.
 
 use crate::{
     guest_memory::GuestMemory,
@@ -12,14 +12,19 @@ use crate::{
     nca_fs_header::NcaVerifiedDataSource,
     nso::{NsoArchive, NsoError},
     nso_loader::{
-        load_nso_module, load_nso_module_with_mod0_relative_relocations,
+        load_nso_module, load_nso_module_with_memory_pools,
+        load_nso_module_with_mod0_relative_relocations,
         load_nso_module_with_mod0_relative_relocations_and_memory_pools,
         LoadedNsoModule, NsoLoadError,
     },
     mod0::Mod0RelocationReport,
     nso_mod0::{parse_nso_mod0, NsoMod0Error, NsoMod0Metadata},
-    package::pfs0::{Pfs0Archive, Pfs0Error},
+    package::{
+        pfs0::{Pfs0Archive, Pfs0Error},
+        ReadAt,
+    },
 };
+use crate::guest_memory::PAGE_SIZE;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NsoTitleLoadError {
@@ -27,6 +32,10 @@ pub enum NsoTitleLoadError {
     Nso(NsoError),
     Mod0(NsoMod0Error),
     GuestLoad(NsoLoadError),
+    InvalidModuleSet,
+    UnsupportedZbicCompression,
+    AllocationFailure,
+    RollbackIncomplete,
 }
 
 impl From<Pfs0Error> for NsoTitleLoadError {
@@ -116,6 +125,198 @@ pub fn load_nso_entry_from_verified_nca_pfs0(
     let entry_source = pfs0.entry_source(entry_name)?;
     let nso = NsoArchive::parse(&entry_source)?;
     Ok(load_nso_module(&nso, memory, module_base)?)
+}
+
+/// Complete NSO image set mapped in the exact order expected by Horizon ldr/rtld.
+/// The first module is the process entry module (rtld when present, otherwise main).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedNsoModuleSet {
+    pub modules: Vec<LoadedNsoModule>,
+    pub entry_point: u64,
+}
+
+const BROWSER_CORE_MODULES: [&str; 10] = [
+    "wkc0", "wkc1", "wkc2", "wkc3", "wkc4",
+    "wkc5", "wkc6", "wkc7", "wkc8", "wkc9",
+];
+const SUBSDK_MODULES: [&str; 10] = [
+    "subsdk0", "subsdk1", "subsdk2", "subsdk3", "subsdk4",
+    "subsdk5", "subsdk6", "subsdk7", "subsdk8", "subsdk9",
+];
+
+fn validate_horizon_nso_layout(
+    nso: &NsoArchive<'_>,
+    allow_zbic_compression: bool,
+) -> Result<(), NsoTitleLoadError> {
+    let header = nso.header();
+    if header.execute_only_memory {
+        return Err(NsoTitleLoadError::InvalidModuleSet);
+    }
+    if header.uses_zbic_compression {
+        // The module-layout contract can identify the one allowed ZBIC case,
+        // but this loader currently supports LZ4 only. Fail closed until the
+        // Switch-native ZBIC decoder is integrated.
+        return if allow_zbic_compression {
+            Err(NsoTitleLoadError::UnsupportedZbicCompression)
+        } else {
+            Err(NsoTitleLoadError::InvalidModuleSet)
+        };
+    }
+    let text = nso.segment(crate::nso::NsoSegmentKind::Text);
+    let rodata = nso.segment(crate::nso::NsoSegmentKind::Rodata);
+    let data = nso.segment(crate::nso::NsoSegmentKind::Data);
+    let page_size = PAGE_SIZE as u64;
+    if text.memory_offset != 0
+        || header.segments.iter().any(|segment| segment.memory_offset % page_size != 0)
+    {
+        return Err(NsoTitleLoadError::InvalidModuleSet);
+    }
+    let text_end = text.memory_offset.checked_add(text.memory_size)
+        .ok_or(NsoTitleLoadError::InvalidModuleSet)?;
+    let rodata_end = rodata.memory_offset.checked_add(rodata.memory_size)
+        .ok_or(NsoTitleLoadError::InvalidModuleSet)?;
+    if text_end > rodata.memory_offset || rodata_end > data.memory_offset {
+        return Err(NsoTitleLoadError::InvalidModuleSet);
+    }
+    Ok(())
+}
+
+fn aligned_module_span(image_size: u64) -> Result<u64, NsoTitleLoadError> {
+    let page_size = PAGE_SIZE as u64;
+    let aligned = image_size.checked_add(page_size - 1)
+        .ok_or(NsoTitleLoadError::InvalidModuleSet)? & !(page_size - 1);
+    if aligned == 0 {
+        return Err(NsoTitleLoadError::InvalidModuleSet);
+    }
+    Ok(aligned)
+}
+
+fn rollback_module_set(
+    memory: &mut GuestMemory,
+    modules: &[LoadedNsoModule],
+) -> Result<(), NsoTitleLoadError> {
+    let mut failed = false;
+    for module in modules.iter().rev() {
+        // BSS is the zero-filled tail of the data mapping, not an
+        // independent mapping; unmap that owning region exactly once.
+        for address in [
+            module.data_address,
+            module.rodata_address,
+            Some(module.text_address),
+        ].into_iter().flatten() {
+            if memory.unmap(address).is_err() {
+                failed = true;
+            }
+        }
+    }
+    if failed { Err(NsoTitleLoadError::RollbackIncomplete) } else { Ok(()) }
+}
+
+fn load_nso_module_set_from_pfs0_source(
+    source: &dyn ReadAt,
+    main_entry_name: &str,
+    memory: &mut GuestMemory,
+    module_base: u64,
+    memory_pools: Option<&GuestMemoryPools>,
+    load_browser_core_dlls: bool,
+) -> Result<LoadedNsoModuleSet, NsoTitleLoadError> {
+    if main_entry_name.is_empty() || module_base % PAGE_SIZE as u64 != 0 {
+        return Err(NsoTitleLoadError::InvalidModuleSet);
+    }
+    let pfs0 = match memory_pools {
+        Some(pools) => Pfs0Archive::parse_with_memory_pools(source, pools)?,
+        None => Pfs0Archive::parse(source)?,
+    };
+    let has_rtld = pfs0.find_entry("rtld").is_some();
+    let has_main = pfs0.find_entry(main_entry_name).is_some();
+    let has_sdk = pfs0.find_entry("sdk").is_some();
+    let has_subsdk = SUBSDK_MODULES.iter().any(|name| pfs0.find_entry(name).is_some());
+    // Atmosphere ldr_process_creation.cpp::CheckAutoLoad checks the ACID
+    // BrowserCore flag itself, even when no wkc file is present.
+    if !has_main
+        || ((has_rtld || has_sdk) && !has_rtld)
+        || ((has_rtld || has_sdk) && load_browser_core_dlls)
+        || (!has_rtld && !has_sdk && has_subsdk && load_browser_core_dlls)
+    {
+        return Err(NsoTitleLoadError::InvalidModuleSet);
+    }
+    let mut module_names = Vec::new();
+    module_names.try_reserve_exact(23)
+        .map_err(|_| NsoTitleLoadError::AllocationFailure)?;
+    module_names.push("rtld");
+    module_names.push(main_entry_name);
+    if load_browser_core_dlls { module_names.extend(BROWSER_CORE_MODULES); }
+    module_names.extend(SUBSDK_MODULES);
+    module_names.push("sdk");
+    let mut modules = Vec::new();
+    modules.try_reserve_exact(module_names.len())
+        .map_err(|_| NsoTitleLoadError::AllocationFailure)?;
+    let mut next_module_base = module_base;
+    let load_result = (|| {
+        for name in module_names {
+            if pfs0.find_entry(name).is_none() { continue; }
+            let entry_source = pfs0.entry_source(name)?;
+            let nso = NsoArchive::parse(&entry_source)?;
+            let allow_zbic_compression =
+                name == main_entry_name && has_rtld && has_sdk;
+            validate_horizon_nso_layout(&nso, allow_zbic_compression)?;
+            // Validate MOD0 but preserve relocation tables for guest rtld.
+            parse_nso_mod0(&nso).map_err(NsoTitleLoadError::Mod0)?;
+            let module = match memory_pools {
+                Some(pools) => load_nso_module_with_memory_pools(
+                    &nso, memory, next_module_base, pools,
+                )?,
+                None => load_nso_module(&nso, memory, next_module_base)?,
+            };
+            // Publish to the rollback ledger immediately after mapping. Any
+            // following arithmetic/layout failure must still unmap this module.
+            modules.push(module);
+            let current = modules.last().ok_or(NsoTitleLoadError::InvalidModuleSet)?;
+            let span = aligned_module_span(current.image_size)?;
+            next_module_base = next_module_base.checked_add(span)
+                .ok_or(NsoTitleLoadError::InvalidModuleSet)?;
+            if next_module_base > crate::guest_memory::GUEST_VIRTUAL_ADDRESS_LIMIT {
+                return Err(NsoTitleLoadError::InvalidModuleSet);
+            }
+        }
+        if modules.is_empty() || modules[0].text_address == 0 {
+            return Err(NsoTitleLoadError::InvalidModuleSet);
+        }
+        Ok(())
+    })();
+    if let Err(error) = load_result {
+        rollback_module_set(memory, &modules)?;
+        return Err(error);
+    }
+    let entry_point = modules[0].text_address;
+    Ok(LoadedNsoModuleSet { modules, entry_point })
+}
+
+/// Load every authenticated ExeFS NSO in the Horizon canonical module order.
+pub fn load_nso_module_set_from_verified_nca_pfs0(
+    verified_data: &NcaVerifiedDataSource<'_>,
+    main_entry_name: &str,
+    memory: &mut GuestMemory,
+    module_base: u64,
+    load_browser_core_dlls: bool,
+) -> Result<LoadedNsoModuleSet, NsoTitleLoadError> {
+    load_nso_module_set_from_pfs0_source(
+        verified_data, main_entry_name, memory, module_base, None, load_browser_core_dlls,
+    )
+}
+
+/// Pool-accounted complete NSO module-set loader for authenticated titles.
+pub fn load_nso_module_set_from_verified_nca_pfs0_and_memory_pools(
+    verified_data: &NcaVerifiedDataSource<'_>,
+    main_entry_name: &str,
+    memory: &mut GuestMemory,
+    module_base: u64,
+    memory_pools: &GuestMemoryPools,
+    load_browser_core_dlls: bool,
+) -> Result<LoadedNsoModuleSet, NsoTitleLoadError> {
+    load_nso_module_set_from_pfs0_source(
+        verified_data, main_entry_name, memory, module_base, Some(memory_pools), load_browser_core_dlls,
+    )
 }
 
 /// Fixed integration contract check for the NCA -> PFS0 -> NSO -> guest path.
@@ -237,21 +438,32 @@ mod tests {
     }
 
     fn make_pfs0_data(nso: &[u8]) -> Vec<u8> {
-        let mut data = vec![0u8; DATA_REGION_SIZE];
-        data[..4].copy_from_slice(b"PFS0");
-        put32(&mut data, 4, 1);
-        put32(&mut data, 8, 9);
+        make_pfs0_entries(&[("main.nso", nso)])
+    }
 
-        let entry = 0x10;
-        put64(&mut data, entry, 0);
-        put64(&mut data, entry + 8, nso.len() as u64);
-        put32(&mut data, entry + 16, 0);
-
-        let strings_offset = 0x10 + 0x18;
-        data[strings_offset..strings_offset + 9].copy_from_slice(b"main.nso\0");
-        let file_data_offset = strings_offset + 9;
-        data[file_data_offset..file_data_offset + nso.len()].copy_from_slice(nso);
-        data
+    fn make_pfs0_entries(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut strings = Vec::new();
+        let mut records = Vec::new();
+        let mut payload = Vec::new();
+        for (name, bytes) in entries {
+            let name_offset = u32::try_from(strings.len()).unwrap();
+            strings.extend_from_slice(name.as_bytes());
+            strings.push(0);
+            records.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+            records.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            records.extend_from_slice(&name_offset.to_le_bytes());
+            records.extend_from_slice(&0u32.to_le_bytes());
+            payload.extend_from_slice(bytes);
+        }
+        let mut archive = Vec::new();
+        archive.extend_from_slice(b"PFS0");
+        archive.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        archive.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        archive.extend_from_slice(&0u32.to_le_bytes());
+        archive.extend_from_slice(&records);
+        archive.extend_from_slice(&strings);
+        archive.extend_from_slice(&payload);
+        archive
     }
 
     fn update_integrity_hashes(
@@ -296,7 +508,8 @@ mod tests {
         let nso = make_nso();
         let pfs0 = make_pfs0_data(&nso);
         let data_start = SECTION_OFFSET + DATA_REGION_OFFSET;
-        storage[data_start..data_start + DATA_REGION_SIZE].copy_from_slice(&pfs0);
+        assert!(pfs0.len() <= DATA_REGION_SIZE);
+        storage[data_start..data_start + pfs0.len()].copy_from_slice(&pfs0);
         update_integrity_hashes(&mut fs_header, &mut storage, data_start);
 
         let info = NcaFileSystemInfoFfi {
@@ -306,6 +519,169 @@ mod tests {
             reserved: 0,
         };
         (fs_header, storage, info)
+    }
+
+
+    #[test]
+    fn maps_all_horizon_modules_in_loader_order_and_preserves_relocations_for_rtld() {
+        let nso = make_nso();
+        let archive_bytes = make_pfs0_entries(&[
+            ("sdk", &nso),
+            ("subsdk0", &nso),
+            ("main", &nso),
+            ("rtld", &nso),
+        ]);
+        let source = SliceSource::new(&archive_bytes);
+        let mut memory = GuestMemory::new(2 * 1024 * 1024).unwrap();
+
+        let loaded = load_nso_module_set_from_pfs0_source(
+            &source, "main", &mut memory, 0x0600_0000, None, false,
+        ).unwrap();
+
+        assert_eq!(loaded.modules.len(), 4);
+        assert_eq!(loaded.entry_point, 0x0600_0000);
+        assert_eq!(loaded.modules[0].module_base, 0x0600_0000); // rtld
+        assert_eq!(loaded.modules[1].module_base, 0x0600_3000); // main
+        assert_eq!(loaded.modules[2].module_base, 0x0600_6000); // subsdk0
+        assert_eq!(loaded.modules[3].module_base, 0x0600_9000); // sdk
+
+        let code = memory.query_memory(0x0600_0000);
+        assert_eq!(code.address, 0x0600_0000);
+        assert_eq!(code.size, PAGE_SIZE as u64);
+        assert_eq!(code.memory_state, crate::guest_memory::MEMORY_STATE_CODE);
+        assert_eq!(code.permissions, crate::guest_memory::Permissions::READ_EXECUTE);
+        let rodata = memory.query_memory(0x0600_1000);
+        assert_eq!(rodata.address, 0x0600_1000);
+        assert_eq!(rodata.size, PAGE_SIZE as u64);
+        assert_eq!(rodata.memory_state, crate::guest_memory::MEMORY_STATE_CODE_DATA);
+        assert_eq!(rodata.permissions, crate::guest_memory::Permissions::READ);
+        let data = memory.query_memory(0x0600_2000);
+        assert_eq!(data.memory_state, crate::guest_memory::MEMORY_STATE_CODE_DATA);
+        assert_eq!(data.permissions, crate::guest_memory::Permissions::READ_WRITE);
+
+        // RELA/RELR addends remain unrelocated for guest rtld to process.
+        let main_data = loaded.modules[1].data_address.unwrap();
+        let mut relative_addend = [0u8; 8];
+        memory.read(main_data + 0x20, &mut relative_addend).unwrap();
+        assert_eq!(u64::from_le_bytes(relative_addend), 0x2030);
+    }
+
+    #[test]
+    fn rejects_zbic_main_until_the_native_decoder_is_available() {
+        let mut zbic_main = make_nso();
+        put32(&mut zbic_main, 0x0c, 0x38 | 0x80);
+        let ordinary = make_nso();
+        let archive_bytes = make_pfs0_entries(&[
+            ("main", &zbic_main),
+            ("rtld", &ordinary),
+            ("sdk", &ordinary),
+        ]);
+        let source = SliceSource::new(&archive_bytes);
+        let mut memory = GuestMemory::new(2 * 1024 * 1024).unwrap();
+        assert_eq!(
+            load_nso_module_set_from_pfs0_source(
+                &source, "main", &mut memory, 0x0600_0000, None, false,
+            ),
+            Err(NsoTitleLoadError::UnsupportedZbicCompression),
+        );
+        assert!(memory.is_empty());
+
+        let invalid_archive = make_pfs0_entries(&[
+            ("main", &ordinary),
+            ("rtld", &zbic_main),
+            ("sdk", &ordinary),
+        ]);
+        let invalid_source = SliceSource::new(&invalid_archive);
+        let mut invalid_memory = GuestMemory::new(2 * 1024 * 1024).unwrap();
+        assert_eq!(
+            load_nso_module_set_from_pfs0_source(
+                &invalid_source, "main", &mut invalid_memory, 0x0600_0000, None, false,
+            ),
+            Err(NsoTitleLoadError::InvalidModuleSet),
+        );
+        assert!(invalid_memory.is_empty());
+    }
+
+    #[test]
+    fn rejects_sdk_without_rtld_before_creating_guest_mappings() {
+        let nso = make_nso();
+        let archive_bytes = make_pfs0_entries(&[("main", &nso), ("sdk", &nso)]);
+        let source = SliceSource::new(&archive_bytes);
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert_eq!(
+            load_nso_module_set_from_pfs0_source(
+                &source, "main", &mut memory, 0x0600_0000, None, false,
+            ),
+            Err(NsoTitleLoadError::InvalidModuleSet),
+        );
+        assert!(memory.is_empty());
+    }
+
+    #[test]
+    fn rejects_browser_core_acid_flag_with_rtld_even_when_no_wkc_file_exists() {
+        let nso = make_nso();
+        let archive_bytes = make_pfs0_entries(&[("rtld", &nso), ("main", &nso)]);
+        let source = SliceSource::new(&archive_bytes);
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert_eq!(
+            load_nso_module_set_from_pfs0_source(
+                &source, "main", &mut memory, 0x0600_0000, None, true,
+            ),
+            Err(NsoTitleLoadError::InvalidModuleSet),
+        );
+        assert!(memory.is_empty());
+    }
+
+    #[test]
+    fn rejects_browser_core_acid_flag_with_subsdk_even_when_no_wkc_file_exists() {
+        let nso = make_nso();
+        let archive_bytes = make_pfs0_entries(&[("main", &nso), ("subsdk0", &nso)]);
+        let source = SliceSource::new(&archive_bytes);
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert_eq!(
+            load_nso_module_set_from_pfs0_source(
+                &source, "main", &mut memory, 0x0600_0000, None, true,
+            ),
+            Err(NsoTitleLoadError::InvalidModuleSet),
+        );
+        assert!(memory.is_empty());
+    }
+
+    #[test]
+    fn rolls_back_previously_mapped_rtld_when_main_nso_is_malformed() {
+        let rtld = make_nso();
+        let bad_main = b"not-an-nso";
+        let archive_bytes = make_pfs0_entries(&[("rtld", &rtld), ("main", bad_main)]);
+        let source = SliceSource::new(&archive_bytes);
+        let mut memory = GuestMemory::new(1024 * 1024).unwrap();
+
+        assert!(load_nso_module_set_from_pfs0_source(
+            &source, "main", &mut memory, 0x0600_0000, None, false,
+        ).is_err());
+        assert!(memory.is_empty());
+        assert_eq!(memory.mapped_bytes(), 0);
+    }
+
+    #[test]
+    fn browser_core_modules_are_loaded_only_when_authorized() {
+        let nso = make_nso();
+        let archive_bytes = make_pfs0_entries(&[("main", &nso), ("wkc0", &nso)]);
+        let source = SliceSource::new(&archive_bytes);
+        let mut disabled_memory = GuestMemory::new(1024 * 1024).unwrap();
+        let disabled = load_nso_module_set_from_pfs0_source(
+            &source, "main", &mut disabled_memory, 0x0600_0000, None, false,
+        ).unwrap();
+        assert_eq!(disabled.modules.len(), 1);
+
+        let mut enabled_memory = GuestMemory::new(1024 * 1024).unwrap();
+        let enabled = load_nso_module_set_from_pfs0_source(
+            &source, "main", &mut enabled_memory, 0x0600_0000, None, true,
+        ).unwrap();
+        assert_eq!(enabled.modules.len(), 2);
+        assert_eq!(enabled.modules[1].module_base, 0x0600_3000);
     }
 
     #[test]
@@ -419,7 +795,15 @@ mod tests {
             &section,
             false,
         );
-        assert_eq!(result.err(), Some(NcaFsHeaderError::IntegrityNotVerified));
+        assert!(matches!(
+            result.err(),
+            Some(NcaFsHeaderError::IntegrityVerificationFailed {
+                error_code: 20,
+                error_name: "DATA_HASH_MISMATCH",
+                mismatch_block_index: Some(0),
+                ..
+            })
+        ));
     }
 
     #[test]

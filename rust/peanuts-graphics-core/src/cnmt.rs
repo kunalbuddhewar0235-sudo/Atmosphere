@@ -15,6 +15,8 @@ pub const CNMT_PARSE_COUNT_OUT_OF_RANGE: i32 = -4;
 pub const CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS: i32 = -5;
 pub const CNMT_PARSE_OUTPUT_CAPACITY_TOO_SMALL: i32 = -6;
 pub const CNMT_PARSE_ALLOCATION_FAILURE: i32 = -7;
+/// The Switch 1 title loader accepts only the NX content-meta platform.
+pub const CNMT_PARSE_UNSUPPORTED_PLATFORM: i32 = -8;
 
 pub const CNMT_HEADER_SIZE: usize = 0x20;
 pub const CNMT_CONTENT_RECORD_SIZE: usize = 0x38;
@@ -113,6 +115,13 @@ fn checked_layout(bytes: &[u8]) -> Result<(Layout, CnmtSummaryFfi), i32> {
         return Err(CNMT_PARSE_HEADER_TOO_SMALL);
     }
 
+    // CNMT ContentMetaPlatform is NX (0) for Switch 1 and Ounce (1) for Switch 2.
+    // Before firmware 17.0.0 this byte was reserved; a Switch 1 CNMT still uses zero.
+    // Reject non-NX metadata instead of interpreting another platform's records.
+    if bytes[0x0d] != 0 {
+        return Err(CNMT_PARSE_UNSUPPORTED_PLATFORM);
+    }
+
     let content_count = usize::from(read_u16(bytes, 0x10));
     let meta_count = usize::from(read_u16(bytes, 0x12));
     if content_count > CNMT_MAXIMUM_RECORD_COUNT || meta_count > CNMT_MAXIMUM_RECORD_COUNT {
@@ -168,6 +177,34 @@ fn checked_layout(bytes: &[u8]) -> Result<(Layout, CnmtSummaryFfi), i32> {
         },
         summary,
     ))
+}
+
+/// Conservative System-pool reservation for the owned CNMT record vectors and
+/// retained verification metadata. The 2x factor covers allocator capacity
+/// slack; fixed overhead accounts for digest evidence, the type-specific
+/// extended-header summary, and VerifiedCnmt/Arc bookkeeping.
+pub(crate) fn parsed_cnmt_memory_reservation_bytes(bytes: &[u8]) -> Result<u64, i32> {
+    let (layout, _) = checked_layout(bytes)?;
+    let content_bytes = u64::try_from(layout.content_count)
+        .ok()
+        .and_then(|count| count.checked_mul(core::mem::size_of::<CnmtContentRecordFfi>() as u64))
+        .ok_or(CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS)?;
+    let meta_bytes = u64::try_from(layout.meta_count)
+        .ok()
+        .and_then(|count| count.checked_mul(core::mem::size_of::<CnmtContentMetaRecordFfi>() as u64))
+        .ok_or(CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS)?;
+    let fixed_metadata_bytes = core::mem::size_of::<ParsedCnmt>()
+        .checked_add(core::mem::size_of::<crate::cnmt_digest::CnmtDigestReport>())
+        .and_then(|bytes| bytes.checked_add(
+            core::mem::size_of::<crate::cnmt_extended_header::CnmtExtendedMetadataSummaryFfi>()
+        ))
+        .and_then(|bytes| bytes.checked_add(128))
+        .ok_or(CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS)? as u64;
+    content_bytes
+        .checked_add(meta_bytes)
+        .and_then(|bytes| bytes.checked_mul(2))
+        .and_then(|bytes| bytes.checked_add(fixed_metadata_bytes))
+        .ok_or(CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS)
 }
 
 /// Fully owned CNMT result for Rust callers. The trailing digest is present
@@ -356,7 +393,7 @@ mod tests {
         put_u64(&mut bytes, 0, 0x0100_abcd_1234_0000);
         put_u32(&mut bytes, 8, 42);
         bytes[0x0c] = 0x80;
-        bytes[0x0d] = 1;
+        bytes[0x0d] = 0;
         put_u16(&mut bytes, 0x0e, extended as u16);
         put_u16(&mut bytes, 0x10, 1);
         put_u16(&mut bytes, 0x12, 1);
@@ -385,6 +422,26 @@ mod tests {
     }
 
     #[test]
+    fn rejects_switch_2_and_unknown_cnmt_platforms() {
+        for platform in [1, 2, u8::MAX] {
+            let mut bytes = fixture();
+            bytes[0x0d] = platform;
+            assert_eq!(parse_cnmt(&bytes), Err(CNMT_PARSE_UNSUPPORTED_PLATFORM));
+        }
+    }
+
+    #[test]
+    fn reservation_includes_digest_and_extended_header_metadata() {
+        let bytes = vec![0u8; CNMT_HEADER_SIZE + CNMT_DIGEST_SIZE];
+        let actual = parsed_cnmt_memory_reservation_bytes(&bytes).unwrap();
+        let expected = core::mem::size_of::<ParsedCnmt>()
+            + core::mem::size_of::<crate::cnmt_digest::CnmtDigestReport>()
+            + core::mem::size_of::<crate::cnmt_extended_header::CnmtExtendedMetadataSummaryFfi>()
+            + 128;
+        assert_eq!(actual, expected as u64);
+    }
+
+    #[test]
     fn parses_plaintext_cnmt_and_matches_cpp_record_contract() {
         let bytes = fixture();
         let mut summary = CnmtSummaryFfi::default();
@@ -409,7 +466,7 @@ mod tests {
         assert_eq!(summary.title_id, 0x0100_abcd_1234_0000);
         assert_eq!(summary.version, 42);
         assert_eq!(summary.content_meta_type, 0x80);
-        assert_eq!(summary.platform, 1);
+        assert_eq!(summary.platform, 0);
         assert_eq!(summary.extended_header_size, 0x0c);
         assert_eq!(summary.content_count, 1);
         assert_eq!(summary.content_meta_count, 1);

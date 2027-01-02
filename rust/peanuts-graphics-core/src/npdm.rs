@@ -27,6 +27,7 @@ const HIGHEST_USER_PRIORITY: i32 = 4;
 const LOWEST_THREAD_PRIORITY: i32 = 63;
 const MAXIMUM_RETAIL_KEY_GENERATION: u32 = 1;
 const PRODUCTION_FLAG: u32 = 1;
+pub const ACID_FLAG_LOAD_BROWSER_CORE_DLL: u32 = 1 << 7;
 const FS_ACCESS_CONTROL_VERSION: u8 = 1;
 const FS_ACCESS_CONTROL_DATA_HEADER_SIZE: usize = 0x1c;
 const FS_ACCESS_CONTROL_DESCRIPTOR_SIZE: usize = 0x2c;
@@ -283,6 +284,7 @@ impl NpdmServiceAccess {
 pub struct AuthenticatedNpdmMetadata {
     thread_affinity: NpdmThreadAffinity,
     program_id: u64,
+    acid_flags: u32,
     signature_key_generation: u32,
     nca_header_signature2_modulus: [u8; RSA2048_BYTES],
     kernel_capabilities: Vec<KernelCapability>,
@@ -298,6 +300,10 @@ pub struct AuthenticatedNpdmMetadata {
 impl AuthenticatedNpdmMetadata {
     pub fn thread_affinity(&self) -> &NpdmThreadAffinity { &self.thread_affinity }
     pub fn program_id(&self) -> u64 { self.program_id }
+    pub fn acid_flags(&self) -> u32 { self.acid_flags }
+    pub fn loads_browser_core_dlls(&self) -> bool {
+        self.acid_flags & ACID_FLAG_LOAD_BROWSER_CORE_DLL != 0
+    }
     pub fn signature_key_generation(&self) -> u32 { self.signature_key_generation }
 
     /// RSA-2048 modulus embedded in the authenticated ACID descriptor for
@@ -1752,6 +1758,7 @@ fn authenticate_with_modulus(
     Ok(AuthenticatedNpdmMetadata {
         thread_affinity: affinity,
         program_id: aci_program_id,
+        acid_flags,
         signature_key_generation: actual_generation,
         nca_header_signature2_modulus,
         kernel_capabilities,

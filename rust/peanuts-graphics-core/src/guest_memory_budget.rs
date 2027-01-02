@@ -74,15 +74,16 @@ pub struct GuestMemoryBudgetPlan {
 pub fn calculate_guest_memory_budget(sample: GuestMemoryBudgetSample) -> GuestMemoryBudgetPlan {
     let flags = (if sample.low_memory { MEMORY_PLAN_FLAG_LOW_MEMORY } else { 0 })
         | (if sample.low_ram_device { MEMORY_PLAN_FLAG_LOW_RAM_DEVICE } else { 0 });
-    let reserve_divisor = if sample.low_ram_device { 3 } else { 4 };
     let effective_cap = if sample.low_ram_device {
         MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES
     } else {
         MAXIMUM_GUEST_MEMORY_BUDGET_BYTES
     };
-    let host_reserve = MINIMUM_HOST_HEADROOM_BYTES
-        .max(sample.memory_threshold_bytes)
-        .max(sample.total_memory_bytes / reserve_divisor);
+    // MemAvailable is already Linux's estimate of memory available without
+    // swapping. Do not subtract another fraction of MemTotal: doing so double
+    // counts host reserve and can disable launches while usable headroom exists.
+    // Preserve the explicit runtime reserve and Android's memory threshold.
+    let host_reserve = MINIMUM_HOST_HEADROOM_BYTES.max(sample.memory_threshold_bytes);
 
     let mut plan = GuestMemoryBudgetPlan {
         status: GuestMemoryBudgetStatus::InvalidSample.code(),
@@ -172,8 +173,8 @@ mod tests {
             512 * 1024 * 1024,
         ));
         assert_eq!(plan.status, 0);
-        assert_eq!(plan.host_reserve_bytes, 2 * 1024 * 1024 * 1024);
-        assert_eq!(plan.guest_memory_budget_bytes, 3 * 1024 * 1024 * 1024);
+        assert_eq!(plan.host_reserve_bytes, MINIMUM_HOST_HEADROOM_BYTES);
+        assert_eq!(plan.guest_memory_budget_bytes, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
     }
 
     #[test]
@@ -190,7 +191,7 @@ mod tests {
 
     #[test]
     fn minimum_aggregate_budget_keeps_cpu_pools_and_gpu_share_viable() {
-        let host_reserve = 2 * 1024 * 1024 * 1024;
+        let host_reserve = MINIMUM_HOST_HEADROOM_BYTES;
         let plan = calculate_guest_memory_budget(sample(
             8 * 1024 * 1024 * 1024,
             host_reserve + MINIMUM_GUEST_MEMORY_BUDGET_BYTES,
@@ -220,7 +221,32 @@ mod tests {
     }
 
     #[test]
-    fn low_ram_device_uses_larger_reserve_and_lower_budget_cap() {
+    fn phone_3a_headroom_is_not_reduced_by_a_second_total_memory_reserve() {
+        let mib = 1024 * 1024;
+        let plan = calculate_guest_memory_budget(sample(7428 * mib, 1924 * mib, 0));
+        assert_eq!(plan.status, GuestMemoryBudgetStatus::Ready.code());
+        assert_eq!(plan.host_reserve_bytes, MINIMUM_HOST_HEADROOM_BYTES);
+        assert_eq!(plan.guest_memory_budget_bytes, 1156 * mib);
+        let (cpu, gpu) = split_guest_memory_backing_budget(plan.guest_memory_budget_bytes);
+        assert_eq!(cpu, 867 * mib);
+        assert_eq!(gpu, 289 * mib);
+    }
+
+    #[test]
+    fn android_memory_threshold_can_raise_the_default_host_reserve() {
+        let threshold = 1024 * 1024 * 1024;
+        let plan = calculate_guest_memory_budget(sample(
+            8 * 1024 * 1024 * 1024,
+            6 * 1024 * 1024 * 1024,
+            threshold,
+        ));
+        assert_eq!(plan.status, GuestMemoryBudgetStatus::Ready.code());
+        assert_eq!(plan.host_reserve_bytes, threshold);
+        assert_eq!(plan.guest_memory_budget_bytes, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
+    }
+
+    #[test]
+    fn low_ram_device_uses_lower_budget_cap() {
         let mut input = sample(
             4 * 1024 * 1024 * 1024,
             3 * 1024 * 1024 * 1024,
@@ -229,7 +255,7 @@ mod tests {
         input.low_ram_device = true;
         let plan = calculate_guest_memory_budget(input);
         assert_eq!(plan.status, 0);
-        assert_eq!(plan.host_reserve_bytes, 4 * 1024 * 1024 * 1024 / 3);
+        assert_eq!(plan.host_reserve_bytes, MINIMUM_HOST_HEADROOM_BYTES);
         assert_eq!(plan.guest_memory_budget_bytes, MAXIMUM_LOW_RAM_GUEST_MEMORY_BUDGET_BYTES);
         assert_eq!(plan.flags & MEMORY_PLAN_FLAG_LOW_RAM_DEVICE, MEMORY_PLAN_FLAG_LOW_RAM_DEVICE);
     }

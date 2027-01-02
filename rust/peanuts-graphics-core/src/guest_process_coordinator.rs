@@ -56,8 +56,8 @@ use crate::cnmt_catalog::VerifiedPackageCatalog;
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::package::pfs0::Pfs0Archive;
 use crate::title_program_loader::{
-    load_program_nso_with_authenticated_npdm_from_verified_title,
-    load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools,
+    load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools_and_ticket_packages,
+    load_program_nso_with_authenticated_npdm_from_authenticated_title_with_ticket_packages,
     AuthenticatedProgramNsoLoadError, LoadedAuthenticatedProgramNso,
 };
 
@@ -434,6 +434,42 @@ impl GuestProcessSessionCoordinator {
         nso_entry_name: &str,
         module_base: u64,
     ) -> Result<LoadedAuthenticatedProgramNso, GuestProcessCoordinatorError> {
+        self.load_authenticated_program_nso_for_process_with_ticket_packages(
+            token,
+            package,
+            &[package],
+            cnmt,
+            catalog,
+            prod_keys_contents,
+            title_keys_contents,
+            program_id_offset,
+            filesystem_index,
+            npdm_entry_name,
+            nso_entry_name,
+            module_base,
+        )
+    }
+
+    /// Variant used when the Program NCA is selected from an update package
+    /// but its matching embedded ticket/certificate pair may reside in the
+    /// base package. Program metadata/catalog reconciliation still uses only
+    /// the selected owning package.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_authenticated_program_nso_for_process_with_ticket_packages(
+        &mut self,
+        token: &GuestProcessToken,
+        package: &Pfs0Archive<'_>,
+        ticket_packages: &[&Pfs0Archive<'_>],
+        cnmt: &VerifiedCnmt,
+        catalog: &VerifiedPackageCatalog,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        program_id_offset: u8,
+        filesystem_index: usize,
+        npdm_entry_name: &str,
+        nso_entry_name: &str,
+        module_base: u64,
+    ) -> Result<LoadedAuthenticatedProgramNso, GuestProcessCoordinatorError> {
         let process_id = self
             .manager
             .process_id_for_token(token)
@@ -465,8 +501,9 @@ impl GuestProcessSessionCoordinator {
         )?;
 
         let result = match memory_pools.as_ref() {
-            Some(pools) => load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools(
+            Some(pools) => load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools_and_ticket_packages(
                 package,
+                ticket_packages,
                 cnmt,
                 catalog,
                 prod_keys_contents,
@@ -479,8 +516,9 @@ impl GuestProcessSessionCoordinator {
                 module_base,
                 pools,
             ),
-            None => load_program_nso_with_authenticated_npdm_from_verified_title(
+            None => load_program_nso_with_authenticated_npdm_from_authenticated_title_with_ticket_packages(
                 package,
+                ticket_packages,
                 cnmt,
                 catalog,
                 prod_keys_contents,
@@ -501,8 +539,8 @@ impl GuestProcessSessionCoordinator {
     ///
     /// The caller must have passed the same GuestMemory to create_process that
     /// it supplied to the production title loader. That memory must contain the
-    /// relocated NSO mappings and a separately mapped writable stack region.
-    /// The entry PC is taken from the loaded NSO text address; stack_base and
+    /// complete ordered NSO module set and a separately mapped writable stack.
+    /// The entry PC is the first loaded module (rtld when present); stack_base and
     /// stack_size identify the caller-selected, page-bounded stack allocation.
     /// No guessed stack size or unauthenticated affinity fields are introduced here.
     ///
@@ -602,39 +640,50 @@ impl GuestProcessSessionCoordinator {
                     GuestProcessError::InvalidState,
                 ));
             }
-            if loaded.module.image_size == 0 {
-                return Err(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid);
-            }
-            let image_end = loaded
-                .module
-                .module_base
-                .checked_add(loaded.module.image_size)
-                .ok_or(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid)?;
-            if loaded.module.text_address < loaded.module.module_base
-                || loaded.module.text_address >= image_end
-            {
-                return Err(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid);
-            }
             let memory = record
                 .session
                 .address_space()
                 .ok_or(GuestProcessCoordinatorError::Process(
                     GuestProcessError::InvalidState,
                 ))?;
-            if !memory.validate_execute(loaded.module.text_address, 4) {
-                return Err(GuestProcessCoordinatorError::LoadedProgramEntryInvalid);
+            let mut previous_module_end = None;
+            for module in loaded.modules() {
+                if module.image_size == 0 {
+                    return Err(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid);
+                }
+                let module_end = module.module_base
+                    .checked_add(module.image_size)
+                    .ok_or(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid)?;
+                if module.text_address < module.module_base
+                    || module.text_address >= module_end
+                    || previous_module_end.is_some_and(|previous_end| {
+                        module.module_base < previous_end
+                    })
+                {
+                    return Err(GuestProcessCoordinatorError::LoadedProgramImageRangeInvalid);
+                }
+                if !memory.validate_execute(module.text_address, 4) {
+                    return Err(GuestProcessCoordinatorError::LoadedProgramEntryInvalid);
+                }
+                previous_module_end = Some(module_end);
             }
             let stack_size_u64 = u64::try_from(stack_size)
                 .map_err(|_| GuestProcessCoordinatorError::LoadedProgramStackInvalid)?;
             let stack_top = stack_base
                 .checked_add(stack_size_u64)
                 .ok_or(GuestProcessCoordinatorError::LoadedProgramStackInvalid)?;
+            let stack_overlaps_module = loaded.modules().any(|module| {
+                module.module_base.checked_add(module.image_size).map_or(
+                    true,
+                    |module_end| stack_base < module_end && stack_top > module.module_base,
+                )
+            });
             if stack_size < 16
                 || stack_base % crate::guest_memory::PAGE_SIZE as u64 != 0
                 || stack_size % crate::guest_memory::PAGE_SIZE != 0
                 || stack_top & 0xF != 0
                 || !memory.validate_write(stack_base, stack_size)
-                || (stack_base < image_end && stack_top > loaded.module.module_base)
+                || stack_overlaps_module
             {
                 return Err(GuestProcessCoordinatorError::LoadedProgramStackInvalid);
             }
@@ -2660,7 +2709,9 @@ mod tests {
                 mapped_segment_count: 1,
                 mapped_bytes: PAGE_SIZE as u64,
             },
+            additional_modules: Vec::new(),
             npdm: metadata,
+            ticket_key_candidate_used: false,
         };
 
         // The same GuestMemory contains the verified loader's executable text
@@ -2883,7 +2934,8 @@ mod tests {
                 assert_eq!(thread.ideal_core_id, i32::from(expected_core));
                 assert_eq!(thread.context.pc, 0x1000);
                 assert_eq!(thread.context.sp, 0x3000);
-                assert_eq!(thread.context.x[0], 0x1234_5678);
+                assert_eq!(thread.context.x[0], 0); // Main thread receives null argument.
+                assert_eq!(thread.context.x[1], u64::from(created.handle));
                 assert_eq!(thread.context.x[18], 0xAABB_CCDD);
                 assert_eq!(thread.context.tpidrro_el0, created.thread_local_region);
                 assert_eq!(thread.processor_slot, Some(created.processor_slot));
@@ -3470,7 +3522,9 @@ mod tests {
                 mapped_segment_count: 1,
                 mapped_bytes: PAGE_SIZE as u64,
             },
+            additional_modules: Vec::new(),
             npdm: metadata,
+            ticket_key_candidate_used: false,
         };
         let mut coordinator = GuestProcessSessionCoordinator::new();
         let mut process = coordinator

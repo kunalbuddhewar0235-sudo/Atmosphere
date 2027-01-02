@@ -33,6 +33,7 @@ use crate::{
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
+    cell::RefCell,
     collections::HashMap,
     fs::File,
     io::Read,
@@ -41,6 +42,12 @@ use std::{
 };
 
 pub const TITLE_SESSION_ABI_VERSION: u32 = 1;
+/// Descriptor sentinel: inspect the base NSP as the update package too.
+pub const TITLE_SESSION_UPDATE_SAME_AS_BASE_FD: i32 = -2;
+/// PeanutsTitleSessionCreateReport.flags: key candidate used, with NCA
+/// Sign1, exact Rights ID, and section HTree validation all passing.
+pub const TITLE_SESSION_CREATE_FLAG_TICKET_KEY_CANDIDATE_USED: u32 = 1 << 0;
+
 pub const TITLE_SESSION_OK: i32 = 0;
 pub const TITLE_SESSION_INVALID_ARGUMENT: i32 = -1;
 pub const TITLE_SESSION_INVALID_FD: i32 = -2;
@@ -70,6 +77,9 @@ pub struct PeanutsTitleSessionCreateReport {
     pub program_id: u64,
     pub entry_point: u64,
     pub guest_memory_budget_bytes: u64,
+    /// Bit flags describing non-fatal, cryptographically constrained loader paths.
+    pub flags: u32,
+    pub reserved: u32,
 }
 
 /// Rust-computed guest-memory plan. Android passes only raw ActivityManager
@@ -161,6 +171,25 @@ struct ActiveTitleSession {
 
 static NEXT_SESSION_HANDLE: AtomicU64 = AtomicU64::new(1);
 static SESSION_CREATION_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    // The Android loader retrieves the error on the same worker thread that
+    // performed the synchronous creation call. Thread-local storage prevents
+    // a later session attempt from overwriting this caller's failure detail.
+    static LAST_TITLE_SESSION_LOAD_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Take the detailed reason produced by the most recent failed authenticated
+/// title load on the current thread.
+pub fn take_last_title_session_load_error() -> Option<String> {
+    LAST_TITLE_SESSION_LOAD_ERROR.with(|last_error| last_error.borrow_mut().take())
+}
+
+fn set_last_title_session_load_error(detail: Option<String>) {
+    LAST_TITLE_SESSION_LOAD_ERROR.with(|last_error| {
+        *last_error.borrow_mut() = detail;
+    });
+}
 static SESSION_REGISTRY: OnceLock<Mutex<HashMap<u64, ActiveTitleSession>>> = OnceLock::new();
 
 // Host input must not contend with the session registry: bounded guest CPU
@@ -848,6 +877,9 @@ fn runtime_error_status(error: &AuthenticatedTitleRuntimeError) -> i32 {
         AuthenticatedTitleRuntimeError::MemoryPools(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Catalog(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::MetadataNcaDiscovery(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::PatchMetadataDiscovery(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::TitleContentResolve(_) => TITLE_SESSION_LOAD_FAILED,
+        AuthenticatedTitleRuntimeError::UpdateDoesNotMatchBaseApplication => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Pfs0(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::Process(_) => TITLE_SESSION_LOAD_FAILED,
         AuthenticatedTitleRuntimeError::ThreadPolicy(_) => TITLE_SESSION_LOAD_FAILED,
@@ -997,9 +1029,10 @@ pub unsafe fn peanuts_title_session_trim_cached_guest_memory(
     }
 }
 
-/// Adaptive title creation. The same Rust-computed plan is passed directly to
-/// process-owned GuestMemory creation. A rejected plan closes the transferred
-/// descriptor and returns before NSP parsing or guest-memory construction.
+/// Backward-compatible single-NSP memory-sample entry point.
+///
+/// # Safety
+/// Same ownership and pointer requirements as the base/update memory-sample API.
 pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
     owned_fd: i32,
     prod_keys: *const u8,
@@ -1014,7 +1047,38 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
     output: *mut PeanutsTitleSessionCreateReport,
     plan_output: *mut PeanutsGuestMemoryBudgetReport,
 ) -> i32 {
+    unsafe {
+        peanuts_title_session_create_from_base_and_update_pfs0_owned_fds_with_memory_sample(
+            owned_fd, -1, prod_keys, prod_keys_size, title_keys, title_keys_size,
+            total_memory_bytes, available_memory_bytes, memory_threshold_bytes,
+            low_memory, low_ram_device, output, plan_output,
+        )
+    }
+}
+
+/// Adaptive title creation. The same Rust-computed plan is passed directly to
+/// process-owned GuestMemory creation. A rejected plan closes the transferred
+/// descriptor and returns before NSP parsing or guest-memory construction.
+pub unsafe fn peanuts_title_session_create_from_base_and_update_pfs0_owned_fds_with_memory_sample(
+    owned_fd: i32,
+    update_owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    total_memory_bytes: u64,
+    available_memory_bytes: u64,
+    memory_threshold_bytes: u64,
+    low_memory: u32,
+    low_ram_device: u32,
+    output: *mut PeanutsTitleSessionCreateReport,
+    plan_output: *mut PeanutsGuestMemoryBudgetReport,
+) -> i32 {
+    set_last_title_session_load_error(None);
     if owned_fd < 0 {
+        if update_owned_fd >= 0 {
+            unsafe { drop(File::from_raw_fd(update_owned_fd)); }
+        }
         if let Some(output) = unsafe { output.as_mut() } {
             write_create_report(output, TITLE_SESSION_INVALID_FD);
         }
@@ -1030,6 +1094,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
 
     if output.is_null() {
         unsafe { drop(File::from_raw_fd(owned_fd)); }
+        if update_owned_fd >= 0 && update_owned_fd != owned_fd {
+            unsafe { drop(File::from_raw_fd(update_owned_fd)); }
+        }
         if let Some(plan) = unsafe { plan_output.as_mut() } {
             *plan = PeanutsGuestMemoryBudgetReport {
                 abi_version: TITLE_SESSION_ABI_VERSION,
@@ -1055,7 +1122,13 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
         *plan_output = plan;
     }
     if plan_status != TITLE_SESSION_OK {
+        set_last_title_session_load_error(Some(format!(
+            "GUEST_MEMORY_PLAN_REJECTED: status={plan_status}; total={total_memory_bytes}; available={available_memory_bytes}; threshold={memory_threshold_bytes}; low_memory={low_memory}; low_ram_device={low_ram_device}"
+        )));
         unsafe { drop(File::from_raw_fd(owned_fd)); }
+        if update_owned_fd >= 0 && update_owned_fd != owned_fd {
+            unsafe { drop(File::from_raw_fd(update_owned_fd)); }
+        }
         unsafe { write_create_report(&mut *output, plan_status); }
         return plan_status;
     }
@@ -1066,8 +1139,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
     let (cpu_guest_memory_budget_bytes, _) =
         split_guest_memory_backing_budget(plan.guest_memory_budget_bytes);
     let status = unsafe {
-        peanuts_title_session_create_from_pfs0_owned_fd(
+        peanuts_title_session_create_from_base_and_update_pfs0_owned_fds(
             owned_fd,
+            update_owned_fd,
             prod_keys,
             prod_keys_size,
             title_keys,
@@ -1084,12 +1158,10 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample
     status
 }
 
-/// Load a complete NSP/PFS0 title and retain its process runtime.
+/// Backward-compatible single-NSP entry point.
 ///
 /// # Safety
-/// owned_fd must be an open descriptor transferred to this function; it is
-/// closed on all return paths. Key pointers must reference their declared
-/// readable byte ranges. output must point to one writable report structure.
+/// Same ownership and pointer requirements as the base/update entry point.
 pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
     owned_fd: i32,
     prod_keys: *const u8,
@@ -1099,16 +1171,63 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
     guest_memory_budget_bytes: u64,
     output: *mut PeanutsTitleSessionCreateReport,
 ) -> i32 {
+    unsafe {
+        peanuts_title_session_create_from_base_and_update_pfs0_owned_fds(
+            owned_fd, -1, prod_keys, prod_keys_size, title_keys, title_keys_size,
+            guest_memory_budget_bytes, output,
+        )
+    }
+}
+
+/// Load a base NSP and an optional separate update NSP and retain its process
+/// runtime. Use -1 for no update, or TITLE_SESSION_UPDATE_SAME_AS_BASE_FD
+/// when the selected NSP contains both the base Application and Patch.
+///
+/// # Safety
+/// Both nonnegative descriptors are independently owned and transferred to
+/// this function. They are closed on every return path. Key pointers must
+/// reference their declared readable byte ranges and output must be writable.
+pub unsafe fn peanuts_title_session_create_from_base_and_update_pfs0_owned_fds(
+    owned_fd: i32,
+    update_owned_fd: i32,
+    prod_keys: *const u8,
+    prod_keys_size: usize,
+    title_keys: *const u8,
+    title_keys_size: usize,
+    guest_memory_budget_bytes: u64,
+    output: *mut PeanutsTitleSessionCreateReport,
+) -> i32 {
+    set_last_title_session_load_error(None);
     if owned_fd < 0 {
+        if update_owned_fd >= 0 {
+            unsafe { drop(File::from_raw_fd(update_owned_fd)); }
+        }
         if let Some(output) = unsafe { output.as_mut() } {
             write_create_report(output, TITLE_SESSION_INVALID_FD);
         }
         return TITLE_SESSION_INVALID_FD;
     }
-
     let file = unsafe { File::from_raw_fd(owned_fd) };
+    if update_owned_fd < TITLE_SESSION_UPDATE_SAME_AS_BASE_FD || update_owned_fd == owned_fd {
+        drop(file);
+        if update_owned_fd >= 0 && update_owned_fd != owned_fd {
+            unsafe { drop(File::from_raw_fd(update_owned_fd)); }
+        }
+        set_last_title_session_load_error(Some("UPDATE_PACKAGE_DESCRIPTOR_INVALID".to_owned()));
+        if let Some(output) = unsafe { output.as_mut() } {
+            write_create_report(output, TITLE_SESSION_INVALID_ARGUMENT);
+        }
+        return TITLE_SESSION_INVALID_ARGUMENT;
+    }
+    let update_same_as_base = update_owned_fd == TITLE_SESSION_UPDATE_SAME_AS_BASE_FD;
+    let update_file = if update_owned_fd >= 0 {
+        Some(unsafe { File::from_raw_fd(update_owned_fd) })
+    } else {
+        None
+    };
     let Some(output_ref) = (unsafe { output.as_mut() }) else {
         drop(file);
+        drop(update_file);
         return TITLE_SESSION_INVALID_ARGUMENT;
     };
     write_create_report(output_ref, TITLE_SESSION_INVALID_ARGUMENT);
@@ -1119,6 +1238,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         || title_keys_size > MAXIMUM_TITLE_KEYS_BYTES
         || (title_keys_size != 0 && title_keys.is_null())
     {
+        set_last_title_session_load_error(Some(format!(
+            "KEY_INPUT_VALIDATION_FAILED: prod_keys_bytes={prod_keys_size}; title_keys_bytes={title_keys_size}"
+        )));
         output_ref.status = TITLE_SESSION_INVALID_KEYS;
         return TITLE_SESSION_INVALID_KEYS;
     }
@@ -1129,10 +1251,39 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
     let _creation_reservation = match SessionCreationReservation::try_acquire() {
         Ok(reservation) => reservation,
         Err(status) => {
+            let detail_kind = if status == TITLE_SESSION_ALREADY_ACTIVE {
+                "TITLE_SESSION_ALREADY_ACTIVE_OR_CREATION_IN_PROGRESS"
+            } else {
+                "SESSION_CREATION_RESERVATION_FAILED"
+            };
+            set_last_title_session_load_error(Some(format!(
+                "{detail_kind}: status={status}"
+            )));
             output_ref.status = status;
             return status;
         }
     };
+
+    // Reject an already-active runtime before opening/parsing another package.
+    // The creation reservation prevents a competing creator from inserting a
+    // new session between this check and the final registry insertion.
+    let has_active_session = match registry().lock() {
+        Ok(sessions) => !sessions.is_empty(),
+        Err(_) => {
+            set_last_title_session_load_error(Some(
+                "TITLE_SESSION_REGISTRY_POISONED_BEFORE_LOAD".to_owned(),
+            ));
+            output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
+            return TITLE_SESSION_REGISTRY_POISONED;
+        }
+    };
+    if has_active_session {
+        set_last_title_session_load_error(Some(
+            "TITLE_SESSION_ALREADY_ACTIVE; STOP IT BEFORE LOADING ANOTHER".to_owned(),
+        ));
+        output_ref.status = TITLE_SESSION_ALREADY_ACTIVE;
+        return TITLE_SESSION_ALREADY_ACTIVE;
+    }
 
     let prod_key_bytes = unsafe { core::slice::from_raw_parts(prod_keys, prod_keys_size) };
     let title_key_bytes = if title_keys_size == 0 {
@@ -1143,10 +1294,26 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
 
     let source = match FileSource::from_file(file) {
         Ok(source) => source,
-        Err(_) => {
+        Err(error) => {
+            set_last_title_session_load_error(Some(format!(
+                "BASE_PACKAGE_SOURCE_OPEN_FAILED: {error:?}"
+            )));
             output_ref.status = TITLE_SESSION_SOURCE_OPEN_FAILED;
             return TITLE_SESSION_SOURCE_OPEN_FAILED;
         }
+    };
+    let update_source = match update_file {
+        Some(file) => match FileSource::from_file(file) {
+            Ok(source) => Some(source),
+            Err(error) => {
+                set_last_title_session_load_error(Some(format!(
+                    "UPDATE_PACKAGE_SOURCE_OPEN_FAILED: {error:?}"
+                )));
+                output_ref.status = TITLE_SESSION_SOURCE_OPEN_FAILED;
+                return TITLE_SESSION_SOURCE_OPEN_FAILED;
+            }
+        },
+        None => None,
     };
 
     let memory_budget = if guest_memory_budget_bytes == 0 {
@@ -1155,6 +1322,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         guest_memory_budget_bytes
     };
     if memory_budget == 0 || memory_budget > MAXIMUM_TITLE_GUEST_MEMORY_BUDGET_BYTES {
+        set_last_title_session_load_error(Some(format!(
+            "GUEST_MEMORY_BUDGET_INVALID: {memory_budget}"
+        )));
         output_ref.status = TITLE_SESSION_INVALID_ARGUMENT;
         return TITLE_SESSION_INVALID_ARGUMENT;
     }
@@ -1163,8 +1333,14 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         ..AuthenticatedTitleRuntimeConfig::default()
     };
 
-    let runtime = match AuthenticatedTitleRuntime::load_from_pfs0_source(
+    let update_source_ref: Option<&dyn crate::package::ReadAt> = if update_same_as_base {
+        Some(&source)
+    } else {
+        update_source.as_ref().map(|source| source as &dyn crate::package::ReadAt)
+    };
+    let runtime = match AuthenticatedTitleRuntime::load_from_base_and_update_pfs0_sources(
         &source,
+        update_source_ref,
         prod_key_bytes,
         title_key_bytes,
         config,
@@ -1172,6 +1348,18 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         Ok(runtime) => runtime,
         Err(error) => {
             let status = runtime_error_status(&error);
+            let detail = match &error {
+                AuthenticatedTitleRuntimeError::MetadataNcaDiscovery(discovery) => {
+                    discovery.diagnostic_summary()
+                }
+                AuthenticatedTitleRuntimeError::PatchMetadataDiscovery(discovery) => {
+                    format!("PATCH_METADATA_DISCOVERY:{discovery:?}")
+                }
+                other => format!("{other:?}"),
+            };
+            set_last_title_session_load_error(Some(format!(
+                "AUTHENTICATED_RUNTIME_LOAD_FAILED: {detail}"
+            )));
             output_ref.status = status;
             return status;
         }
@@ -1182,6 +1370,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         Err(_) => {
             let mut runtime = runtime;
             let _ = runtime.stop_and_release();
+            set_last_title_session_load_error(Some(
+                "TITLE_SESSION_SECURE_ENTROPY_UNAVAILABLE".to_owned(),
+            ));
             output_ref.status = TITLE_SESSION_ENTROPY_UNAVAILABLE;
             return TITLE_SESSION_ENTROPY_UNAVAILABLE;
         }
@@ -1192,6 +1383,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         None => {
             let mut runtime = runtime;
             let _ = runtime.stop_and_release();
+            set_last_title_session_load_error(Some(
+                "TITLE_SESSION_HANDLE_SPACE_EXHAUSTED".to_owned(),
+            ));
             output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
             return TITLE_SESSION_HANDLE_EXHAUSTED;
         }
@@ -1202,6 +1396,9 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         Err(_) => {
             let mut runtime = runtime;
             let _ = runtime.stop_and_release();
+            set_last_title_session_load_error(Some(
+                "TITLE_SESSION_REGISTRY_POISONED_DURING_PUBLISH".to_owned(),
+            ));
             output_ref.status = TITLE_SESSION_REGISTRY_POISONED;
             return TITLE_SESSION_REGISTRY_POISONED;
         }
@@ -1220,6 +1417,20 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         output_ref.status = TITLE_SESSION_HANDLE_EXHAUSTED;
         return TITLE_SESSION_HANDLE_EXHAUSTED;
     }
+    // HashMap::insert may otherwise allocate infallibly at the final publish
+    // step, after the complete title has already consumed guest memory. Admit
+    // the single registry entry explicitly so OOM follows the normal rollback
+    // path and releases all runtime/pool leases.
+    if sessions.try_reserve(1).is_err() {
+        drop(sessions);
+        let mut runtime = runtime;
+        let _ = runtime.stop_and_release();
+        set_last_title_session_load_error(Some(
+            "TITLE_SESSION_REGISTRY_ALLOCATION_FAILED".to_owned(),
+        ));
+        output_ref.status = TITLE_SESSION_LOAD_FAILED;
+        return TITLE_SESSION_LOAD_FAILED;
+    }
 
     let mut input_state = match hid_input_state().lock() {
         Ok(state) => state,
@@ -1235,6 +1446,11 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
 
     let program_id = runtime.program_id();
     let entry_point = runtime.entry_point();
+    let create_flags = if runtime.ticket_key_candidate_used() {
+        TITLE_SESSION_CREATE_FLAG_TICKET_KEY_CANDIDATE_USED
+    } else {
+        0
+    };
     sessions.insert(
         handle,
         ActiveTitleSession {
@@ -1253,6 +1469,8 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         program_id,
         entry_point,
         guest_memory_budget_bytes: memory_budget,
+        flags: create_flags,
+        reserved: 0,
     };
     TITLE_SESSION_OK
 }
@@ -1905,7 +2123,7 @@ pub unsafe fn peanuts_title_session_stop_and_release(
 
 pub fn abi_self_check() -> bool {
     core::mem::size_of::<usize>() == 8
-        && core::mem::size_of::<PeanutsTitleSessionCreateReport>() == 40
+        && core::mem::size_of::<PeanutsTitleSessionCreateReport>() == 48
         && core::mem::size_of::<PeanutsTitleSessionStepReport>() == 56
         && MAXIMUM_TITLE_INSTRUCTION_BUDGET_PER_SLICE == 1_000_000
         && MAXIMUM_ACTIVE_TITLE_SESSIONS == 1
@@ -1933,6 +2151,7 @@ mod tests {
     };
 
     static NEXT_TEMP_FILE: AtomicU64 = AtomicU64::new(0);
+    static SESSION_REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn temporary_package_path() -> std::path::PathBuf {
         std::env::temp_dir().join(format!(
@@ -1958,6 +2177,26 @@ mod tests {
     }
 
     #[test]
+    fn title_load_error_diagnostics_are_isolated_per_thread() {
+        set_last_title_session_load_error(Some("first-worker-error".to_owned()));
+
+        let other_thread = std::thread::spawn(|| {
+            assert_eq!(take_last_title_session_load_error(), None);
+            set_last_title_session_load_error(Some("second-worker-error".to_owned()));
+            assert_eq!(
+                take_last_title_session_load_error().as_deref(),
+                Some("second-worker-error"),
+            );
+        });
+        other_thread.join().unwrap();
+
+        assert_eq!(
+            take_last_title_session_load_error().as_deref(),
+            Some("first-worker-error"),
+        );
+    }
+
+    #[test]
     fn opaque_handle_allocator_is_monotonic_and_nonzero() {
         let first = next_session_handle().unwrap();
         let second = next_session_handle().unwrap();
@@ -1967,6 +2206,9 @@ mod tests {
 
     #[test]
     fn creation_reservation_prevents_parallel_large_address_space_allocations() {
+        let _guard = SESSION_REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let first = SessionCreationReservation::try_acquire().unwrap();
         assert_eq!(
             SessionCreationReservation::try_acquire().err(),
@@ -1974,6 +2216,84 @@ mod tests {
         );
         drop(first);
         assert!(SessionCreationReservation::try_acquire().is_ok());
+    }
+
+    #[test]
+    fn active_title_registry_snapshot_reads_real_pooled_runtime_and_clears_on_release() {
+        let _guard = SESSION_REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(registry().lock().unwrap().is_empty());
+
+        let runtime = crate::authenticated_title_runtime::tests::
+            initialized_runtime_with_memory_pools();
+        let entropy = OsSecureEntropy::open().unwrap();
+        let handle = next_session_handle().unwrap();
+        {
+            let mut sessions = registry().lock().unwrap();
+            sessions.insert(handle, ActiveTitleSession {
+                runtime,
+                entropy,
+                slices_completed: 0,
+            });
+        }
+        *hid_input_state().lock().unwrap() = HidInputState::default();
+        HID_INPUT_SESSION_HANDLE.store(handle, Ordering::Release);
+
+        let (snapshot, plan) = title_memory_pool_snapshot(handle).unwrap();
+        assert!(snapshot.application_gameplay_used_bytes >= crate::guest_memory::PAGE_SIZE as u64);
+        assert_eq!(snapshot.backing_budget_limit_bytes, plan.host_constrained_budget_bytes);
+        assert!(snapshot.total_used_bytes <= snapshot.backing_budget_limit_bytes);
+        assert_eq!(active_title_session_handle(), Some(handle));
+
+        // Exercise the same public stepping API used by the Android CPU worker.
+        // The fixture begins with a NOP and then exits through SVC #EXIT_PROCESS.
+        let mut first_step = PeanutsTitleSessionStepReport::default();
+        assert_eq!(
+            unsafe { peanuts_title_session_run_slice(handle, 1, &mut first_step) },
+            TITLE_SESSION_OK,
+        );
+        assert_eq!(first_step.status, TITLE_SESSION_OK);
+        assert_eq!(first_step.slices_completed, 1);
+        assert_eq!(
+            first_step.process_state,
+            u32::from(GuestProcessState::Ready as u8),
+        );
+
+        let mut exit_step = PeanutsTitleSessionStepReport::default();
+        assert_eq!(
+            unsafe { peanuts_title_session_run_slice(handle, 1, &mut exit_step) },
+            TITLE_SESSION_OK,
+        );
+        assert_eq!(exit_step.slices_completed, 2);
+        assert_eq!(
+            exit_step.process_state,
+            u32::from(GuestProcessState::Stopped as u8),
+        );
+
+        let (second_path, second_fd) = create_temporary_file(b"not a package");
+        let keys = [b'k'];
+        let mut second_report = PeanutsTitleSessionCreateReport::default();
+        let second_status = unsafe {
+            peanuts_title_session_create_from_pfs0_owned_fd(
+                second_fd,
+                keys.as_ptr(),
+                keys.len(),
+                core::ptr::null(),
+                0,
+                0,
+                &mut second_report,
+            )
+        };
+        assert_eq!(second_status, TITLE_SESSION_ALREADY_ACTIVE);
+        assert_eq!(second_report.status, TITLE_SESSION_ALREADY_ACTIVE);
+        assert!(take_last_title_session_load_error()
+            .is_some_and(|detail| detail.contains("TITLE_SESSION_ALREADY_ACTIVE")));
+        std::fs::remove_file(second_path).unwrap();
+
+        assert_eq!(unsafe { peanuts_title_session_stop_and_release(handle) }, TITLE_SESSION_OK);
+        assert_eq!(active_title_session_handle(), None);
+        assert_eq!(title_memory_pool_snapshot(handle), Err(TITLE_SESSION_NOT_FOUND));
     }
 
     #[test]
@@ -2075,6 +2395,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_fd_and_initializes_output_report() {
+        set_last_title_session_load_error(Some("stale diagnostic".to_owned()));
         let mut report = PeanutsTitleSessionCreateReport::default();
         let status = unsafe {
             peanuts_title_session_create_from_pfs0_owned_fd(
@@ -2091,6 +2412,7 @@ mod tests {
         assert_eq!(report.abi_version, TITLE_SESSION_ABI_VERSION);
         assert_eq!(report.status, TITLE_SESSION_INVALID_FD);
         assert_eq!(report.session_handle, 0);
+        assert_eq!(take_last_title_session_load_error(), None);
     }
 
     #[test]
@@ -2156,6 +2478,9 @@ mod tests {
 
     #[test]
     fn rejects_guest_memory_budget_above_device_limit() {
+        let _guard = SESSION_REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (path, fd) = create_temporary_file(b"not a package");
         let keys = [b'k'];
         let mut report = PeanutsTitleSessionCreateReport::default();

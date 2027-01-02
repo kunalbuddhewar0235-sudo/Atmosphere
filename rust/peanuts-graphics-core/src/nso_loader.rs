@@ -64,17 +64,19 @@ fn backing_bytes_for_region(size: u64) -> Result<u64, NsoLoadError> {
 
 fn check_region_budget(
     memory: &GuestMemory,
-    size: u64,
-    initialize_bytes: bool,
+    mapped_size: u64,
+    initialized_size: u64,
 ) -> Result<(), NsoLoadError> {
-    let mapped_after = memory.mapped_bytes().checked_add(size)
+    let mapped_after = memory.mapped_bytes().checked_add(mapped_size)
         .ok_or(NsoLoadError::Memory(MemoryError::BudgetExceeded))?;
     if mapped_after > memory.budget_bytes() {
         return Err(NsoLoadError::Memory(MemoryError::BudgetExceeded));
     }
 
-    if initialize_bytes {
-        let required = backing_bytes_for_region(size)?;
+    if initialized_size != 0 {
+        // BSS is part of the mapped RW extent but remains demand-zero. Only
+        // segment bytes actually populated from the NSO consume backing.
+        let required = backing_bytes_for_region(initialized_size)?;
         let committed_after = memory.committed_bytes().checked_add(required)
             .ok_or(NsoLoadError::Memory(MemoryError::BackingBudgetExceeded))?;
         if committed_after > memory.backing_budget_bytes() {
@@ -106,12 +108,24 @@ fn map_region(
     base: u64,
     size: u64,
     permissions: Permissions,
-    initialize_bytes: bool,
+    initialized_size: u64,
 ) -> Result<(), NsoLoadError> {
     if size == 0 { return Ok(()); }
-    check_region_budget(memory, size, initialize_bytes)?;
-    let host_size = usize::try_from(size).map_err(|_| NsoLoadError::AddressOverflow)?;
-    memory.map(base, host_size, permissions, None)?;
+    let page_size = PAGE_SIZE as u64;
+    if base % page_size != 0 {
+        return Err(NsoLoadError::InvalidModuleLayout);
+    }
+    let aligned_size = size.checked_add(page_size - 1)
+        .ok_or(NsoLoadError::AddressOverflow)?
+        & !(page_size - 1);
+    let host_size = usize::try_from(aligned_size)
+        .map_err(|_| NsoLoadError::AddressOverflow)?;
+    check_region_budget(memory, aligned_size, initialized_size)?;
+    if permissions.execute {
+        memory.map_code_static(base, host_size, permissions)?;
+    } else {
+        memory.map_code_data(base, host_size, permissions)?;
+    }
     mapped_bases.push(base);
     Ok(())
 }
@@ -177,6 +191,7 @@ fn map_and_populate_segment(
     archive: &NsoArchive<'_>,
     module_base: u64,
     kind: NsoSegmentKind,
+    additional_zero_size: u64,
     memory_pools: Option<&GuestMemoryPools>,
 ) -> Result<Option<u64>, NsoLoadError> {
     let segment = archive.segment(kind);
@@ -185,6 +200,11 @@ fn map_and_populate_segment(
 
     if segment.memory_size == 0 {
         verify_empty_segment(archive, kind)?;
+    }
+
+    let mapped_extent = segment.memory_size.checked_add(additional_zero_size)
+        .ok_or(NsoLoadError::AddressOverflow)?;
+    if mapped_extent == 0 {
         return Ok(None);
     }
 
@@ -192,23 +212,26 @@ fn map_and_populate_segment(
         memory,
         mapped_bases,
         address,
-        segment.memory_size,
+        mapped_extent,
         segment_permissions(kind, archive.header().execute_only_memory),
-        true,
+        segment.memory_size,
     )?;
 
-    if segment.compressed {
-        // The LZ4 decoder allocates a full transient output buffer. Charge that
-        // allocation before decoding; the lease remains live until the output
-        // Vec has been copied into guest pages and dropped.
-        let _temporary_reservation = memory_pools
-            .map(|pools| pools.reserve_application_temporary(segment.memory_size))
-            .transpose()?;
-        let output = archive.decompress_lz4_segment(kind, segment.memory_size)?;
-        memory.initialize(address, &output)?;
-    } else {
-        populate_uncompressed_segment(memory, address, archive, kind)?;
+    if segment.memory_size != 0 {
+        if segment.compressed {
+            // The LZ4 decoder allocates a full transient output buffer. Charge
+            // that allocation before decoding, then release it after copying.
+            let _temporary_reservation = memory_pools
+                .map(|pools| pools.reserve_application_temporary(segment.memory_size))
+                .transpose()?;
+            let output = archive.decompress_lz4_segment(kind, segment.memory_size)?;
+            memory.initialize(address, &output)?;
+        } else {
+            populate_uncompressed_segment(memory, address, archive, kind)?;
+        }
     }
+    // additional_zero_size is the NSO BSS tail and remains demand-zero in the
+    // same page-aligned RW mapping as .data.
     Ok(Some(address))
 }
 
@@ -220,40 +243,9 @@ fn load_nso_module_inner(
     mapped_before: u64,
     memory_pools: Option<&GuestMemoryPools>,
 ) -> Result<LoadedNsoModule, NsoLoadError> {
-    let text_address = map_and_populate_segment(
-        memory, mapped_bases, archive, module_base, NsoSegmentKind::Text, memory_pools,
-    )?.ok_or(NsoLoadError::InvalidModuleLayout)?;
-
-    let rodata_address = map_and_populate_segment(
-        memory, mapped_bases, archive, module_base, NsoSegmentKind::Rodata, memory_pools,
-    )?;
-    let data_address = map_and_populate_segment(
-        memory, mapped_bases, archive, module_base, NsoSegmentKind::Data, memory_pools,
-    )?;
-
-    let data = archive.segment(NsoSegmentKind::Data);
-    let bss_offset = data.memory_offset.checked_add(data.memory_size)
-        .ok_or(NsoLoadError::AddressOverflow)?;
-    let bss_address = module_base.checked_add(bss_offset)
-        .ok_or(NsoLoadError::AddressOverflow)?;
-    let bss_size = archive.header().bss_size;
-    if bss_size != 0 {
-        map_region(
-            memory,
-            mapped_bases,
-            bss_address,
-            bss_size,
-            Permissions::READ_WRITE,
-            false,
-        )?;
-    }
-
-    let mapped_segment_count = 1
-        + (if rodata_address.is_some() { 1 } else { 0 })
-        + (if data_address.is_some() { 1 } else { 0 });
-
-    // MOD0 and its dynamic pointers are image-relative. Preserve one checked
-    // span that includes all segment ends and the optional BSS extent.
+    // Validate the complete virtual range before the first mapping. An image
+    // that wraps or exceeds Horizon's user address space must leave no partial
+    // segment mappings behind.
     let mut image_size = 0u64;
     for segment in &archive.header().segments {
         let segment_end = segment.memory_offset
@@ -261,9 +253,42 @@ fn load_nso_module_inner(
             .ok_or(NsoLoadError::AddressOverflow)?;
         image_size = image_size.max(segment_end);
     }
+    let data = archive.segment(NsoSegmentKind::Data);
+    let bss_offset = data.memory_offset.checked_add(data.memory_size)
+        .ok_or(NsoLoadError::AddressOverflow)?;
+    let bss_size = archive.header().bss_size;
     let bss_end = bss_offset.checked_add(bss_size)
         .ok_or(NsoLoadError::AddressOverflow)?;
     image_size = image_size.max(bss_end);
+    let image_end = module_base.checked_add(image_size)
+        .ok_or(NsoLoadError::AddressOverflow)?;
+    if image_end > crate::guest_memory::GUEST_VIRTUAL_ADDRESS_LIMIT {
+        return Err(NsoLoadError::InvalidModuleLayout);
+    }
+
+    let text_address = map_and_populate_segment(
+        memory, mapped_bases, archive, module_base,
+        NsoSegmentKind::Text, 0, memory_pools,
+    )?.ok_or(NsoLoadError::InvalidModuleLayout)?;
+
+    let rodata_address = map_and_populate_segment(
+        memory, mapped_bases, archive, module_base,
+        NsoSegmentKind::Rodata, 0, memory_pools,
+    )?;
+    let data_address = map_and_populate_segment(
+        memory, mapped_bases, archive, module_base,
+        NsoSegmentKind::Data, bss_size, memory_pools,
+    )?;
+
+    let data = archive.segment(NsoSegmentKind::Data);
+    let bss_offset = data.memory_offset.checked_add(data.memory_size)
+        .ok_or(NsoLoadError::AddressOverflow)?;
+    let bss_address = module_base.checked_add(bss_offset)
+        .ok_or(NsoLoadError::AddressOverflow)?;
+
+    let mapped_segment_count = 1
+        + (if rodata_address.is_some() { 1 } else { 0 })
+        + (if data_address.is_some() { 1 } else { 0 });
 
     Ok(LoadedNsoModule {
         module_base,
@@ -628,7 +653,9 @@ mod tests {
         assert_eq!(loaded.data_address, Some(base + 0x2000));
         assert_eq!(loaded.bss_address, Some(base + 0x2004));
         assert_eq!(loaded.mapped_segment_count, 3);
-        assert_eq!(loaded.mapped_bytes, 4 + 4 + 4 + 0x80);
+        assert_eq!(loaded.mapped_bytes, (PAGE_SIZE * 3) as u64);
+        assert_eq!(memory.region_count(), 3);
+        assert_eq!(memory.mapped_bytes(), (PAGE_SIZE * 3) as u64);
 
         let mut text = [0u8; 4];
         memory.read(loaded.text_address, &mut text).unwrap();
@@ -779,8 +806,8 @@ mod tests {
         let mut memory = GuestMemory::new(1024 * 1024).unwrap();
 
         assert_eq!(
-            load_nso_module(&archive, &mut memory, u64::MAX - 1),
-            Err(NsoLoadError::Memory(MemoryError::AddressOverflow))
+            load_nso_module(&archive, &mut memory, u64::MAX - (PAGE_SIZE as u64 - 1)),
+            Err(NsoLoadError::AddressOverflow)
         );
         assert!(memory.is_empty());
         assert_eq!(memory.mapped_bytes(), 0);
@@ -981,7 +1008,10 @@ mod tests {
         let bytes = fixture();
         let source = SliceSource::new(&bytes);
         let archive = NsoArchive::parse(&source).unwrap();
-        let mut memory = GuestMemory::new(8192).unwrap();
+        // Keep address-space capacity above the three page-aligned NSO
+        // segments so this test isolates backing-page exhaustion only.
+        let mut memory = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
+        memory.set_backing_budget_limit(PAGE_SIZE as u64);
 
         assert_eq!(
             load_nso_module(&archive, &mut memory, 0x0500_0000),

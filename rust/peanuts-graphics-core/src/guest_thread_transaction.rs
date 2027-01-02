@@ -234,6 +234,26 @@ impl GuestThreadResourceManager {
             }
         };
 
+        if let Err(error) = process.set_ready_thread_entry_arguments(
+            thread_id,
+            0,
+            u64::from(handle),
+        ) {
+            let cleanup = self.rollback_registered_thread_resources(
+                process,
+                thread_id,
+                Some(handle),
+                processor_slot,
+                thread_local_region,
+                GuestThreadState::Ready,
+            );
+            return Err(if cleanup {
+                GuestThreadTransactionError::Process(error)
+            } else {
+                GuestThreadTransactionError::RollbackIncomplete
+            });
+        }
+
         let tls_handle_address = match thread_local_region.checked_add(
             crate::guest_memory::THREAD_LOCAL_REGION_THREAD_HANDLE_OFFSET as u64,
         ) {
@@ -962,6 +982,34 @@ mod tests {
             requested_core: 0,
         }).unwrap();
         (process, plan)
+    }
+
+    #[test]
+    fn main_thread_receives_null_and_its_own_handle_as_entry_arguments() {
+        let mut memory = GuestMemory::new((PAGE_SIZE * 8) as u64).unwrap();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, None).unwrap();
+        memory.map(0x8000, PAGE_SIZE, Permissions::READ_WRITE, None).unwrap();
+
+        let mut process = GuestProcessSession::new();
+        process.create(memory).unwrap();
+        process.bind_address_space_owner(0x44).unwrap();
+        process.begin_loading().unwrap();
+        process.finish_loading().unwrap();
+
+        let mut manager = GuestThreadResourceManager::new().unwrap();
+        let created = manager.create_main_thread(
+            &mut process,
+            1,
+            A64State { pc: 0x1000, sp: 0x9000, ..A64State::default() },
+            20,
+            0,
+        ).unwrap();
+
+        let main = process.thread(1).unwrap();
+        assert_eq!(main.context.x[0], 0);
+        assert_eq!(main.context.x[1], u64::from(created.handle));
+        assert_eq!(main.context.tpidrro_el0, created.thread_local_region);
+        assert_eq!(process.resolve_thread_handle(created.handle), Ok(1));
     }
 
     #[test]

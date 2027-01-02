@@ -6,7 +6,7 @@ use crate::guest_memory_pools::GuestMemoryPools;
 const FS_HEADER_SIZE: usize = 0x200;
 const HASH_SIZE: usize = 0x20;
 const SECTOR_SIZE: u64 = 0x200;
-const MAX_HASH_BLOCK_SIZE: u32 = 1024 * 1024;
+const MINIMUM_SECTION_START_SECTOR: u64 = 0xC00 / SECTOR_SIZE;
 const EXPECTED_LAYER_COUNT: u32 = 2;
 const HASH_TYPE_HIERARCHICAL_SHA256: u8 = 2;
 const ENCRYPTION_NONE: u8 = 1;
@@ -24,7 +24,6 @@ const ERROR_INVALID_LAYER_COUNT: i32 = 11;
 const ERROR_INVALID_BLOCK_SIZE: i32 = 12;
 const ERROR_INVALID_REGION: i32 = 13;
 const ERROR_REGIONS_OVERLAP: i32 = 14;
-const ERROR_HASH_REGION_TOO_LARGE: i32 = 15;
 const ERROR_HASH_REGION_TOO_SMALL: i32 = 16;
 const ERROR_ALLOCATION_FAILURE: i32 = 17;
 const ERROR_SOURCE_READ_FAILURE: i32 = 18;
@@ -87,7 +86,7 @@ struct Layout {
     section_offset: u64,
     hash_offset: u64,
     data_offset: u64,
-    hash_size: usize,
+    hash_size: u64,
     data_size: u64,
     block_size: usize,
     block_count: u64,
@@ -163,7 +162,7 @@ fn parse_layout(
 
     let start_sector = u64::from(fs_info.start_sector);
     let end_sector = u64::from(fs_info.end_sector);
-    if start_sector == 0 || end_sector <= start_sector {
+    if start_sector < MINIMUM_SECTION_START_SECTOR || end_sector <= start_sector {
         return Err(ERROR_INVALID_SECTION_RANGE);
     }
     let section_offset = start_sector.checked_mul(SECTOR_SIZE)
@@ -177,12 +176,10 @@ fn parse_layout(
     }
 
     let block_size_u32 = read_u32(header, 0x28);
-    if block_size_u32 == 0
-        || !block_size_u32.is_power_of_two()
-        || block_size_u32 < HASH_SIZE as u32
-        || block_size_u32 > MAX_HASH_BLOCK_SIZE
-        || block_size_u32 % HASH_SIZE as u32 != 0
-    {
+    // Atmosphère validates the native field as a nonzero power of two.
+    // Do not impose a smaller emulator-only cap; data is hashed in bounded
+    // windows below, even when a retail block exceeds the window size.
+    if block_size_u32 == 0 || !block_size_u32.is_power_of_two() {
         return Err(ERROR_INVALID_BLOCK_SIZE);
     }
     if read_u32(header, 0x2c) != EXPECTED_LAYER_COUNT {
@@ -199,13 +196,6 @@ fn parse_layout(
     }
 
     let block_size = block_size_u32 as usize;
-    if hash_region.size > u64::from(block_size_u32) {
-        return Err(ERROR_HASH_REGION_TOO_LARGE);
-    }
-    if hash_region.size % HASH_SIZE as u64 != 0 {
-        return Err(ERROR_INVALID_REGION);
-    }
-
     let block_count = data_region.size / u64::from(block_size_u32)
         + if data_region.size % u64::from(block_size_u32) != 0 { 1 } else { 0 };
     let required_hash_bytes = block_count.checked_mul(HASH_SIZE as u64)
@@ -218,7 +208,7 @@ fn parse_layout(
         .ok_or(ERROR_INVALID_REGION)?;
     let data_offset = section_offset.checked_add(data_region.offset)
         .ok_or(ERROR_INVALID_REGION)?;
-    let hash_size = usize::try_from(hash_region.size).map_err(|_| ERROR_INVALID_REGION)?;
+    let hash_size = hash_region.size;
 
     Ok(Layout {
         section_offset,
@@ -251,10 +241,6 @@ fn constant_time_equal(lhs: &[u8; HASH_SIZE], rhs: &[u8]) -> bool {
     difference == 0
 }
 
-fn hash(bytes: &[u8]) -> [u8; HASH_SIZE] {
-    crate::sha256::digest(bytes)
-}
-
 fn verify_inner_with_reader<F>(
     header: &[u8],
     fs_info: NcaFileSystemInfoFfi,
@@ -271,10 +257,20 @@ where
         Err(error) => return failure(error, 0, NO_MISMATCH),
     };
 
-    // Reserve the exact hash-tree and one-block scratch footprint before
-    // allocating either buffer. The lease is held through the complete
-    // integrity walk and is released on every return path.
-    let scratch_bytes = match layout.hash_size.checked_add(layout.block_size)
+    // Atmosphere's HierarchicalSha256Storage accepts a hash region containing
+    // one digest per data block; the region is not limited to one hash block.
+    // Stream its master-hash pass and then verify data in bounded hash windows,
+    // so large retail NCAs do not require materializing their entire hash tree.
+    const HASH_WINDOW_BYTES: usize = 64 * 1024;
+    const DATA_WINDOW_BYTES: usize = 64 * 1024;
+    let hash_window_capacity = match usize::try_from(
+        layout.hash_size.min(HASH_WINDOW_BYTES as u64)
+    ) {
+        Ok(value) if value >= HASH_SIZE => value,
+        _ => return failure(ERROR_INVALID_REGION, 0, NO_MISMATCH),
+    };
+    let scratch_bytes = match hash_window_capacity
+        .checked_add(DATA_WINDOW_BYTES)
         .and_then(|bytes| bytes.checked_add(2 * 64))
         .and_then(|bytes| u64::try_from(bytes).ok())
     {
@@ -289,63 +285,129 @@ where
         None => None,
     };
 
-    let mut hash_bytes = Vec::new();
-    if hash_bytes.try_reserve_exact(layout.hash_size).is_err() {
+    let mut hash_window = Vec::new();
+    if hash_window.try_reserve_exact(hash_window_capacity).is_err() {
         return failure(ERROR_ALLOCATION_FAILURE, 0, NO_MISMATCH);
     }
-    hash_bytes.resize(layout.hash_size, 0);
+    hash_window.resize(hash_window_capacity, 0);
 
-    let mut block_bytes = Vec::new();
-    if block_bytes.try_reserve_exact(layout.block_size).is_err() {
+    let mut data_window = Vec::new();
+    if data_window.try_reserve_exact(DATA_WINDOW_BYTES).is_err() {
         return failure(ERROR_ALLOCATION_FAILURE, 0, NO_MISMATCH);
     }
-    block_bytes.resize(layout.block_size, 0);
+    data_window.resize(DATA_WINDOW_BYTES, 0);
 
-    if !read_exact(layout.hash_offset, &mut hash_bytes) {
-        return failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH);
+    // First authenticate the complete hash region against the FS-header
+    // master hash. Do not trust any per-block digest before this succeeds.
+    let mut hasher = crate::sha256::Sha256::new();
+    let mut hash_region_consumed = 0u64;
+    while hash_region_consumed < layout.hash_size {
+        let remaining = layout.hash_size - hash_region_consumed;
+        let current_size = core::cmp::min(remaining, hash_window_capacity as u64) as usize;
+        let absolute_offset = match layout.hash_offset.checked_add(hash_region_consumed) {
+            Some(value) => value,
+            None => return failure(ERROR_INVALID_REGION, 0, NO_MISMATCH),
+        };
+        if !read_exact(absolute_offset, &mut hash_window[..current_size]) {
+            return failure(ERROR_SOURCE_READ_FAILURE, 0, NO_MISMATCH);
+        }
+        hasher.update(&hash_window[..current_size]);
+        hash_region_consumed += current_size as u64;
     }
-    let master_hash = hash(&hash_bytes);
+
+    let master_hash = hasher.finalize();
     if !constant_time_equal(&master_hash, &header[0x08..0x28]) {
         return failure(ERROR_MASTER_HASH_MISMATCH, 0, NO_MISMATCH);
     }
 
+    // After the master hash authenticates the hash table, read bounded digest
+    // windows and compare each one with its corresponding data block.
+    let digests_per_window = (hash_window_capacity / HASH_SIZE) as u64;
+    if digests_per_window == 0 {
+        return failure(ERROR_INVALID_REGION, 0, NO_MISMATCH);
+    }
     let mut blocks_verified = 0u64;
-    for block_index in 0..layout.block_count {
-        let block_offset = match block_index.checked_mul(layout.block_size as u64) {
+    while blocks_verified < layout.block_count {
+        let current_block_count = core::cmp::min(
+            layout.block_count - blocks_verified,
+            digests_per_window,
+        );
+        let current_hash_bytes = match usize::try_from(current_block_count)
+            .ok()
+            .and_then(|count| count.checked_mul(HASH_SIZE))
+        {
             Some(value) => value,
             None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
         };
-        let absolute_block_offset = match layout.data_offset.checked_add(block_offset) {
+        let hash_byte_offset = match blocks_verified
+            .checked_mul(HASH_SIZE as u64)
+            .and_then(|offset| layout.hash_offset.checked_add(offset))
+        {
             Some(value) => value,
             None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
         };
-        let remaining = layout.data_size - block_offset;
-        let current_size = core::cmp::min(remaining, layout.block_size as u64) as usize;
-        if !read_exact(
-            absolute_block_offset,
-            &mut block_bytes[..current_size],
-        ) {
+        if !read_exact(hash_byte_offset, &mut hash_window[..current_hash_bytes]) {
             return failure(ERROR_SOURCE_READ_FAILURE, blocks_verified, NO_MISMATCH);
         }
 
-        let calculated_hash = hash(&block_bytes[..current_size]);
-        let expected_offset = match usize::try_from(block_index)
-            .ok()
-            .and_then(|index| index.checked_mul(HASH_SIZE))
-        {
-            Some(value) => value,
-            None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
-        };
-        let expected_end = match expected_offset.checked_add(HASH_SIZE) {
-            Some(value) => value,
-            None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
-        };
-        if expected_end > hash_bytes.len()
-            || !constant_time_equal(&calculated_hash, &hash_bytes[expected_offset..expected_end])
-        {
-            return failure(ERROR_DATA_HASH_MISMATCH, blocks_verified, block_index);
+        let window_first_block = blocks_verified;
+        for window_index in 0..current_block_count {
+            // Keep the batch base stable while blocks_verified advances after
+            // each successful comparison in this window.
+            let block_index = match window_first_block.checked_add(window_index) {
+                Some(value) => value,
+                None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+            };
+            let block_offset = match block_index.checked_mul(layout.block_size as u64) {
+                Some(value) => value,
+                None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+            };
+            let absolute_block_offset = match layout.data_offset.checked_add(block_offset) {
+                Some(value) => value,
+                None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+            };
+            let remaining = layout.data_size - block_offset;
+            let current_size = core::cmp::min(remaining, layout.block_size as u64);
+            let mut data_hasher = crate::sha256::Sha256::new();
+            let mut block_consumed = 0u64;
+            while block_consumed < current_size {
+                let chunk_size = core::cmp::min(
+                    current_size - block_consumed,
+                    data_window.len() as u64,
+                ) as usize;
+                let chunk_offset = match absolute_block_offset.checked_add(block_consumed) {
+                    Some(value) => value,
+                    None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+                };
+                if !read_exact(chunk_offset, &mut data_window[..chunk_size]) {
+                    return failure(ERROR_SOURCE_READ_FAILURE, blocks_verified, NO_MISMATCH);
+                }
+                data_hasher.update(&data_window[..chunk_size]);
+                block_consumed += chunk_size as u64;
+            }
+
+            let calculated_hash = data_hasher.finalize();
+            let expected_offset = match usize::try_from(window_index)
+                .ok()
+                .and_then(|index| index.checked_mul(HASH_SIZE))
+            {
+                Some(value) => value,
+                None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+            };
+            let expected_end = match expected_offset.checked_add(HASH_SIZE) {
+                Some(value) => value,
+                None => return failure(ERROR_INVALID_REGION, blocks_verified, NO_MISMATCH),
+            };
+            if expected_end > current_hash_bytes
+                || !constant_time_equal(
+                    &calculated_hash,
+                    &hash_window[expected_offset..expected_end],
+                )
+            {
+                return failure(ERROR_DATA_HASH_MISMATCH, blocks_verified, block_index);
+            }
+            blocks_verified += 1;
         }
-        blocks_verified += 1;
     }
 
     NcaSectionIntegrityResultFfi {
@@ -546,6 +608,104 @@ mod tests {
     }
 
     #[test]
+    fn verifies_hash_region_larger_than_hash_block_with_bounded_reads() {
+        let mut header = [0u8; FS_HEADER_SIZE];
+        header[2] = 1;
+        header[3] = HASH_TYPE_HIERARCHICAL_SHA256;
+        header[4] = ENCRYPTION_NONE;
+        header[0x28..0x2c].copy_from_slice(&32u32.to_le_bytes());
+        header[0x2c..0x30].copy_from_slice(&EXPECTED_LAYER_COUNT.to_le_bytes());
+        header[0x30..0x38].copy_from_slice(&0u64.to_le_bytes());
+        header[0x38..0x40].copy_from_slice(&64u64.to_le_bytes());
+        header[0x40..0x48].copy_from_slice(&64u64.to_le_bytes());
+        header[0x48..0x50].copy_from_slice(&64u64.to_le_bytes());
+
+        let info = NcaFileSystemInfoFfi {
+            start_sector: 6,
+            end_sector: 7,
+            hash_sectors: 0,
+            reserved: 0,
+        };
+        let mut section = vec![0u8; 0x200];
+        section[64..96].fill(0x11);
+        section[96..128].fill(0x22);
+        let first_hash = crate::sha256::digest(&section[64..96]);
+        let second_hash = crate::sha256::digest(&section[96..128]);
+        section[..HASH_SIZE].copy_from_slice(&first_hash);
+        section[HASH_SIZE..HASH_SIZE * 2].copy_from_slice(&second_hash);
+        let master_hash = crate::sha256::digest(&section[..64]);
+        header[0x08..0x28].copy_from_slice(&master_hash);
+
+        let source = SliceSource::new(&section);
+        let result = verify_nca_section_integrity_from_source(
+            &header,
+            info,
+            0xE00,
+            &source,
+            false,
+        );
+        assert_eq!(result.error, ERROR_NONE);
+        assert_eq!(result.blocks_verified, 2);
+    }
+
+    #[test]
+    fn verifies_hash_and_data_regions_across_the_64k_window_boundary() {
+        const BLOCK_COUNT: usize = (64 * 1024 / HASH_SIZE) + 1;
+        const DATA_SIZE: usize = BLOCK_COUNT * 32;
+        const HASH_OFFSET: usize = 0;
+        const HASH_SIZE_BYTES: usize = BLOCK_COUNT * HASH_SIZE;
+        const DATA_OFFSET: usize = (HASH_SIZE_BYTES + 0x1ff) & !0x1ff;
+        const SECTION_SIZE: usize = DATA_OFFSET + DATA_SIZE;
+        let section_sectors = SECTION_SIZE.div_ceil(SECTOR_SIZE as usize);
+
+        let mut header = [0u8; FS_HEADER_SIZE];
+        header[2] = 1;
+        header[3] = HASH_TYPE_HIERARCHICAL_SHA256;
+        header[4] = ENCRYPTION_NONE;
+        header[0x28..0x2c].copy_from_slice(&32u32.to_le_bytes());
+        header[0x2c..0x30].copy_from_slice(&EXPECTED_LAYER_COUNT.to_le_bytes());
+        header[0x30..0x38].copy_from_slice(&(HASH_OFFSET as u64).to_le_bytes());
+        header[0x38..0x40].copy_from_slice(&(HASH_SIZE_BYTES as u64).to_le_bytes());
+        header[0x40..0x48].copy_from_slice(&(DATA_OFFSET as u64).to_le_bytes());
+        header[0x48..0x50].copy_from_slice(&(DATA_SIZE as u64).to_le_bytes());
+
+        let mut section = vec![0u8; section_sectors * SECTOR_SIZE as usize];
+        let mut hash_table = vec![0u8; HASH_SIZE_BYTES];
+        for block_index in 0..BLOCK_COUNT {
+            let block_start = DATA_OFFSET + block_index * 32;
+            for (byte_index, byte) in section[block_start..block_start + 32].iter_mut().enumerate() {
+                *byte = (block_index as u8)
+                    .wrapping_mul(37)
+                    .wrapping_add((byte_index as u8).wrapping_mul(13));
+            }
+            let digest = crate::sha256::digest(&section[block_start..block_start + 32]);
+            let digest_start = block_index * HASH_SIZE;
+            hash_table[digest_start..digest_start + HASH_SIZE].copy_from_slice(&digest);
+        }
+        section[HASH_OFFSET..HASH_OFFSET + HASH_SIZE_BYTES].copy_from_slice(&hash_table);
+        header[0x08..0x28].copy_from_slice(&crate::sha256::digest(&hash_table));
+
+        let info = NcaFileSystemInfoFfi {
+            start_sector: 6,
+            end_sector: 6 + section_sectors as u32,
+            hash_sectors: 0,
+            reserved: 0,
+        };
+        let source = SliceSource::new(&section);
+        let nca_entry_size = 6 * SECTOR_SIZE + section.len() as u64;
+        let result = verify_nca_section_integrity_from_source(
+            &header,
+            info,
+            nca_entry_size,
+            &source,
+            false,
+        );
+
+        assert_eq!(result.error, ERROR_NONE);
+        assert_eq!(result.blocks_verified, BLOCK_COUNT as u64);
+    }
+
+    #[test]
     fn rejects_invalid_or_unsupported_header_modes() {
         let header = valid_header();
         let info = NcaFileSystemInfoFfi { start_sector: 6, end_sector: 46, hash_sectors: 0, reserved: 0 };
@@ -564,10 +724,68 @@ mod tests {
         let mut header = valid_header();
         let info = NcaFileSystemInfoFfi { start_sector: u32::MAX, end_sector: u32::MAX, hash_sectors: 0, reserved: 0 };
         assert_eq!(parse_layout(&header, info, u64::MAX, false), Err(ERROR_INVALID_SECTION_RANGE));
+        let header_overlap = NcaFileSystemInfoFfi { start_sector: 5, end_sector: 46, hash_sectors: 0, reserved: 0 };
+        assert_eq!(parse_layout(&header, header_overlap, 0x10000, false), Err(ERROR_INVALID_SECTION_RANGE));
         let info = NcaFileSystemInfoFfi { start_sector: 6, end_sector: 46, hash_sectors: 0, reserved: 0 };
         assert_eq!(parse_layout(&header, info, 0x1000, false), Err(ERROR_SECTION_OUT_OF_BOUNDS));
         header[0x40..0x48].copy_from_slice(&0x208u64.to_le_bytes());
         assert_eq!(parse_layout(&header, info, 0x10000, false), Err(ERROR_REGIONS_OVERLAP));
+    }
+
+    #[test]
+    fn accepts_switch_power_of_two_hash_blocks_above_one_mib_with_bounded_scratch() {
+        let mut header = valid_header();
+        let block_size = 2 * 1024 * 1024usize;
+        header[0x28..0x2c].copy_from_slice(&(block_size as u32).to_le_bytes());
+        let data_size = block_size as u64 + 1;
+        header[0x48..0x50].copy_from_slice(&data_size.to_le_bytes());
+        let section_size = 0x202000u64;
+        let info = NcaFileSystemInfoFfi {
+            start_sector: 6,
+            end_sector: 6 + (section_size / SECTOR_SIZE) as u32,
+            hash_sectors: 0,
+            reserved: 0,
+        };
+        let entry_size = 0xC00 + section_size;
+        let layout = parse_layout(&header, info, entry_size, false).unwrap();
+        assert_eq!(layout.block_count, 2);
+
+        let mut storage = vec![0u8; entry_size as usize];
+        let data_start = layout.data_offset as usize;
+        for (index, byte) in storage[data_start..data_start + data_size as usize]
+            .iter_mut()
+            .enumerate()
+        {
+            *byte = (index.wrapping_mul(19).wrapping_add(7) & 0xff) as u8;
+        }
+        let hash_start = layout.hash_offset as usize;
+        for block_index in 0..layout.block_count {
+            let block_offset = block_index as usize * block_size;
+            let current_size = core::cmp::min(
+                data_size - block_offset as u64,
+                block_size as u64,
+            ) as usize;
+            let digest = crate::sha256::digest(
+                &storage[data_start + block_offset..data_start + block_offset + current_size],
+            );
+            let digest_start = hash_start + block_index as usize * HASH_SIZE;
+            storage[digest_start..digest_start + HASH_SIZE].copy_from_slice(&digest);
+        }
+        let master_hash = crate::sha256::digest(
+            &storage[hash_start..hash_start + layout.hash_size as usize],
+        );
+        header[0x08..0x28].copy_from_slice(&master_hash);
+
+        let result = verify_inner_with_reader(
+            &header,
+            info,
+            entry_size,
+            |offset, destination| read_memory(&storage, offset, destination),
+            false,
+            None,
+        );
+        assert_eq!(result.error, ERROR_NONE);
+        assert_eq!(result.blocks_verified, 2);
     }
 
     #[test]
@@ -647,7 +865,7 @@ mod tests {
         }
 
         let master_digest = crate::sha256::digest(
-            &storage[hash_start..hash_start + layout.hash_size],
+            &storage[hash_start..hash_start + layout.hash_size as usize],
         );
         header[0x08..0x28].copy_from_slice(&master_digest);
         (header, info, storage, layout)
@@ -926,7 +1144,8 @@ mod tests {
             APPLET_GAMEPLAY_DEFAULT_BYTES,
         ).unwrap();
         let pools = GuestMemoryPools::try_new(plan).unwrap();
-        let scratch_bytes = (layout.hash_size + layout.block_size + 128) as u64;
+        let scratch_bytes = (core::cmp::min(layout.hash_size, 64 * 1024) as usize
+            + 64 * 1024 + 128) as u64;
         let filler_bytes = SYSTEM_CORE_DISCIPLINE_BYTES - scratch_bytes + 1;
         let filler = pools.reserve_system_core(filler_bytes).unwrap();
 

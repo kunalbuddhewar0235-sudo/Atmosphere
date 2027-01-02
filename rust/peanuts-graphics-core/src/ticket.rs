@@ -16,8 +16,9 @@ pub const TICKET_COMMON_TITLE_KEY_SIZE: usize = 0x10;
 pub const TICKET_FORMAT_VERSION: u8 = 2;
 pub const MAXIMUM_TICKET_FILE_SIZE: usize = 1024 * 1024;
 
-// Fixed TicketBody_v2 layout from ES. Signature identifiers are BE32;
-// all multibyte fields inside the body are little-endian.
+// Switch .tik SignatureBlock type is a little-endian u32. Multibyte fields
+// inside TicketBody_v2 are also little-endian. Concatenated .cert records use
+// a separate big-endian SignatureBlock format handled by ticket_pki.rs.
 const ISSUER_OFFSET: usize = 0x000;
 const TITLE_KEY_BLOCK_OFFSET: usize = 0x040;
 const FORMAT_VERSION_OFFSET: usize = 0x140;
@@ -125,6 +126,7 @@ pub enum TicketParseError {
     UnsupportedSignatureType(u32),
     TruncatedSignatureEnvelope,
     TruncatedTicketBody,
+    InvalidSectionHeaderOffset,
     UnexpectedTicketSize,
     UnsupportedFormatVersion(u8),
     UnsupportedTitleKeyType(u8),
@@ -140,6 +142,7 @@ pub struct ParsedTicket<'a> {
     signature_type: TicketSignatureType,
     title_key_type: TicketTitleKeyType,
     signature_body_offset: usize,
+    signed_body_end_offset: usize,
 }
 
 impl<'a> ParsedTicket<'a> {
@@ -177,12 +180,11 @@ impl<'a> ParsedTicket<'a> {
         &self.bytes[start..self.signature_body_offset]
     }
 
-    /// Returns exactly the fixed 0x180-byte TicketBody_v2 covered by the
-    /// ES signature. The signature envelope and appended section data are not
-    /// part of this message.
+    /// Returns the complete signed ticket-data region. It contains at least
+    /// the fixed 0x180-byte ticket body and ends at the declared absolute
+    /// section-header offset when that offset is present.
     pub fn signed_ticket_body(&self) -> &'a [u8] {
-        let end = self.signature_body_offset + TICKET_BODY_SIZE;
-        &self.bytes[self.signature_body_offset..end]
+        &self.bytes[self.signature_body_offset..self.signed_body_end_offset]
     }
 
     pub fn issuer(&self) -> &'a [u8; TICKET_ISSUER_SIZE] {
@@ -251,13 +253,11 @@ impl<'a> ParsedTicket<'a> {
         read_u16_le(self.body(), SECTION_ENTRY_SIZE_OFFSET)
     }
 
-    /// Appended ticket section bytes after the fixed TicketBody_v2. These
-    /// bytes are not covered by the ES ticket signature and must remain
-    /// untrusted until their own section-specific integrity and policy checks
-    /// are implemented.
+    /// Appended ticket section bytes begin at the declared absolute
+    /// section-header offset. They are outside the ES ticket signature and
+    /// remain untrusted until their own section-specific checks are complete.
     pub fn trailing_data(&self) -> &'a [u8] {
-        let start = self.signature_body_offset + TICKET_BODY_SIZE;
-        &self.bytes[start..]
+        &self.bytes[self.signed_body_end_offset..]
     }
 
     /// Returns the complete encrypted title-key block without interpreting it.
@@ -326,8 +326,9 @@ pub fn parse_ticket(bytes: &[u8]) -> Result<ParsedTicket<'_>, TicketParseError> 
         return Err(TicketParseError::InputTooLarge);
     }
 
-    // ES SignatureBlock stores its identifier in big-endian order.
-    let raw_signature_type = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    // NSP ticket (.tik) files store the ES SignatureBlock identifier as LE u32.
+    // Do not reuse the separate big-endian certificate-record convention here.
+    let raw_signature_type = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let signature_type = TicketSignatureType::from_raw(raw_signature_type)
         .ok_or(TicketParseError::UnsupportedSignatureType(raw_signature_type))?;
     let signature_body_offset = signature_type.envelope_size();
@@ -343,9 +344,25 @@ pub fn parse_ticket(bytes: &[u8]) -> Result<ParsedTicket<'_>, TicketParseError> 
         return Err(TicketParseError::TruncatedTicketBody);
     }
 
-    // The ES signature authenticates only this fixed body. Any bytes after it
-    // are retained as opaque, untrusted ticket-section data.
+    // LibHac uses the absolute section_header_offset as the end of the
+    // signed ticket file region. The known body is the minimum signed data;
+    // validate the declared end before exposing any extended signed bytes.
     let body = &bytes[signature_body_offset..body_end];
+    let declared_section_header_offset =
+        usize::try_from(read_u32_le(body, SECTION_HEADER_OFFSET_OFFSET))
+            .map_err(|_| TicketParseError::InvalidSectionHeaderOffset)?;
+    let signed_body_end_offset = if declared_section_header_offset == 0 {
+        // Preserve compatibility with legacy/minimal fixtures that omit the
+        // section table and leave this field zero.
+        body_end
+    } else {
+        if declared_section_header_offset < body_end
+            || declared_section_header_offset > bytes.len()
+        {
+            return Err(TicketParseError::InvalidSectionHeaderOffset);
+        }
+        declared_section_header_offset
+    };
     let format_version = body[FORMAT_VERSION_OFFSET];
     if format_version != TICKET_FORMAT_VERSION {
         return Err(TicketParseError::UnsupportedFormatVersion(format_version));
@@ -360,6 +377,7 @@ pub fn parse_ticket(bytes: &[u8]) -> Result<ParsedTicket<'_>, TicketParseError> 
         signature_type,
         title_key_type,
         signature_body_offset,
+        signed_body_end_offset,
     })
 }
 
@@ -388,7 +406,7 @@ mod tests {
     fn make_ticket(signature_type: TicketSignatureType, title_key_type: u8) -> Vec<u8> {
         let body_offset = signature_type.envelope_size();
         let mut bytes = vec![0u8; body_offset + TICKET_BODY_SIZE];
-        bytes[..4].copy_from_slice(&signature_type.raw_value().to_be_bytes());
+        bytes[..4].copy_from_slice(&signature_type.raw_value().to_le_bytes());
         let signature_start = SIGNATURE_TYPE_SIZE;
         let signature_end = signature_start + signature_type.signature_size();
         bytes[signature_start..signature_end].fill(0x5a);
@@ -414,7 +432,11 @@ mod tests {
         body[SECTION_TOTAL_SIZE_OFFSET..SECTION_TOTAL_SIZE_OFFSET + 4]
             .copy_from_slice(&0x30u32.to_le_bytes());
         body[SECTION_HEADER_OFFSET_OFFSET..SECTION_HEADER_OFFSET_OFFSET + 4]
-            .copy_from_slice(&0x10u32.to_le_bytes());
+            .copy_from_slice(
+                &u32::try_from(body_offset + TICKET_BODY_SIZE)
+                    .expect("ticket fixture size fits u32")
+                    .to_le_bytes(),
+            );
         body[SECTION_COUNT_OFFSET..SECTION_COUNT_OFFSET + 2]
             .copy_from_slice(&2u16.to_le_bytes());
         body[SECTION_ENTRY_SIZE_OFFSET..SECTION_ENTRY_SIZE_OFFSET + 2]
@@ -447,9 +469,51 @@ mod tests {
     }
 
     #[test]
-    fn uses_big_endian_signature_id_and_exact_ticket_body_layout() {
+    fn signed_extent_uses_declared_absolute_section_header_offset() {
+        let mut bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
+        let body_offset = TicketSignatureType::Rsa2048Sha256.envelope_size();
+        let minimum_end = body_offset + TICKET_BODY_SIZE;
+        let extended_end = minimum_end + 0x20;
+        let section_data = [0xde, 0xad, 0xbe, 0xef];
+
+        bytes.extend_from_slice(&[0x5a; 0x20]);
+        bytes.extend_from_slice(&section_data);
+        let field = body_offset + SECTION_HEADER_OFFSET_OFFSET;
+        bytes[field..field + 4].copy_from_slice(&(extended_end as u32).to_le_bytes());
+
+        let parsed = parse_ticket(&bytes).unwrap();
+        assert_eq!(parsed.section_header_offset(), extended_end as u32);
+        assert_eq!(parsed.signed_ticket_body().len(), TICKET_BODY_SIZE + 0x20);
+        assert_eq!(&parsed.signed_ticket_body()[TICKET_BODY_SIZE..], &[0x5a; 0x20]);
+        assert_eq!(parsed.trailing_data(), &section_data);
+    }
+
+    #[test]
+    fn rejects_section_header_offsets_inside_body_or_past_input() {
+        let body_offset = TicketSignatureType::Rsa2048Sha256.envelope_size();
+        let field = body_offset + SECTION_HEADER_OFFSET_OFFSET;
+
+        let mut inside_body = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
+        inside_body[field..field + 4]
+            .copy_from_slice(&((body_offset + TICKET_BODY_SIZE - 1) as u32).to_le_bytes());
+        assert_eq!(
+            parse_ticket(&inside_body).err(),
+            Some(TicketParseError::InvalidSectionHeaderOffset),
+        );
+
+        let mut past_input = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
+        let declared_end = (past_input.len() + 1) as u32;
+        past_input[field..field + 4].copy_from_slice(&declared_end.to_le_bytes());
+        assert_eq!(
+            parse_ticket(&past_input).err(),
+            Some(TicketParseError::InvalidSectionHeaderOffset),
+        );
+    }
+
+    #[test]
+    fn uses_little_endian_signature_id_and_exact_ticket_body_layout() {
         let bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
-        assert_eq!(&bytes[..4], &[0x00, 0x01, 0x00, 0x04]);
+        assert_eq!(&bytes[..4], &[0x04, 0x00, 0x01, 0x00]);
         assert_eq!(TICKET_BODY_SIZE, 0x180);
         assert_eq!(TICKET_SIGNED_DATA_SIZE, 0x180);
 
@@ -463,12 +527,12 @@ mod tests {
             &[0x02, 0x00],
         );
 
-        let mut little_endian_type = bytes.clone();
-        little_endian_type[..4].copy_from_slice(
-            &TicketSignatureType::Rsa2048Sha256.raw_value().to_le_bytes(),
+        let mut big_endian_type = bytes.clone();
+        big_endian_type[..4].copy_from_slice(
+            &TicketSignatureType::Rsa2048Sha256.raw_value().to_be_bytes(),
         );
         assert!(matches!(
-            parse_ticket(&little_endian_type),
+            parse_ticket(&big_endian_type),
             Err(TicketParseError::UnsupportedSignatureType(_))
         ));
     }
@@ -508,7 +572,10 @@ mod tests {
         assert_eq!(parsed.rights_id(), &RIGHTS_ID);
         assert_eq!(parsed.account_id(), 0x1234_5678);
         assert_eq!(parsed.section_total_size(), 0x30);
-        assert_eq!(parsed.section_header_offset(), 0x10);
+        assert_eq!(
+            parsed.section_header_offset(),
+            (TicketSignatureType::Rsa2048Sha256.envelope_size() + TICKET_BODY_SIZE) as u32,
+        );
         assert_eq!(parsed.section_count(), 2);
         assert_eq!(parsed.section_entry_size(), 0x10);
         assert_eq!(parsed.encrypted_common_title_key(), Some(&[0xa5; 16]));
@@ -530,7 +597,7 @@ mod tests {
     #[test]
     fn rejects_unknown_signature_types_and_malformed_file_sizes() {
         let mut bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
-        bytes[..4].copy_from_slice(&0xdead_beefu32.to_be_bytes());
+        bytes[..4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
         assert_eq!(
             parse_ticket(&bytes).err(),
             Some(TicketParseError::UnsupportedSignatureType(0xdead_beef))

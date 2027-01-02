@@ -224,6 +224,12 @@ impl GuestMemorySharedRegion {
 /// The cache stays small relative to the title budget and is dropped on
 /// Android memory-pressure notifications.
 pub const MAX_CACHED_GUEST_BACKING_PAGES: usize = 1024;
+/// Values are the Horizon SVC MemoryState ABI from svc_types_common.hpp.
+pub const MEMORY_STATE_FREE: u32 = 0;
+pub const MEMORY_STATE_CODE: u32 = 3;
+pub const MEMORY_STATE_CODE_DATA: u32 = 4;
+pub const MEMORY_STATE_NORMAL: u32 = 5;
+pub const GUEST_VIRTUAL_ADDRESS_LIMIT: u64 = 1 << 39;
 pub const MEMORY_ATTRIBUTE_UNCACHED: u32 = 1 << 3;
 pub const MEMORY_ATTRIBUTE_PERMISSION_LOCKED: u32 = 1 << 4;
 const SUPPORTED_MEMORY_ATTRIBUTES: u32 =
@@ -243,6 +249,17 @@ pub struct Permissions {
     pub write: bool,
     pub execute: bool,
 }
+
+/// Switch `svcQueryMemory` information for one guest mapping or unmapped gap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuestMemoryQueryInfo {
+    pub address: u64,
+    pub size: u64,
+    pub memory_state: u32,
+    pub attributes: u32,
+    pub permissions: Permissions,
+}
+
 impl Permissions {
     pub const READ: Self = Self { read: true, write: false, execute: false };
     pub const WRITE: Self = Self { read: false, write: true, execute: false };
@@ -300,6 +317,7 @@ struct Region {
     mapping_generation: u64,
     size: usize,
     permissions: Permissions,
+    memory_state: u32,
     thread_local_page: bool,
     permission_overrides: Vec<PermissionRange>,
     permission_locks: Vec<LockedRange>,
@@ -528,6 +546,7 @@ impl GuestMemory {
                 mapping_generation: region.mapping_generation,
                 size: region.size,
                 permissions: region.permissions,
+                memory_state: region.memory_state,
                 thread_local_page: region.thread_local_page,
                 permission_overrides: try_clone_vec(&region.permission_overrides)?,
                 permission_locks: try_clone_vec(&region.permission_locks)?,
@@ -633,6 +652,56 @@ impl GuestMemory {
     pub fn committed_bytes(&self) -> u64 { self.committed_bytes }
     pub fn region_count(&self) -> usize { self.regions.len() }
     pub fn is_empty(&self) -> bool { self.regions.is_empty() }
+
+    /// Query one Switch virtual address using the same region-oriented shape
+    /// returned by `svcQueryMemory`. Unmapped gaps extend to the next mapping
+    /// (or the 39-bit guest address-space ceiling).
+    pub fn query_memory(&self, address: u64) -> GuestMemoryQueryInfo {
+        if let Some((base, region)) = self.regions.range(..=address).next_back() {
+            if address < region.end {
+                let offset = usize::try_from(address.saturating_sub(*base)).unwrap_or(usize::MAX);
+                let permissions = region.permission_overrides.iter()
+                    .find(|range| range.start <= offset && offset < range.end)
+                    .map(|range| range.permissions)
+                    .unwrap_or(region.permissions);
+                let page = offset / PAGE_SIZE;
+                let attributes = region.memory_attributes.get(page).copied().unwrap_or(0) as u32;
+                return GuestMemoryQueryInfo {
+                    address: *base,
+                    size: region.end.saturating_sub(*base),
+                    memory_state: region.memory_state,
+                    attributes,
+                    permissions,
+                };
+            }
+        }
+
+        if address >= GUEST_VIRTUAL_ADDRESS_LIMIT {
+            return GuestMemoryQueryInfo {
+                address,
+                size: 0,
+                memory_state: MEMORY_STATE_FREE,
+                attributes: 0,
+                permissions: Permissions::default(),
+            };
+        }
+        // Horizon reports page-aligned MemoryInfo ranges, including unmapped
+        // gaps. The returned end is the next mapped region, allowing rtld to
+        // advance monotonically through the complete address space.
+        let base = address & !((PAGE_SIZE as u64) - 1);
+        let next = self.regions.range((Bound::Excluded(base), Bound::Unbounded))
+            .next()
+            .map(|(next_base, _)| *next_base)
+            .unwrap_or(GUEST_VIRTUAL_ADDRESS_LIMIT)
+            .min(GUEST_VIRTUAL_ADDRESS_LIMIT);
+        GuestMemoryQueryInfo {
+            address: base,
+            size: next.saturating_sub(base),
+            memory_state: MEMORY_STATE_FREE,
+            attributes: 0,
+            permissions: Permissions::default(),
+        }
+    }
     pub fn cached_backing_bytes(&self) -> u64 {
         (self.cached_backing_pages.len() as u64).saturating_mul(PAGE_SIZE as u64)
     }
@@ -734,6 +803,49 @@ impl GuestMemory {
         self.map_with_data(base, size, permissions, 0, initial)
     }
 
+    /// Map a program text segment as Horizon MemoryState_Code. The region is
+    /// published by the ordinary fallible mapper first; changing its state is
+    /// then an infallible metadata update performed under the same owner.
+    pub fn map_code_static(
+        &mut self,
+        base: u64,
+        size: usize,
+        permissions: Permissions,
+    ) -> Result<(), MemoryError> {
+        if size == 0
+            || base % PAGE_SIZE as u64 != 0
+            || !permissions.execute
+            || permissions.write
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        self.map(base, size, permissions, None)?;
+        let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+        region.memory_state = MEMORY_STATE_CODE;
+        Ok(())
+    }
+
+    /// Map an NSO read-only or writable data segment as Horizon
+    /// MemoryState_CodeData (state 4), preserving its requested permissions.
+    pub fn map_code_data(
+        &mut self,
+        base: u64,
+        size: usize,
+        permissions: Permissions,
+    ) -> Result<(), MemoryError> {
+        if size == 0
+            || base % PAGE_SIZE as u64 != 0
+            || permissions.execute
+            || (!permissions.read && !permissions.write)
+        {
+            return Err(MemoryError::InvalidInput);
+        }
+        self.map(base, size, permissions, None)?;
+        let region = self.regions.get_mut(&base).ok_or(MemoryError::MissingMapping)?;
+        region.memory_state = MEMORY_STATE_CODE_DATA;
+        Ok(())
+    }
+
     /// Map a region and initialize a bounded byte range at an offset within it.
     /// Uninitialized pages stay uncommitted and read as zeros.
     pub fn map_with_data(
@@ -829,6 +941,7 @@ impl GuestMemory {
         // changing counters or publishing a partial mapping.
         self.regions.try_insert(base, Region {
             end, mapping_generation, size, permissions, thread_local_page: false,
+            memory_state: MEMORY_STATE_NORMAL,
             permission_overrides: Vec::new(),
             permission_locks: Vec::new(), memory_attributes, pages,
             shared_alias: false, ipc_staging: false, write_version: 1,
@@ -936,6 +1049,7 @@ impl GuestMemory {
             mapping_generation,
             size,
             permissions,
+            memory_state: MEMORY_STATE_NORMAL,
             thread_local_page: false,
             permission_overrides: Vec::new(),
             permission_locks: Vec::new(),
@@ -1031,6 +1145,7 @@ impl GuestMemory {
             mapping_generation,
             size,
             permissions,
+            memory_state: MEMORY_STATE_NORMAL,
             thread_local_page: false,
             permission_overrides: Vec::new(),
             permission_locks: Vec::new(),
@@ -3448,6 +3563,7 @@ mod fallible_ordered_map_tests {
             mapping_generation: 1,
             size: PAGE_SIZE,
             permissions: Permissions::READ_WRITE,
+            memory_state: MEMORY_STATE_NORMAL,
             thread_local_page: false,
             permission_overrides: Vec::new(),
             permission_locks: Vec::new(),
@@ -3467,4 +3583,70 @@ mod fallible_ordered_map_tests {
     }
 
 
+}
+
+
+#[cfg(test)]
+mod query_memory_tests {
+    use super::*;
+
+    #[test]
+    fn query_memory_reports_static_code_permissions_and_unmapped_gaps() {
+        let mut memory = GuestMemory::new(0x20_000).unwrap();
+        memory.map_code_static(0x1000, 0x2000, Permissions::READ_EXECUTE).unwrap();
+        memory.map(0x6000, 0x1000, Permissions::READ_WRITE, None).unwrap();
+
+        let code = memory.query_memory(0x1800);
+        assert_eq!(code.address, 0x1000);
+        assert_eq!(code.size, 0x2000);
+        assert_eq!(code.memory_state, MEMORY_STATE_CODE);
+        assert_eq!(code.permissions, Permissions::READ_EXECUTE);
+
+        let gap = memory.query_memory(0x4000);
+        assert_eq!(gap.address, 0x4000);
+        assert_eq!(gap.size, 0x2000);
+        assert_eq!(gap.memory_state, MEMORY_STATE_FREE);
+        assert_eq!(gap.permissions, Permissions::default());
+
+        let unaligned_gap = memory.query_memory(0x3100);
+        assert_eq!(unaligned_gap.address, 0x3000);
+        assert_eq!(unaligned_gap.size, 0x3000);
+        assert_eq!(memory.query_memory(unaligned_gap.address + unaligned_gap.size).address, 0x6000);
+
+        let data = memory.query_memory(0x6800);
+        assert_eq!(data.address, 0x6000);
+        assert_eq!(data.size, 0x1000);
+        assert_eq!(data.memory_state, MEMORY_STATE_NORMAL);
+        assert_eq!(data.permissions, Permissions::READ_WRITE);
+
+        memory.map_code_data(0x8000, PAGE_SIZE, Permissions::READ).unwrap();
+        let code_data = memory.query_memory(0x8800);
+        assert_eq!(code_data.memory_state, MEMORY_STATE_CODE_DATA);
+        assert_eq!(code_data.permissions, Permissions::READ);
+    }
+
+    #[test]
+    fn code_static_mapping_rejects_non_executable_or_writable_permissions() {
+        let mut memory = GuestMemory::new(0x10_000).unwrap();
+        assert_eq!(
+            memory.map_code_static(0x1000, PAGE_SIZE, Permissions::READ_WRITE),
+            Err(MemoryError::InvalidInput),
+        );
+        assert_eq!(
+            memory.map_code_static(
+                0x1000,
+                PAGE_SIZE,
+                Permissions { read: true, write: true, execute: true },
+            ),
+            Err(MemoryError::InvalidInput),
+        );
+        memory.map_code_static(
+            0x2000,
+            PAGE_SIZE,
+            Permissions { read: false, write: false, execute: true },
+        ).unwrap();
+        let code = memory.query_memory(0x2000);
+        assert_eq!(code.memory_state, MEMORY_STATE_CODE);
+        assert_eq!(code.permissions, Permissions { read: false, write: false, execute: true });
+    }
 }

@@ -7,9 +7,11 @@
 
 use core::{mem, ptr, slice};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::{
-    cnmt_title_loader::VerifiedCnmt,
+    cnmt_title_loader::{VerifiedCnmt, VerifiedCnmtDigestStatus},
+    guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools, PoolReservation},
     package::{
         pfs0::{Pfs0Archive, Pfs0EntrySource, Pfs0Error},
         ReadAt, SourceReadError,
@@ -66,8 +68,9 @@ fn hex_nibble(value: u8) -> Option<u8> {
     }
 }
 
-fn decode_canonical_nca_name(name: &[u8]) -> Option<[u8; 16]> {
-    if name.len() != CATALOG_NCA_NAME_BYTES || &name[32..] != b".nca" {
+fn decode_canonical_content_id_name(name: &[u8], suffix: &[u8]) -> Option<[u8; 16]> {
+    let expected_len = 32usize.checked_add(suffix.len())?;
+    if name.len() != expected_len || &name[32..] != suffix {
         return None;
     }
     let mut content_id = [0u8; 16];
@@ -79,10 +82,25 @@ fn decode_canonical_nca_name(name: &[u8]) -> Option<[u8; 16]> {
     Some(content_id)
 }
 
-/// Returns true only for the canonical lower-case 32-hex-digit NCA filename
-/// used by CNMT content IDs in NSP PFS0 and XCI secure HFS0 entries.
+fn decode_canonical_nca_name(name: &[u8]) -> Option<[u8; 16]> {
+    decode_canonical_content_id_name(name, b".nca")
+}
+
+fn decode_canonical_metadata_nca_name(name: &[u8]) -> Option<[u8; 16]> {
+    decode_canonical_content_id_name(name, b".cnmt.nca")
+}
+
+/// Returns true only for a lower-case 32-hex-digit content ID followed by
+/// the ordinary `.nca` filename suffix used by CNMT content entries.
 pub fn is_canonical_nca_entry_name(name: &str) -> bool {
     decode_canonical_nca_name(name.as_bytes()).is_some()
+}
+
+/// Returns true only for a lower-case 32-hex-digit content ID followed by
+/// the Nintendo metadata-NCA suffix `.cnmt.nca`. This is discovery only:
+/// callers must still decrypt and validate the NCA before trusting it.
+pub fn is_canonical_metadata_nca_entry_name(name: &str) -> bool {
+    decode_canonical_metadata_nca_name(name.as_bytes()).is_some()
 }
 
 pub fn make_nca_entry_name(content_id: &[u8; 16], output: &mut [u8; 36]) {
@@ -220,6 +238,7 @@ pub enum CatalogValidationError {
         actual: u64,
     },
     AllocationFailure,
+    MemoryPool(GuestMemoryPoolError),
     PackageSource(Pfs0Error),
     PackageEntryChanged,
 }
@@ -239,10 +258,21 @@ pub struct VerifiedPackageContentEntry {
 /// Fully reconciled content metadata for one digest-verified CNMT and one
 /// PFS0 package. Entries are emitted in CNMT order, not package order.
 /// Actual NCA payload hashes are checked separately by verify_nca_content_hash.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct VerifiedPackageCatalog {
     entries: Vec<VerifiedPackageContentEntry>,
+    // The catalog's retained CNMT-ordered entries remain charged while this
+    // verified catalog is used to load the Program NCA.
+    _memory_reservation: Option<Arc<PoolReservation>>,
 }
+
+impl PartialEq for VerifiedPackageCatalog {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for VerifiedPackageCatalog {}
 
 impl VerifiedPackageCatalog {
     pub fn entries(&self) -> &[VerifiedPackageContentEntry] {
@@ -303,6 +333,20 @@ impl VerifiedPackageCatalog {
         )
     }
 
+    pub fn verify_nca_content_hash_default_with_memory_pools<'source>(
+        &self,
+        package: &Pfs0Archive<'source>,
+        content_id: &[u8; 16],
+        memory_pools: &GuestMemoryPools,
+    ) -> Result<CnmtHashMatchedNcaEntry<'source>, NcaContentHashError> {
+        self.verify_nca_content_hash_with_memory_pools(
+            package,
+            content_id,
+            DEFAULT_NCA_CONTENT_HASH_CHUNK_BYTES,
+            memory_pools,
+        )
+    }
+
     /// Hashes every byte of a catalogued NCA entry against the matching CNMT
     /// content record. Reads are streamed through one reusable bounded buffer;
     /// the full NCA is never materialized in memory.
@@ -311,6 +355,31 @@ impl VerifiedPackageCatalog {
         package: &Pfs0Archive<'source>,
         content_id: &[u8; 16],
         chunk_bytes: usize,
+    ) -> Result<CnmtHashMatchedNcaEntry<'source>, NcaContentHashError> {
+        self.verify_nca_content_hash_inner(package, content_id, chunk_bytes, None)
+    }
+
+    pub fn verify_nca_content_hash_with_memory_pools<'source>(
+        &self,
+        package: &Pfs0Archive<'source>,
+        content_id: &[u8; 16],
+        chunk_bytes: usize,
+        memory_pools: &GuestMemoryPools,
+    ) -> Result<CnmtHashMatchedNcaEntry<'source>, NcaContentHashError> {
+        self.verify_nca_content_hash_inner(
+            package,
+            content_id,
+            chunk_bytes,
+            Some(memory_pools),
+        )
+    }
+
+    fn verify_nca_content_hash_inner<'source>(
+        &self,
+        package: &Pfs0Archive<'source>,
+        content_id: &[u8; 16],
+        chunk_bytes: usize,
+        memory_pools: Option<&GuestMemoryPools>,
     ) -> Result<CnmtHashMatchedNcaEntry<'source>, NcaContentHashError> {
         if chunk_bytes == 0 || chunk_bytes > MAXIMUM_NCA_CONTENT_HASH_CHUNK_BYTES {
             return Err(NcaContentHashError::InvalidChunkSize);
@@ -341,6 +410,10 @@ impl VerifiedPackageCatalog {
 
         let buffer_size = usize::try_from(source_size.min(chunk_bytes as u64))
             .map_err(|_| NcaContentHashError::AllocationFailure)?;
+        let _buffer_reservation = memory_pools
+            .map(|pools| pools.reserve_system_temporary(buffer_size.max(1) as u64))
+            .transpose()
+            .map_err(NcaContentHashError::MemoryPool)?;
         let mut buffer = Vec::new();
         buffer
             .try_reserve_exact(buffer_size)
@@ -395,6 +468,7 @@ pub enum NcaContentHashError {
     Catalog(CatalogValidationError),
     InvalidChunkSize,
     AllocationFailure,
+    MemoryPool(GuestMemoryPoolError),
     SourceChanged,
     SourceRead(SourceReadError),
     HashMismatch {
@@ -487,7 +561,31 @@ pub fn reconcile_verified_cnmt_with_pfs0(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
 ) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
-    if cnmt.summary().trailing_digest_present != 1 || cnmt.summary().trailing_digest_verified != 1 {
+    reconcile_verified_cnmt_with_pfs0_inner(package, cnmt, None)
+}
+
+pub fn reconcile_verified_cnmt_with_pfs0_with_memory_pools(
+    package: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    memory_pools: &GuestMemoryPools,
+) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
+    reconcile_verified_cnmt_with_pfs0_inner(package, cnmt, Some(memory_pools))
+}
+
+fn reconcile_verified_cnmt_with_pfs0_inner(
+    package: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    memory_pools: Option<&GuestMemoryPools>,
+) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
+    let digest_status_is_consistent = match cnmt.digest_status() {
+        VerifiedCnmtDigestStatus::LocallyVerified => {
+            cnmt.summary().trailing_digest_verified == 1
+        }
+        VerifiedCnmtDigestStatus::InheritedDevelopmentDigest => {
+            cnmt.summary().trailing_digest_verified == 0
+        }
+    };
+    if cnmt.summary().trailing_digest_present != 1 || !digest_status_is_consistent {
         return Err(CatalogValidationError::UnverifiedCnmt);
     }
 
@@ -502,6 +600,24 @@ pub fn reconcile_verified_cnmt_with_pfs0(
     if cnmt.content_records().len() > CATALOG_MAXIMUM_CONTENT_RECORDS {
         return Err(CatalogValidationError::TooManyContentRecords);
     }
+
+    // Reserve bounded catalog scratch before allocating the lookup table and
+    // the CNMT-ordered result vector. The outer PFS0 entries and retained CNMT
+    // records already own separate lifetime reservations.
+    let _catalog_reservation = memory_pools
+        .map(|pools| {
+            let records = cnmt.content_records().len() as u64;
+            let per_record = (core::mem::size_of::<([u8; 16], SafeContentState)>()
+                + core::mem::size_of::<VerifiedPackageContentEntry>()
+                + 128) as u64;
+            records
+                .checked_mul(per_record)
+                .and_then(|bytes| bytes.checked_add(64 * 1024))
+                .ok_or(GuestMemoryPoolError::ArithmeticOverflow)
+                .and_then(|bytes| pools.reserve_system_temporary(bytes.max(1)))
+        })
+        .transpose()
+        .map_err(CatalogValidationError::MemoryPool)?;
 
     let mut content_by_id: HashMap<[u8; 16], SafeContentState> = HashMap::new();
     content_by_id
@@ -585,6 +701,7 @@ pub fn reconcile_verified_cnmt_with_pfs0(
 
     Ok(VerifiedPackageCatalog {
         entries: verified_entries,
+        _memory_reservation: _catalog_reservation.map(Arc::new),
     })
 }
 
@@ -787,6 +904,28 @@ mod tests {
     }
 
     #[test]
+    fn recognizes_only_canonical_meta_nca_filename_form() {
+        assert!(is_canonical_metadata_nca_entry_name(
+            "000102030405060708090a0b0c0d0e0f.cnmt.nca"
+        ));
+        assert!(!is_canonical_metadata_nca_entry_name(
+            "000102030405060708090a0b0c0d0e0f.nca"
+        ));
+        assert!(!is_canonical_metadata_nca_entry_name(
+            "000102030405060708090a0b0c0d0e0f.CNMT.NCA"
+        ));
+        assert!(!is_canonical_metadata_nca_entry_name(
+            "000102030405060708090A0B0C0D0E0F.cnmt.nca"
+        ));
+        assert!(!is_canonical_metadata_nca_entry_name(
+            "000102030405060708090a0b0c0d0e0f.cnmt.nca.bak"
+        ));
+        assert!(!is_canonical_metadata_nca_entry_name(
+            "000102030405060708090a0b0c0d0e0.cnmt.nca"
+        ));
+    }
+
+    #[test]
     fn matches_catalog_entries_by_id_and_size() {
         let first = record(0x10, 0x1200);
         let second = record(0x40, 0x3400);
@@ -978,6 +1117,21 @@ mod tests {
             reconcile_verified_cnmt_with_pfs0(&package, &unverified),
             Err(CatalogValidationError::UnverifiedCnmt)
         );
+
+        // An inherited development digest is accepted only as its distinct
+        // provenance state; it must never be relabeled as locally verified.
+        let inherited = VerifiedCnmt::from_parts_for_tests_with_digest_status(
+            crate::cnmt::CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 0,
+                ..crate::cnmt::CnmtSummaryFfi::default()
+            },
+            vec![record(0x54, b"payload".len() as u64)],
+            Vec::new(),
+            VerifiedCnmtDigestStatus::InheritedDevelopmentDigest,
+        );
+        assert!(reconcile_verified_cnmt_with_pfs0(&package, &inherited).is_ok());
     }
 
     #[test]

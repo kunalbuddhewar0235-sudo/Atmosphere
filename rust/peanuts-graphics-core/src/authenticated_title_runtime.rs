@@ -3,15 +3,16 @@
 //! One Rust launch-session boundary for a program whose CNMT has already been
 //! loaded from an integrity-verified metadata NCA. The constructor reconciles
 //! the complete outer PFS0 catalog, verifies the selected Program NCA content
-//! hash, authenticates NCA Sign1 / NPDM ACID / NCA Sign2, maps the NSO and
-//! supported MOD0 relative relocations, creates the owned process stack, and
-//! publishes the authenticated main thread.
+//! hash, authenticates NCA Sign1 / NPDM ACID / NCA Sign2, maps the complete
+//! Horizon-ordered ExeFS NSO set, creates the owned process stack, and publishes
+//! the authenticated main thread. Guest rtld performs dynamic relocation/linking.
 //!
 //! This API deliberately does not accept raw CNMT structs, raw NPDM, or
 //! arbitrary NSO bytes. Those values cannot bypass typed verification gates.
 
 use crate::cnmt_catalog::{
-    reconcile_verified_cnmt_with_pfs0, CatalogValidationError, VerifiedPackageCatalog,
+    reconcile_verified_cnmt_with_pfs0_with_memory_pools, CatalogValidationError,
+    VerifiedPackageCatalog,
 };
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::guest_memory::{GuestMemory, MemoryError, PAGE_SIZE};
@@ -61,6 +62,13 @@ use crate::horizon_svc::{register_core_guest_svc_handlers, GuestSvcDispatcher};
 use crate::metadata_nca_loader::{
     discover_verified_cnmt_from_pfs0_package_with_memory_pools, MetadataNcaDiscoveryError,
 };
+use crate::patch_metadata_discovery::{
+    discover_verified_patch_cnmts_from_pfs0_package_with_memory_pools,
+    PatchMetadataDiscoveryError,
+};
+use crate::title_content_resolver::{
+    resolve_verified_title_content, TitleContentResolveError,
+};
 use crate::nvdrv::{NvDrvDevice, NvDrvError, NvDrvReply, MAX_NVHOST_GPFIFO_INLINE_BYTES};
 use crate::package::{pfs0::{Pfs0Archive, Pfs0Error}, ReadAt};
 use crate::title_program_loader::LoadedAuthenticatedProgramNso;
@@ -82,6 +90,9 @@ pub enum AuthenticatedTitleRuntimeError {
     MemoryPools(GuestMemoryPoolError),
     Catalog(CatalogValidationError),
     MetadataNcaDiscovery(MetadataNcaDiscoveryError),
+    PatchMetadataDiscovery(PatchMetadataDiscoveryError),
+    TitleContentResolve(TitleContentResolveError),
+    UpdateDoesNotMatchBaseApplication,
     Pfs0(Pfs0Error),
     Process(GuestProcessCoordinatorError),
     ThreadPolicy(AuthenticatedGuestThreadPolicyError),
@@ -282,6 +293,99 @@ impl AuthenticatedTitleRuntime {
         )
     }
 
+    /// Load a base NSP and an optional separate update NSP. Both packages
+    /// retain independent PFS0 catalogs and every Meta NCA is authenticated
+    /// before the Patch CNMT is associated with the base Application CNMT.
+    ///
+    /// The selected Program record comes from the matching Patch CNMT when
+    /// present, otherwise from the base Application CNMT. The selected Program
+    /// NCA is always hash-checked against its owning CNMT and then passes the
+    /// normal Sign1, section-integrity, NPDM ACID and Sign2 gates.
+    ///
+    /// This is deliberately a Program/ExeFS update path only. It does not
+    /// compose Patch RomFS/Data content or apply BKTR bucket/relocation trees,
+    /// so it must not be described as complete update/DLC support.
+    pub fn load_from_base_and_update_pfs0_sources(
+        base_source: &dyn ReadAt,
+        update_source: Option<&dyn ReadAt>,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        let Some(update_source) = update_source else {
+            return Self::load_from_pfs0_source(
+                base_source,
+                prod_keys_contents,
+                title_keys_contents,
+                config,
+            );
+        };
+
+        config.validate()?;
+        let pool_plan = GuestMemoryPoolPlan::calculate(
+            config.guest_memory_budget_bytes,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        )?;
+        let memory_pools = GuestMemoryPools::try_new(pool_plan)?;
+
+        let application = discover_verified_cnmt_from_pfs0_package_with_memory_pools(
+            base_source,
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+            &memory_pools,
+        )
+        .map_err(AuthenticatedTitleRuntimeError::MetadataNcaDiscovery)?;
+        let base_package = Pfs0Archive::parse_with_memory_pools(base_source, &memory_pools)
+            .map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+        let update_package = Pfs0Archive::parse_with_memory_pools(update_source, &memory_pools)
+            .map_err(AuthenticatedTitleRuntimeError::Pfs0)?;
+        let patch_set = discover_verified_patch_cnmts_from_pfs0_package_with_memory_pools(
+            update_source,
+            prod_keys_contents,
+            title_keys_contents,
+            config.filesystem_index,
+            &memory_pools,
+        )
+        .map_err(AuthenticatedTitleRuntimeError::PatchMetadataDiscovery)?;
+
+        let resolved = resolve_verified_title_content(&application, patch_set.candidates())
+            .map_err(AuthenticatedTitleRuntimeError::TitleContentResolve)?;
+        if resolved.patch().is_none() {
+            return Err(AuthenticatedTitleRuntimeError::UpdateDoesNotMatchBaseApplication);
+        }
+
+        let (selected_cnmt, selected_source) = resolved
+            .program_metadata_for_id_offset(config.program_id_offset)
+            .map_err(AuthenticatedTitleRuntimeError::TitleContentResolve)?;
+        let selected_package = match selected_source {
+            crate::title_content_resolver::ProgramMetadataSource::BaseApplication => {
+                &base_package
+            }
+            crate::title_content_resolver::ProgramMetadataSource::Patch => &update_package,
+        };
+
+        // Keep the base package, update package and patch metadata set alive
+        // through authentication and mapping. Their own System-pool leases
+        // unwind automatically after loading or any error.
+        let base_ticket_packages = [&base_package];
+        let both_ticket_packages = [&base_package, &update_package];
+        let ticket_packages: &[&Pfs0Archive<'_>] = if std::ptr::eq(base_source, update_source) {
+            &base_ticket_packages
+        } else {
+            &both_ticket_packages
+        };
+        Self::load_from_verified_package_with_memory_pools_and_ticket_packages(
+            selected_package,
+            ticket_packages,
+            selected_cnmt,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+            memory_pools,
+        )
+    }
+
     /// Reconcile and load a selected program from PFS0, then publish its
     /// authenticated main thread in a process-owned address space.
     ///
@@ -321,12 +425,36 @@ impl AuthenticatedTitleRuntime {
         config: AuthenticatedTitleRuntimeConfig,
         memory_pools: GuestMemoryPools,
     ) -> Result<Self, AuthenticatedTitleRuntimeError> {
+        Self::load_from_verified_package_with_memory_pools_and_ticket_packages(
+            package,
+            &[package],
+            cnmt,
+            prod_keys_contents,
+            title_keys_contents,
+            config,
+            memory_pools,
+        )
+    }
+
+    fn load_from_verified_package_with_memory_pools_and_ticket_packages(
+        package: &Pfs0Archive<'_>,
+        ticket_packages: &[&Pfs0Archive<'_>],
+        cnmt: &VerifiedCnmt,
+        prod_keys_contents: &[u8],
+        title_keys_contents: Option<&[u8]>,
+        config: AuthenticatedTitleRuntimeConfig,
+        memory_pools: GuestMemoryPools,
+    ) -> Result<Self, AuthenticatedTitleRuntimeError> {
         config.validate()?;
 
         // Reconcile every CNMT row against the immutable outer PFS0 metadata
         // before opening the selected program NCA.
         let catalog: VerifiedPackageCatalog =
-            reconcile_verified_cnmt_with_pfs0(package, cnmt)?;
+            reconcile_verified_cnmt_with_pfs0_with_memory_pools(
+                package,
+                cnmt,
+                &memory_pools,
+            )?;
 
         let memory = GuestMemory::new_with_pools(
             memory_pools.plan().application_gameplay_bytes,
@@ -337,11 +465,12 @@ impl AuthenticatedTitleRuntime {
 
         // Performs program-record selection, streamed CNMT hash comparison,
         // authenticated NCA Sign1 and section integrity, NPDM ACID and NCA
-        // Sign2 validation, NSO/MOD0 loading, relative relocations, and
-        // transactional guest-memory mapping.
-        let loaded_program = coordinator.load_authenticated_program_nso_for_process(
+        // Sign2 validation, then maps every ExeFS NSO in Horizon loader order.
+        // The first module is rtld when present; guest rtld performs relocations.
+        let loaded_program = coordinator.load_authenticated_program_nso_for_process_with_ticket_packages(
             &token,
             package,
+            ticket_packages,
             cnmt,
             &catalog,
             prod_keys_contents,
@@ -1508,12 +1637,23 @@ impl AuthenticatedTitleRuntime {
         self.loaded_program.npdm.program_id()
     }
 
+    /// True only when an out-of-range ticket signature led to an untrusted key
+    /// candidate whose NCA Sign1, Rights ID, and section HTree checks passed.
+    pub fn ticket_key_candidate_used(&self) -> bool {
+        self.loaded_program.ticket_key_candidate_used
+    }
+
     pub fn entry_point(&self) -> u64 {
         self.loaded_program.module.text_address
     }
 
     pub fn loaded_module(&self) -> &crate::nso_loader::LoadedNsoModule {
         &self.loaded_program.module
+    }
+
+    /// All NSO modules mapped for this process, in Horizon loader order.
+    pub fn loaded_modules(&self) -> impl Iterator<Item = &crate::nso_loader::LoadedNsoModule> {
+        self.loaded_program.modules()
     }
 
     /// Release only after the scheduler reaches Stopped or Faulted and the
@@ -1603,6 +1743,68 @@ pub(crate) mod tests {
         authenticate_npdm_with_trust_modulus_for_tests(&image, &modulus, 0).unwrap()
     }
 
+    pub(crate) fn initialized_runtime_with_memory_pools() -> AuthenticatedTitleRuntime {
+        use crate::guest_memory_pools::{
+            GuestMemoryPoolPlan, GuestMemoryPools, APPLET_GAMEPLAY_DEFAULT_BYTES,
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        };
+        const NOP: u32 = 0xD503_201F;
+        const SVC_EXIT_PROCESS: u32 = 0xD400_00E1;
+        // Match Android's production title-session path: Application/
+        // Applet/System pools are planned from the CPU-side host share, not
+        // from the entire aggregate guest backing ceiling.
+        let cpu_backing_budget = crate::guest_memory_budget::split_guest_memory_backing_budget(
+            MAXIMUM_GUEST_PHYSICAL_MEMORY_BYTES,
+        ).0;
+        let pool_plan = GuestMemoryPoolPlan::calculate(
+            cpu_backing_budget,
+            APPLET_GAMEPLAY_DEFAULT_BYTES,
+        ).unwrap();
+        let pools = GuestMemoryPools::try_new(pool_plan).unwrap();
+        let mut memory = GuestMemory::new_with_pools(
+            pool_plan.application_gameplay_bytes,
+            pools.clone(),
+        ).unwrap();
+        let code = [NOP, SVC_EXIT_PROCESS]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect::<Vec<_>>();
+        memory.map(0x1000, PAGE_SIZE, Permissions::READ_EXECUTE, Some(&code)).unwrap();
+
+        let mut coordinator = GuestProcessSessionCoordinator::new();
+        let token = coordinator.create_process(memory).unwrap();
+        let loaded = LoadedAuthenticatedProgramNso {
+            module: LoadedNsoModule {
+                module_base: 0x1000,
+                image_size: PAGE_SIZE as u64,
+                text_address: 0x1000,
+                rodata_address: None,
+                data_address: None,
+                bss_address: None,
+                mapped_segment_count: 1,
+                mapped_bytes: PAGE_SIZE as u64,
+            },
+            additional_modules: Vec::new(),
+
+            npdm: authenticated_test_metadata(),
+            ticket_key_candidate_used: false,
+        };
+        let config = AuthenticatedTitleRuntimeConfig {
+            guest_memory_budget_bytes: pool_plan.application_gameplay_bytes,
+            main_stack_base: 0x3000,
+            main_stack_size: PAGE_SIZE,
+            module_base: 0x1000,
+            ..AuthenticatedTitleRuntimeConfig::default()
+        };
+        AuthenticatedTitleRuntime::publish_loaded_program(
+            coordinator,
+            token,
+            loaded,
+            &config,
+            Some(pools),
+        ).unwrap()
+    }
+
     fn initialized_runtime() -> AuthenticatedTitleRuntime {
         const NOP: u32 = 0xD503_201F;
         const SVC_EXIT_PROCESS: u32 = 0xD400_00E1;
@@ -1626,7 +1828,10 @@ pub(crate) mod tests {
                 mapped_segment_count: 1,
                 mapped_bytes: PAGE_SIZE as u64,
             },
+            additional_modules: Vec::new(),
+
             npdm: authenticated_test_metadata(),
+            ticket_key_candidate_used: false,
         };
         let config = AuthenticatedTitleRuntimeConfig {
             guest_memory_budget_bytes: 8 * 1024 * 1024,
@@ -1976,7 +2181,10 @@ pub(crate) mod tests {
                 mapped_segment_count: 1,
                 mapped_bytes: PAGE_SIZE as u64,
             },
+            additional_modules: Vec::new(),
+
             npdm: authenticated_test_metadata(),
+            ticket_key_candidate_used: false,
         };
         let config = AuthenticatedTitleRuntimeConfig {
             guest_memory_budget_bytes: 8 * 1024 * 1024,
@@ -2222,7 +2430,10 @@ pub(crate) mod tests {
                 mapped_segment_count: 1,
                 mapped_bytes: PAGE_SIZE as u64,
             },
+            additional_modules: Vec::new(),
+
             npdm: authenticated_test_metadata(),
+            ticket_key_candidate_used: false,
         };
         let config = AuthenticatedTitleRuntimeConfig {
             guest_memory_budget_bytes: 8 * 1024 * 1024,

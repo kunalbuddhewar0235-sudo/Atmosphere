@@ -23,7 +23,7 @@ use crate::maxwell_vulkan_graphics_pipeline::{
 pub const UI_WIDTH: f32 = 960.0;
 pub const UI_HEIGHT: f32 = 540.0;
 const MAX_LOG_ENTRIES: usize = 128;
-const MAX_LOG_MESSAGE_BYTES: usize = 384;
+const MAX_LOG_MESSAGE_BYTES: usize = 1024;
 const MAX_UI_VERTICES: usize = 60_000;
 const UI_PIPELINE_COMPATIBILITY_KEY: u64 = 0x5045_414E_5554_5301;
 
@@ -175,6 +175,11 @@ pub enum DiagnosticUiAction {
     OpenFolderPicker,
     SaveLogsToFolder,
     CancelFolderPicker,
+    OpenTitlePicker,
+    CancelTitlePicker,
+    SkipTitleKeys,
+    StartTitle,
+    StopTitle,
     ClearLogs,
 }
 
@@ -375,6 +380,47 @@ impl Geometry {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TitlePickerMode {
+    Package,
+    UpdatePackage,
+    ProdKeys,
+    TitleKeys,
+}
+
+impl TitlePickerMode {
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Package => "SELECT BASE NSP PACKAGE",
+            Self::UpdatePackage => "SELECT UPDATE NSP (OPTIONAL)",
+            Self::ProdKeys => "SELECT PROD.KEYS",
+            Self::TitleKeys => "SELECT TITLE.KEYS (OPTIONAL)",
+        }
+    }
+
+    const fn file_label(self) -> &'static str {
+        match self {
+            Self::Package | Self::UpdatePackage => "NSP",
+            Self::ProdKeys => "PROD.KEYS",
+            Self::TitleKeys => "TITLE.KEYS",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TitlePickerEntry {
+    path: PathBuf,
+    is_directory: bool,
+}
+
+fn title_picker_directory_error(error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        "STORAGE ACCESS DENIED. ENABLE ALL FILES ACCESS FOR PEANUTS ATMOSPHERE IN SETTINGS > APPS > SPECIAL APP ACCESS, THEN REOPEN THE PICKER.".to_owned()
+    } else {
+        format!("CANNOT READ FOLDER: {error}")
+    }
+}
+
 #[derive(Debug)]
 pub struct DiagnosticUiModel {
     selected_tab: DiagnosticTab,
@@ -392,6 +438,19 @@ pub struct DiagnosticUiModel {
     folder_entries: Vec<PathBuf>,
     folder_scroll: usize,
     folder_error: Option<String>,
+    title_picker_open: bool,
+    title_picker_root: PathBuf,
+    title_picker_path: PathBuf,
+    title_picker_entries: Vec<TitlePickerEntry>,
+    title_picker_scroll: usize,
+    title_picker_error: Option<String>,
+    title_picker_mode: TitlePickerMode,
+    selected_title_package: Option<PathBuf>,
+    selected_update_package: Option<PathBuf>,
+    selected_prod_keys: Option<PathBuf>,
+    selected_title_keys: Option<PathBuf>,
+    title_launch_pending: bool,
+    title_launch_status: String,
 }
 
 impl Default for DiagnosticUiModel {
@@ -438,6 +497,19 @@ impl Default for DiagnosticUiModel {
             folder_entries: Vec::new(),
             folder_scroll: 0,
             folder_error: None,
+            title_picker_open: false,
+            title_picker_root: PathBuf::from("/storage/emulated/0"),
+            title_picker_path: PathBuf::from("/storage/emulated/0"),
+            title_picker_entries: Vec::new(),
+            title_picker_scroll: 0,
+            title_picker_error: None,
+            title_picker_mode: TitlePickerMode::Package,
+            selected_title_package: None,
+            selected_update_package: None,
+            selected_prod_keys: None,
+            selected_title_keys: None,
+            title_launch_pending: false,
+            title_launch_status: "NO TITLE SELECTED".to_owned(),
         }
     }
 }
@@ -453,6 +525,259 @@ impl DiagnosticUiModel {
     pub fn folder_picker_open(&self) -> bool { self.folder_picker_open }
     pub fn selected_export_directory(&self) -> &Path { &self.folder_path }
     pub fn folder_path(&self) -> &Path { &self.folder_path }
+    pub fn title_picker_open(&self) -> bool { self.title_picker_open }
+    pub fn selected_title_package(&self) -> Option<&Path> { self.selected_title_package.as_deref() }
+    pub fn selected_update_package(&self) -> Option<&Path> { self.selected_update_package.as_deref() }
+    pub fn selected_prod_keys(&self) -> Option<&Path> { self.selected_prod_keys.as_deref() }
+    pub fn selected_title_keys(&self) -> Option<&Path> { self.selected_title_keys.as_deref() }
+    pub fn title_launch_pending(&self) -> bool { self.title_launch_pending }
+    pub fn title_can_start(&self) -> bool {
+        !self.title_launch_pending
+            && !self.environment.guest_title_active
+            && self.selected_title_package.is_some()
+            && self.selected_prod_keys.is_some()
+    }
+
+    pub fn title_launch_started(&mut self) {
+        self.title_launch_pending = true;
+        self.title_launch_status = "AUTHENTICATING TITLE PACKAGE".to_owned();
+        self.touch_revision();
+    }
+
+    pub fn title_launch_finished(&mut self, success: bool, detail: &str) {
+        self.title_launch_pending = false;
+        self.title_launch_status = detail.to_owned();
+        if success {
+            self.push_log(DiagnosticLogLevel::Info, detail);
+        } else {
+            self.push_log(DiagnosticLogLevel::Error, detail);
+        }
+        self.touch_revision();
+    }
+
+    /// Update the visible message without changing whether a worker is pending.
+    /// Use this for blocked UI actions while authentication or a title is active.
+    pub fn title_launch_notice(&mut self, detail: &str) {
+        self.title_launch_status = detail.to_owned();
+        self.push_log(DiagnosticLogLevel::Warning, detail);
+        self.touch_revision();
+    }
+
+    pub fn title_session_stopped(&mut self, detail: &str) {
+        self.title_launch_pending = false;
+        self.title_launch_status = detail.to_owned();
+        self.push_log(DiagnosticLogLevel::Info, detail);
+        self.touch_revision();
+    }
+
+    pub fn open_title_picker(&mut self) {
+        self.open_title_picker_at(PathBuf::from("/storage/emulated/0"));
+    }
+
+    fn open_title_picker_at(&mut self, root: PathBuf) {
+        self.title_picker_open = true;
+        self.title_picker_mode = TitlePickerMode::Package;
+        self.title_picker_scroll = 0;
+        self.title_picker_error = None;
+        self.selected_title_package = None;
+        self.selected_update_package = None;
+        self.selected_prod_keys = None;
+        self.selected_title_keys = None;
+        match root.canonicalize() {
+            Ok(root) => {
+                self.title_picker_root = root.clone();
+                self.title_picker_path = root;
+                self.refresh_title_picker_entries();
+            }
+            Err(error) => {
+                self.title_picker_root = root.clone();
+                self.title_picker_path = root;
+                self.title_picker_entries.clear();
+                self.title_picker_error = Some(title_picker_directory_error(&error));
+            }
+        }
+        self.touch_revision();
+    }
+
+    fn title_picker_file_matches(&self, path: &Path) -> bool {
+        let name = path.file_name().and_then(|value| value.to_str())
+            .unwrap_or_default().to_ascii_lowercase();
+        match self.title_picker_mode {
+            TitlePickerMode::Package | TitlePickerMode::UpdatePackage => name.ends_with(".nsp"),
+            TitlePickerMode::ProdKeys => name == "prod.keys",
+            TitlePickerMode::TitleKeys => name == "title.keys",
+        }
+    }
+
+    fn refresh_title_picker_entries(&mut self) {
+        let read_dir = match std::fs::read_dir(&self.title_picker_path) {
+            Ok(entries) => entries,
+            Err(error) => {
+                self.title_picker_entries.clear();
+                self.title_picker_error = Some(title_picker_directory_error(&error));
+                self.title_picker_scroll = 0;
+                self.touch_revision();
+                return;
+            }
+        };
+        const MAXIMUM_DIRECTORY_SCAN_ENTRIES: usize = 4096;
+        let mut entries = Vec::new();
+        let mut scanned_entries = 0usize;
+        for entry in read_dir {
+            scanned_entries = scanned_entries.saturating_add(1);
+            if scanned_entries > MAXIMUM_DIRECTORY_SCAN_ENTRIES {
+                self.title_picker_error = Some(
+                    "DIRECTORY SCAN LIMITED TO 4096 ITEMS; OPEN A SUBFOLDER TO NARROW THE SEARCH"
+                        .to_owned(),
+                );
+                break;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(_) => continue,
+            };
+            let name = entry.file_name();
+            let file_type = match entry.file_type() {
+                Ok(file_type) => file_type,
+                Err(_) => continue,
+            };
+            if file_type.is_dir() {
+                if name == "Android" {
+                    continue;
+                }
+            } else if !file_type.is_file() || !self.title_picker_file_matches(&entry.path()) {
+                continue;
+            }
+            if entries.len() >= 512 {
+                self.title_picker_error = Some("LIST LIMITED TO 512 ITEMS IN THIS FOLDER".to_owned());
+                break;
+            }
+            if entries.try_reserve(1).is_err() {
+                self.title_picker_error = Some("NOT ENOUGH MEMORY TO LIST FILES".to_owned());
+                break;
+            }
+            entries.push(TitlePickerEntry { path: entry.path(), is_directory: file_type.is_dir() });
+        }
+        entries.sort_by(|left, right| {
+            right.is_directory.cmp(&left.is_directory).then_with(|| {
+                left.path.file_name().cmp(&right.path.file_name())
+            })
+        });
+        self.title_picker_entries = entries;
+        self.title_picker_scroll = self.title_picker_scroll
+            .min(self.title_picker_entries.len().saturating_sub(7));
+        if self.title_picker_entries.is_empty() && self.title_picker_error.is_none() {
+            self.title_picker_error = Some(match self.title_picker_mode {
+                TitlePickerMode::Package => "NO BASE NSP FILES OR SUBFOLDERS HERE".to_owned(),
+                TitlePickerMode::UpdatePackage => "NO UPDATE NSP FILES; YOU MAY SKIP THIS STEP".to_owned(),
+                TitlePickerMode::ProdKeys => "PROD.KEYS NOT FOUND IN THIS FOLDER".to_owned(),
+                TitlePickerMode::TitleKeys => "TITLE.KEYS NOT FOUND; YOU MAY SKIP THIS STEP".to_owned(),
+            });
+        }
+        self.touch_revision();
+    }
+
+    fn enter_title_picker_entry(&mut self, visible_index: usize) {
+        let index = self.title_picker_scroll.saturating_add(visible_index);
+        let Some(entry) = self.title_picker_entries.get(index).cloned() else { return; };
+        match entry.path.canonicalize() {
+            Ok(path) if !path.starts_with(&self.title_picker_root) => {
+                self.title_picker_error = Some("ITEM IS OUTSIDE SHARED STORAGE ROOT".to_owned());
+                self.touch_revision();
+            }
+            Ok(path) if entry.is_directory => {
+                self.title_picker_path = path;
+                self.title_picker_scroll = 0;
+                self.title_picker_error = None;
+                self.refresh_title_picker_entries();
+            }
+            Ok(path) => {
+                match self.title_picker_mode {
+                    TitlePickerMode::Package => {
+                        self.selected_title_package = Some(path);
+                        self.selected_update_package = None;
+                        self.selected_prod_keys = None;
+                        self.selected_title_keys = None;
+                        self.title_picker_mode = TitlePickerMode::UpdatePackage;
+                        self.title_picker_error = Some("OPTIONAL UPDATE NSP: SELECT ONE OR SKIP".to_owned());
+                        self.refresh_title_picker_entries();
+                    }
+                    TitlePickerMode::UpdatePackage => {
+                        self.selected_update_package = Some(path);
+                        self.title_picker_mode = TitlePickerMode::ProdKeys;
+                        self.title_picker_error = Some("NOW SELECT PROD.KEYS".to_owned());
+                        self.refresh_title_picker_entries();
+                    }
+                    TitlePickerMode::ProdKeys => {
+                        self.selected_prod_keys = Some(path);
+                        self.selected_title_keys = None;
+                        self.title_picker_mode = TitlePickerMode::TitleKeys;
+                        self.title_picker_error = Some("TITLE.KEYS IS OPTIONAL; SELECT IT OR SKIP".to_owned());
+                        self.refresh_title_picker_entries();
+                    }
+                    TitlePickerMode::TitleKeys => {
+                        self.selected_title_keys = Some(path);
+                        self.title_picker_open = false;
+                        self.title_picker_error = None;
+                        self.title_launch_status = "TITLE PACKAGE AND KEYS SELECTED".to_owned();
+                        self.touch_revision();
+                    }
+                }
+            }
+            Err(error) => {
+                self.title_picker_error = Some(format!("CANNOT OPEN ITEM: {error}"));
+                self.touch_revision();
+            }
+        }
+    }
+
+    fn title_picker_parent(&mut self) {
+        if self.title_picker_path == self.title_picker_root { return; }
+        let Some(parent) = self.title_picker_path.parent() else { return; };
+        if parent.starts_with(&self.title_picker_root) {
+            self.title_picker_path = parent.to_path_buf();
+            self.title_picker_scroll = 0;
+            self.title_picker_error = None;
+            self.refresh_title_picker_entries();
+        }
+    }
+
+    fn cancel_title_picker(&mut self) {
+        self.title_picker_open = false;
+        self.title_picker_error = None;
+        self.touch_revision();
+    }
+
+    fn skip_optional_title_selection(&mut self) {
+        match self.title_picker_mode {
+            TitlePickerMode::UpdatePackage => {
+                self.selected_update_package = None;
+                self.title_picker_mode = TitlePickerMode::ProdKeys;
+                self.title_picker_error = Some("UPDATE NSP OMITTED; NOW SELECT PROD.KEYS".to_owned());
+                self.refresh_title_picker_entries();
+            }
+            TitlePickerMode::TitleKeys => {
+                self.selected_title_keys = None;
+                self.title_picker_open = false;
+                self.title_picker_error = None;
+                self.title_launch_status = "TITLE.KEYS OMITTED; PROD.KEYS SELECTED".to_owned();
+                self.touch_revision();
+            }
+            TitlePickerMode::Package | TitlePickerMode::ProdKeys => {}
+        }
+    }
+
+    pub fn title_selection_summary(&self) -> String {
+        let package = self.selected_title_package.as_deref()
+            .and_then(Path::file_name).and_then(|name| name.to_str()).unwrap_or("NOT SELECTED");
+        let update = self.selected_update_package.as_deref()
+            .and_then(Path::file_name).and_then(|name| name.to_str()).unwrap_or("NONE");
+        let prod = self.selected_prod_keys.as_deref()
+            .and_then(Path::file_name).and_then(|name| name.to_str()).unwrap_or("NOT SELECTED");
+        let title = self.selected_title_keys.as_deref()
+            .and_then(Path::file_name).and_then(|name| name.to_str()).unwrap_or("OPTIONAL");
+        format!("BASE: {package}  /  UPDATE: {update}  /  PROD: {prod}  /  TITLE: {title}")
+    }
 
     fn touch_revision(&mut self) {
         self.revision = self.revision.saturating_add(1);
@@ -1245,6 +1570,41 @@ impl DiagnosticUiModel {
         let px = (x - offset_x) * UI_WIDTH / content_width;
         let py = (y - offset_y) * UI_HEIGHT / content_height;
 
+        if self.title_picker_open {
+            if (165.0..205.0).contains(&py) && px < 190.0 {
+                self.title_picker_parent();
+                return DiagnosticUiAction::None;
+            }
+            if (208.0..418.0).contains(&py) {
+                let visible_row = ((py - 208.0) / 30.0).floor() as usize;
+                self.enter_title_picker_entry(visible_row);
+                return DiagnosticUiAction::None;
+            }
+            if (440.0..492.0).contains(&py) {
+                if px < 310.0 {
+                    if matches!(self.title_picker_mode, TitlePickerMode::UpdatePackage | TitlePickerMode::TitleKeys) {
+                        self.skip_optional_title_selection();
+                        return DiagnosticUiAction::None;
+                    }
+                    self.cancel_title_picker();
+                    return DiagnosticUiAction::CancelTitlePicker;
+                }
+                if px < 475.0 {
+                    self.cancel_title_picker();
+                    return DiagnosticUiAction::CancelTitlePicker;
+                }
+                if px < 620.0 {
+                    self.title_picker_scroll = self.title_picker_scroll.saturating_sub(7);
+                    self.touch_revision();
+                } else if px < 760.0 {
+                    let max_scroll = self.title_picker_entries.len().saturating_sub(7);
+                    self.title_picker_scroll = self.title_picker_scroll.saturating_add(7).min(max_scroll);
+                    self.touch_revision();
+                }
+            }
+            return DiagnosticUiAction::None;
+        }
+
         if self.folder_picker_open {
             if (165.0..205.0).contains(&py) && px < 190.0 {
                 self.navigate_folder_parent();
@@ -1283,10 +1643,17 @@ impl DiagnosticUiModel {
             return DiagnosticUiAction::None;
         }
         match self.selected_tab {
-            DiagnosticTab::Dashboard if py >= 395.0 && py <= 465.0 => {
-                if px < 250.0 { DiagnosticUiAction::RunAllTests }
-                else if px < 470.0 { DiagnosticUiAction::OpenFolderPicker }
-                else { DiagnosticUiAction::None }
+            DiagnosticTab::Dashboard if py >= 425.0 && py <= 492.0 => {
+                if px < 208.0 { DiagnosticUiAction::RunAllTests }
+                else if px < 392.0 { DiagnosticUiAction::OpenFolderPicker }
+                else if px < 604.0 {
+                    if self.title_launch_pending { DiagnosticUiAction::None }
+                    else { DiagnosticUiAction::OpenTitlePicker }
+                }
+                else if self.title_launch_pending { DiagnosticUiAction::None }
+                else if self.environment.guest_title_active { DiagnosticUiAction::StopTitle }
+                else if self.title_can_start() { DiagnosticUiAction::StartTitle }
+                else { DiagnosticUiAction::OpenTitlePicker }
             }
             DiagnosticTab::Tests => {
                 if (420.0..490.0).contains(&py) && px < 250.0 {
@@ -1339,6 +1706,10 @@ impl DiagnosticUiModel {
         }
 
         g.rect(18.0, 102.0, 924.0, 420.0, panel)?;
+        if self.title_picker_open {
+            self.draw_title_picker(&mut g, white, muted, panel_alt, accent)?;
+            return g.finish();
+        }
         if self.folder_picker_open {
             self.draw_folder_picker(&mut g, white, muted, panel_alt, accent)?;
             g.text(28.0, 505.0, "CHOOSE A FOLDER  /  SAVE DIAGNOSTIC REPORT", 1.15, muted, 720.0)?;
@@ -1375,21 +1746,29 @@ impl DiagnosticUiModel {
             g.text(x + 14.0, 166.0, label, 1.35, muted, 240.0)?;
             g.text(x + 14.0, 193.0, value, 2.1, color, 240.0)?;
         }
-        g.text(36.0, 258.0, "LATEST TEST RESULTS", 1.55, white, 300.0)?;
-        g.text(650.0, 259.0, &format!("{} PASS   {} FAIL   {} SKIP",
-            self.passed_count(), self.failed_count(), self.skipped_count()), 1.25, accent, 250.0)?;
-        for (index, test) in self.tests.iter().enumerate() {
-            // Six diagnostics fit above the dashboard controls without
-            // obscuring the final row or the Run All button.
-            let y = 286.0 + index as f32 * 22.0;
-            g.text(42.0, y, test.title, 1.15, muted, 480.0)?;
-            g.text(620.0, y, test.state.label(), 1.15, test.state.color(), 100.0)?;
+        g.text(36.0, 250.0, "LATEST TEST RESULTS", 1.45, white, 300.0)?;
+        g.text(650.0, 251.0, &format!("{} PASS   {} FAIL   {} SKIP",
+            self.passed_count(), self.failed_count(), self.skipped_count()), 1.12, accent, 250.0)?;
+        for (index, test) in self.tests.iter().take(6).enumerate() {
+            let y = 275.0 + index as f32 * 18.0;
+            g.text(42.0, y, test.title, 0.98, muted, 480.0)?;
+            g.text(620.0, y, test.state.label(), 0.98, test.state.color(), 100.0)?;
         }
-        g.rect(36.0, 414.0, 195.0, 54.0, [0.10, 0.32, 0.50, 1.0])?;
-        g.text(56.0, 435.0, "RUN ALL TESTS", 1.55, white, 165.0)?;
-        g.rect(248.0, 414.0, 195.0, 54.0, [0.12, 0.18, 0.26, 1.0])?;
-        g.text(267.0, 435.0, "SAVE LOGS", 1.35, white, 170.0)?;
-        g.text(470.0, 432.0, &self.status_message, 1.25, accent, 440.0)?;
+        g.text(36.0, 390.0, &self.title_selection_summary(), 0.88, white, 875.0)?;
+        g.text(36.0, 411.0, &self.title_launch_status, 0.9, accent, 875.0)?;
+        g.rect(36.0, 430.0, 172.0, 48.0, [0.10, 0.32, 0.50, 1.0])?;
+        g.text(49.0, 448.0, "RUN TESTS", 1.3, white, 150.0)?;
+        g.rect(220.0, 430.0, 172.0, 48.0, [0.12, 0.18, 0.26, 1.0])?;
+        g.text(235.0, 448.0, "SAVE LOGS", 1.25, white, 150.0)?;
+        g.rect(404.0, 430.0, 200.0, 48.0, [0.12, 0.22, 0.32, 1.0])?;
+        g.text(420.0, 448.0, "SELECT TITLE", 1.25, white, 170.0)?;
+        g.rect(620.0, 430.0, 294.0, 48.0,
+            if self.environment.guest_title_active { [0.42, 0.16, 0.16, 1.0] } else { [0.12, 0.32, 0.22, 1.0] })?;
+        let title_button = if self.title_launch_pending { "LOADING TITLE..." }
+            else if self.environment.guest_title_active { "STOP TITLE" }
+            else if self.title_can_start() { "START TITLE SESSION" }
+            else { "SELECT NSP/KEYS" };
+        g.text(638.0, 448.0, title_button, 1.1, white, 260.0)?;
         Ok(())
     }
 
@@ -1573,6 +1952,55 @@ impl DiagnosticUiModel {
         g.text(268.0, 455.0, "CLEAR LOGS", 1.35, white, 170.0)?;
         g.text(470.0, 455.0, &format!("{} ENTRIES / {} DROPPED",
             self.logs.len(), self.dropped_log_entries), 1.15, muted, 410.0)?;
+        Ok(())
+    }
+
+    fn draw_title_picker(
+        &self, g: &mut Geometry, white: [f32; 4], muted: [f32; 4],
+        panel_alt: [f32; 4], accent: [f32; 4],
+    ) -> Result<(), DiagnosticUiError> {
+        g.text(36.0, 122.0, self.title_picker_mode.title(), 1.65, white, 850.0)?;
+        g.text(36.0, 151.0, &self.title_picker_path.to_string_lossy(), 0.92, accent, 850.0)?;
+        g.rect(36.0, 166.0, 150.0, 34.0, [0.12, 0.18, 0.26, 1.0])?;
+        g.text(52.0, 178.0, "UP ONE LEVEL", 1.0, white, 130.0)?;
+        if let Some(error) = self.title_picker_error.as_deref() {
+            g.text(205.0, 178.0, error, 0.78, [0.92, 0.64, 0.28, 1.0], 700.0)?;
+        }
+        let end = self.title_picker_entries.len()
+            .min(self.title_picker_scroll.saturating_add(7));
+        for (visible_index, entry) in self.title_picker_entries[self.title_picker_scroll..end]
+            .iter().enumerate()
+        {
+            let y = 208.0 + visible_index as f32 * 30.0;
+            g.rect(36.0, y, 878.0, 26.0, panel_alt)?;
+            let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
+            let prefix = if entry.is_directory { "[DIR]" } else { self.title_picker_mode.file_label() };
+            g.text(52.0, y + 6.0, &format!("{prefix}  {name}"), 1.0, white, 820.0)?;
+        }
+        if self.title_picker_entries.is_empty() {
+            g.text(52.0, 235.0, "NO MATCHING ITEMS. CHECK STORAGE PERMISSION OR NAVIGATE.",
+                0.9, muted, 820.0)?;
+        }
+        if matches!(self.title_picker_mode, TitlePickerMode::UpdatePackage | TitlePickerMode::TitleKeys) {
+            g.rect(36.0, 440.0, 270.0, 42.0, [0.10, 0.32, 0.50, 1.0])?;
+            let label = if self.title_picker_mode == TitlePickerMode::UpdatePackage {
+                "SKIP UPDATE NSP"
+            } else {
+                "SKIP TITLE.KEYS"
+            };
+            g.text(52.0, 455.0, label, 1.05, white, 240.0)?;
+        } else {
+            g.rect(36.0, 440.0, 270.0, 42.0, [0.12, 0.18, 0.26, 1.0])?;
+            g.text(55.0, 455.0, "CANCEL", 1.25, white, 230.0)?;
+        }
+        g.rect(320.0, 440.0, 150.0, 42.0, [0.12, 0.18, 0.26, 1.0])?;
+        g.text(340.0, 455.0, "CANCEL", 1.25, white, 120.0)?;
+        g.rect(492.0, 440.0, 120.0, 42.0, [0.12, 0.18, 0.26, 1.0])?;
+        g.text(515.0, 455.0, "PREV", 1.2, white, 90.0)?;
+        g.rect(630.0, 440.0, 120.0, 42.0, [0.12, 0.18, 0.26, 1.0])?;
+        g.text(653.0, 455.0, "NEXT", 1.2, white, 90.0)?;
+        g.text(770.0, 455.0, &format!("{}/{}", self.title_picker_scroll.saturating_add(1),
+            self.title_picker_entries.len().max(1)), 1.0, muted, 130.0)?;
         Ok(())
     }
 
@@ -1880,6 +2308,114 @@ mod tests {
     }
 
     #[test]
+    fn title_picker_filters_nsp_and_key_files_and_advances_in_authentication_order() {
+        let base = std::env::temp_dir()
+            .join(format!("peanuts-title-picker-test-{}", std::process::id()));
+        let game_dir = base.join("Games");
+        std::fs::create_dir_all(&game_dir).unwrap();
+        std::fs::write(game_dir.join("demo.nsp"), b"fixture").unwrap();
+        std::fs::write(game_dir.join("ignored.xci"), b"fixture").unwrap();
+        std::fs::write(game_dir.join("prod.keys"), b"keys").unwrap();
+        std::fs::write(game_dir.join("title.keys"), b"keys").unwrap();
+
+        let mut ui = DiagnosticUiModel::default();
+        ui.open_title_picker_at(base.clone());
+        assert!(ui.title_picker_open());
+        assert_eq!(ui.title_picker_entries.len(), 1);
+        assert!(ui.title_picker_entries[0].is_directory);
+        ui.enter_title_picker_entry(0);
+        assert_eq!(ui.title_picker_entries.len(), 1);
+        assert_eq!(ui.title_picker_entries[0].path.extension().unwrap(), "nsp");
+        ui.enter_title_picker_entry(0);
+        assert_eq!(ui.selected_title_package().unwrap().file_name().unwrap(), "demo.nsp");
+        assert_eq!(ui.title_picker_mode, TitlePickerMode::UpdatePackage);
+        let update_index = ui.title_picker_entries.iter().position(|entry| {
+            entry.path.file_name().is_some_and(|name| name == "demo.nsp")
+        }).unwrap();
+        ui.enter_title_picker_entry(update_index);
+        assert_eq!(ui.selected_update_package().unwrap().file_name().unwrap(), "demo.nsp");
+        assert_eq!(ui.title_picker_mode, TitlePickerMode::ProdKeys);
+        let prod_index = ui.title_picker_entries.iter().position(|entry| {
+            entry.path.file_name().is_some_and(|name| name == "prod.keys")
+        }).unwrap();
+        ui.enter_title_picker_entry(prod_index);
+        assert_eq!(ui.title_picker_mode, TitlePickerMode::TitleKeys);
+        let title_index = ui.title_picker_entries.iter().position(|entry| {
+            entry.path.file_name().is_some_and(|name| name == "title.keys")
+        }).unwrap();
+        ui.enter_title_picker_entry(title_index);
+        assert_eq!(ui.selected_title_keys().unwrap().file_name().unwrap(), "title.keys");
+        assert!(ui.title_can_start());
+        assert!(!ui.title_picker_open());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn title_keys_can_be_skipped_after_prod_keys_are_selected() {
+        let base = std::env::temp_dir()
+            .join(format!("peanuts-title-picker-skip-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("game.nsp"), b"fixture").unwrap();
+        std::fs::write(base.join("prod.keys"), b"keys").unwrap();
+        let mut ui = DiagnosticUiModel::default();
+        ui.open_title_picker_at(base.clone());
+        assert_eq!(ui.title_picker_entries.len(), 1);
+        ui.enter_title_picker_entry(0);
+        assert_eq!(ui.selected_title_package().unwrap().file_name().unwrap(), "game.nsp");
+        assert_eq!(ui.title_picker_mode, TitlePickerMode::UpdatePackage);
+        ui.skip_optional_title_selection();
+        assert!(ui.selected_update_package().is_none());
+        assert_eq!(ui.title_picker_mode, TitlePickerMode::ProdKeys);
+        ui.enter_title_picker_entry(0);
+        assert_eq!(ui.selected_prod_keys().unwrap().file_name().unwrap(), "prod.keys");
+        assert_eq!(ui.title_picker_mode, TitlePickerMode::TitleKeys);
+        ui.skip_optional_title_selection();
+        assert!(ui.title_can_start());
+        assert!(ui.selected_title_keys().is_none());
+        assert!(!ui.title_picker_open());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn title_launch_state_blocks_duplicate_start_requests_until_worker_finishes() {
+        let mut ui = DiagnosticUiModel::default();
+        ui.selected_title_package = Some(PathBuf::from("/tmp/game.nsp"));
+        ui.selected_update_package = None;
+        ui.selected_prod_keys = Some(PathBuf::from("/tmp/prod.keys"));
+        assert!(ui.title_can_start());
+        ui.title_launch_started();
+        assert!(!ui.title_can_start());
+        ui.title_launch_finished(false, "AUTHENTICATION FAILED");
+        assert!(ui.title_can_start());
+        assert!(ui.title_launch_status.contains("FAILED"));
+    }
+
+    #[test]
+    fn title_launch_notice_does_not_clear_pending_worker_state() {
+        let mut ui = DiagnosticUiModel::default();
+        ui.selected_title_package = Some(PathBuf::from("/tmp/game.nsp"));
+        ui.selected_update_package = None;
+        ui.selected_prod_keys = Some(PathBuf::from("/tmp/prod.keys"));
+        ui.title_launch_started();
+
+        ui.title_launch_notice("WAIT FOR AUTHENTICATION TO FINISH");
+
+        assert!(ui.title_launch_pending());
+        assert!(!ui.title_can_start());
+        assert_eq!(ui.title_launch_status, "WAIT FOR AUTHENTICATION TO FINISH");
+        assert!(ui.logs().iter().any(|entry| entry.message == "WAIT FOR AUTHENTICATION TO FINISH"));
+    }
+
+    #[test]
+    fn title_picker_explains_all_files_access_when_shared_storage_is_denied() {
+        let error = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let message = title_picker_directory_error(&error);
+        assert!(message.contains("ALL FILES ACCESS"));
+        assert!(message.contains("SPECIAL APP ACCESS"));
+        assert!(message.contains("REOPEN THE PICKER"));
+    }
+
+    #[test]
     fn successful_folder_export_stores_the_selected_path_and_shows_it_on_logs_tab() {
         let mut ui = DiagnosticUiModel::default();
         let path = "/storage/emulated/0/Documents/PeanutsAtmosphere/peanuts-diagnostics.txt";
@@ -1925,6 +2461,20 @@ mod tests {
         assert_eq!(test.state, DiagnosticTestState::Failed);
         assert!(test.detail.contains("below reserve"));
         assert!(ui.failed_count() > 0);
+    }
+
+    #[test]
+    fn report_export_preserves_ticket_authentication_context_beyond_old_log_limit() {
+        let mut ui = DiagnosticUiModel::default();
+        let detail = format!(
+            "TicketAuthenticationContext {{ ticket_file: \"{}\", certificate_file: \"{}\", rights_id_hex: 0123456789abcdef0123456789abcdef }}",
+            "a".repeat(240),
+            "b".repeat(240),
+        );
+        assert!(detail.len() > 384);
+        ui.push_log(DiagnosticLogLevel::Error, &detail);
+        assert_eq!(ui.logs().last().map(|entry| entry.message.as_str()), Some(detail.as_str()));
+        assert!(ui.export_text().contains(&detail));
     }
 
     #[test]

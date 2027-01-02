@@ -1,8 +1,9 @@
 //! Rust-only Android NativeActivity entry point.
 //!
 //! This shell owns Activity lifecycle, touch-operated diagnostics, native input,
-//! and Vulkan presentation. Title/package selection remains a separate integration
-//! stage; the diagnostics screen runs real core and current-device checks.
+//! authenticated NSP title selection/launch, live pool reporting and Vulkan
+//! presentation. Authenticated titles advance on a bounded dedicated CPU worker;
+//! full game compatibility still depends on the remaining CPU/GPU/Horizon work.
 
 #[cfg(target_os = "android")]
 use android_activity::{
@@ -14,7 +15,13 @@ use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, apply_title_memory_pressure_sample,
-    title_memory_pool_snapshot,
+    peanuts_title_session_create_from_base_and_update_pfs0_owned_fds_with_memory_sample,
+    peanuts_title_session_stop_and_release, take_last_title_session_load_error,
+    title_memory_pool_snapshot, TITLE_SESSION_NOT_FOUND,
+    PeanutsGuestMemoryBudgetReport, PeanutsTitleSessionCreateReport,
+    PeanutsTitleSessionStepReport, peanuts_title_session_run_slice,
+    TITLE_SESSION_UPDATE_SAME_AS_BASE_FD,
+    TITLE_SESSION_CREATE_FLAG_TICKET_KEY_CANDIDATE_USED,
     reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
     update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
 };
@@ -27,6 +34,10 @@ use peanuts_graphics_core::diagnostic_ui::{
 };
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::ash_vulkan_memory::AshVulkanBufferMemoryBackend;
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::nca_prod_keys::MAXIMUM_PROD_KEYS_BYTES;
+#[cfg(target_os = "android")]
+use peanuts_graphics_core::nca_title_keys::MAXIMUM_TITLE_KEYS_BYTES;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::guest_gpu_memory_map::{
     GuestGpuBufferIdentity, GuestGpuUploadCacheKey, GuestGpuUploadRevisionCache,
@@ -59,14 +70,27 @@ use peanuts_graphics_core::tegra_gpu_memory::{
     GpuMemoryBackend, GpuMemoryError, TegraGpuMemoryManager,
 };
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "android")]
+use std::{
+    fs::File,
+    io::Read,
+    os::fd::IntoRawFd,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Sender},
+        Arc,
+    },
+    thread,
+};
+#[cfg(target_os = "android")]
+use zeroize::Zeroizing;
 use std::time::{Duration, Instant};
 use peanuts_graphics_core::guest_memory_budget::{
     calculate_guest_memory_budget, split_guest_memory_backing_budget,
     GuestMemoryBudgetSample, GuestMemoryBudgetStatus,
+    MINIMUM_GUEST_MEMORY_BUDGET_BYTES, MINIMUM_HOST_HEADROOM_BYTES,
 };
-#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
-use std::sync::atomic::{AtomicBool, Ordering};
-
+use peanuts_graphics_core::guest_process::GuestProcessState;
 /// Present at the requested native 30/60 FPS cadence instead of rendering
 /// on every short Android event-poll wakeup (which could drive ~120 FPS).
 #[derive(Clone, Copy, Debug)]
@@ -148,6 +172,54 @@ struct GuestGpuMemoryInitDiagnostic {
     detail: String,
 }
 
+/// Report the live Vulkan manager state, not only the result of the earlier
+/// initialization attempt. A manager can become available after a retry, or
+/// disappear after an earlier successful initialization.
+fn current_gpu_manager_diagnostic(
+    live_manager_available: bool,
+    initialization: &GuestGpuMemoryInitDiagnostic,
+) -> (bool, String) {
+    match (live_manager_available, initialization.manager_ready) {
+        (true, true) => (
+            true,
+            if initialization.detail.is_empty() {
+                "NATIVE VULKAN-BACKED GPU MEMORY MANAGER IS CURRENTLY AVAILABLE".to_owned()
+            } else {
+                format!(
+                    "NATIVE VULKAN-BACKED GPU MEMORY MANAGER IS CURRENTLY AVAILABLE; INITIALIZATION DETAIL: {}",
+                    initialization.detail,
+                )
+            },
+        ),
+        (true, false) => (
+            true,
+            if initialization.detail.is_empty() {
+                "NATIVE VULKAN-BACKED GPU MEMORY MANAGER IS CURRENTLY AVAILABLE; INITIALIZATION SNAPSHOT WAS STALE".to_owned()
+            } else {
+                format!(
+                    "NATIVE VULKAN-BACKED GPU MEMORY MANAGER IS CURRENTLY AVAILABLE; PRIOR INITIALIZATION SNAPSHOT WAS STALE: {}",
+                    initialization.detail,
+                )
+            },
+        ),
+        (false, true) => (
+            false,
+            format!(
+                "NO LIVE VULKAN-BACKED GPU MEMORY MANAGER IS CURRENTLY AVAILABLE; PREVIOUS INITIALIZATION REPORTED READY: {}",
+                initialization.detail,
+            ),
+        ),
+        (false, false) => (
+            false,
+            if initialization.detail.is_empty() {
+                "NATIVE VULKAN-BACKED GPU MEMORY MANAGER IS NOT AVAILABLE".to_owned()
+            } else {
+                initialization.detail.clone()
+            },
+        ),
+    }
+}
+
 fn guest_gpu_budget_diagnostic_from_sample(
     sample: GuestMemoryBudgetSample,
 ) -> GuestGpuMemoryInitDiagnostic {
@@ -159,6 +231,9 @@ fn guest_gpu_budget_diagnostic_from_sample(
         ..GuestGpuMemoryInitDiagnostic::default()
     };
     if plan.status != GuestMemoryBudgetStatus::Ready.code() {
+        let remaining_after_reserve = sample
+            .available_memory_bytes
+            .saturating_sub(plan.host_reserve_bytes);
         let reason = if sample.low_memory {
             "Android reported low memory"
         } else if sample.total_memory_bytes == 0
@@ -166,14 +241,21 @@ fn guest_gpu_budget_diagnostic_from_sample(
             || sample.memory_threshold_bytes > sample.total_memory_bytes
         {
             "meminfo sample is invalid or inconsistent"
-        } else {
+        } else if sample.available_memory_bytes < plan.host_reserve_bytes {
             "available host memory is below the guest-runtime reserve"
+        } else {
+            "remaining host headroom cannot satisfy the minimum aggregate guest budget"
         };
+        let shortfall = MINIMUM_GUEST_MEMORY_BUDGET_BYTES
+            .saturating_sub(remaining_after_reserve);
         diagnostic.detail = format!(
-            "GPU BACKING DISABLED: {reason}; status={}; available={} MiB; reserve={} MiB; total={} MiB",
+            "GPU BACKING DISABLED: {reason}; status={}; available={} MiB; reserve={} MiB; remaining_after_reserve={} MiB; minimum_guest={} MiB; shortfall={} MiB; total={} MiB",
             plan.status,
             sample.available_memory_bytes / (1024 * 1024),
             plan.host_reserve_bytes / (1024 * 1024),
+            remaining_after_reserve / (1024 * 1024),
+            MINIMUM_GUEST_MEMORY_BUDGET_BYTES / (1024 * 1024),
+            shortfall / (1024 * 1024),
             sample.total_memory_bytes / (1024 * 1024),
         );
         return diagnostic;
@@ -354,15 +436,17 @@ mod device_memory_policy_tests {
             "MemTotal: 8388608 kB\nMemAvailable: 7000000 kB\n",
         ).unwrap();
         let initial_diagnostic = guest_gpu_budget_diagnostic_from_sample(initial);
+        // Drop below the 4 GiB aggregate guest cap so the refreshed GPU
+        // share falls below its independent 1 GiB ceiling.
         let later = guest_memory_sample_from_meminfo(
-            "MemTotal: 8388608 kB\nMemAvailable: 6000000 kB\n",
+            "MemTotal: 8388608 kB\nMemAvailable: 4000000 kB\n",
         ).unwrap();
         let mut initialized = initial_diagnostic.clone();
         initialized.manager_ready = true;
         let refreshed = refresh_gpu_memory_budget_diagnostic(&initialized, later);
         assert!(refreshed.manager_ready);
         assert_eq!(refreshed.total_memory_bytes, 8 * 1024 * 1024 * 1024);
-        assert_eq!(refreshed.available_memory_bytes, 6_000_000 * 1024);
+        assert_eq!(refreshed.available_memory_bytes, 4_000_000 * 1024);
         assert_ne!(refreshed.requested_budget_bytes, initial_diagnostic.requested_budget_bytes);
         assert!(refreshed.detail.contains("latest Android memory sample"));
     }
@@ -389,22 +473,63 @@ mod device_memory_policy_tests {
         let diagnostic = guest_gpu_budget_diagnostic_from_sample(sample);
         assert_eq!(diagnostic.total_memory_bytes, 8 * 1024 * 1024 * 1024);
         assert_eq!(diagnostic.available_memory_bytes, 7_000_000 * 1024);
-        assert_eq!(diagnostic.host_reserve_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(diagnostic.host_reserve_bytes, MINIMUM_HOST_HEADROOM_BYTES);
         assert_eq!(diagnostic.requested_budget_bytes, 1024 * 1024 * 1024);
         assert!(diagnostic.detail.contains("requested GPU=1024 MiB"));
         assert!(!diagnostic.manager_ready, "budget calculation does not itself initialize Vulkan");
     }
 
     #[test]
-    fn insufficient_headroom_diagnostic_explains_why_gpu_backing_was_disabled() {
+    fn insufficient_headroom_diagnostic_reports_the_actual_minimum_shortfall() {
         let sample = guest_memory_sample_from_meminfo(
-            "MemTotal: 8388608 kB\nMemAvailable: 1500000 kB\n",
+            "MemTotal: 8388608 kB\nMemAvailable: 900000 kB\n",
         ).unwrap();
         let diagnostic = guest_gpu_budget_diagnostic_from_sample(sample);
         assert_eq!(diagnostic.requested_budget_bytes, 0);
-        assert!(diagnostic.detail.contains("available host memory is below"));
-        assert!(diagnostic.detail.contains("available=1464 MiB"));
-        assert!(diagnostic.detail.contains("reserve=2048 MiB"));
+        assert!(diagnostic.detail.contains("remaining host headroom cannot satisfy"));
+        assert!(diagnostic.detail.contains("available=878 MiB"));
+        assert!(diagnostic.detail.contains("reserve=768 MiB"));
+        assert!(diagnostic.detail.contains("remaining_after_reserve=110 MiB"));
+        assert!(diagnostic.detail.contains("minimum_guest=256 MiB"));
+    }
+
+    #[test]
+    fn reports_minimum_guest_budget_shortfall_when_available_memory_exceeds_reserve() {
+        let mib = 1024 * 1024;
+        let sample = GuestMemoryBudgetSample {
+            total_memory_bytes: 7428 * mib,
+            available_memory_bytes: 900 * mib,
+            memory_threshold_bytes: 0,
+            low_memory: false,
+            low_ram_device: false,
+        };
+        let diagnostic = guest_gpu_budget_diagnostic_from_sample(sample);
+        assert_eq!(diagnostic.requested_budget_bytes, 0);
+        assert!(diagnostic.detail.contains(
+            "remaining host headroom cannot satisfy the minimum aggregate guest budget"
+        ));
+        assert!(diagnostic.detail.contains("available=900 MiB"));
+        assert!(diagnostic.detail.contains("reserve=768 MiB"));
+        assert!(diagnostic.detail.contains("remaining_after_reserve=132 MiB"));
+        assert!(diagnostic.detail.contains("minimum_guest=256 MiB"));
+        assert!(diagnostic.detail.contains("shortfall=124 MiB"));
+        assert!(!diagnostic.detail.contains("below the guest-runtime reserve"));
+    }
+
+    #[test]
+    fn phone_3a_report_headroom_initializes_a_bounded_native_gpu_budget() {
+        let mib = 1024 * 1024;
+        let sample = GuestMemoryBudgetSample {
+            total_memory_bytes: 7428 * mib,
+            available_memory_bytes: 1924 * mib,
+            memory_threshold_bytes: 0,
+            low_memory: false,
+            low_ram_device: false,
+        };
+        let diagnostic = guest_gpu_budget_diagnostic_from_sample(sample);
+        assert_eq!(diagnostic.host_reserve_bytes, 768 * mib);
+        assert_eq!(diagnostic.requested_budget_bytes, 289 * mib);
+        assert!(diagnostic.detail.contains("GPU MEMORY BUDGET READY"));
     }
 
     #[test]
@@ -441,7 +566,7 @@ mod device_memory_policy_tests {
     fn malformed_or_critical_meminfo_disables_new_gpu_backing() {
         assert!(guest_gpu_budget_from_meminfo("MemTotal: invalid kB\n").is_none());
         assert!(guest_gpu_budget_from_meminfo(
-            "MemTotal: 8388608 kB\nMemAvailable: 1800000 kB\n",
+            "MemTotal: 8388608 kB\nMemAvailable: 900000 kB\n",
         ).is_none());
     }
 }
@@ -507,6 +632,31 @@ mod frame_pacer_tests {
         pacer.frame_rendered(start + Duration::from_millis(100));
         assert!(!pacer.should_render(start + Duration::from_millis(100)));
         assert!(pacer.should_render(start + Duration::from_millis(117)));
+    }
+}
+
+#[cfg(test)]
+mod title_execution_state_tests {
+    use super::*;
+
+    #[test]
+    fn only_stopped_and_faulted_processes_are_terminal_for_the_cpu_worker() {
+        assert!(!is_terminal_guest_process_state(u32::from(GuestProcessState::Empty as u8)));
+        assert!(!is_terminal_guest_process_state(u32::from(GuestProcessState::Created as u8)));
+        assert!(!is_terminal_guest_process_state(u32::from(GuestProcessState::Loading as u8)));
+        assert!(!is_terminal_guest_process_state(u32::from(GuestProcessState::Ready as u8)));
+        assert!(!is_terminal_guest_process_state(u32::from(GuestProcessState::Running as u8)));
+        assert!(is_terminal_guest_process_state(u32::from(GuestProcessState::Stopped as u8)));
+        assert!(is_terminal_guest_process_state(u32::from(GuestProcessState::Faulted as u8)));
+    }
+
+    #[test]
+    fn title_cpu_execution_requires_resumed_focused_activity_and_live_swapchain() {
+        assert!(title_execution_should_pause(false, false, false));
+        assert!(title_execution_should_pause(true, false, true));
+        assert!(title_execution_should_pause(false, true, true));
+        assert!(title_execution_should_pause(true, true, false));
+        assert!(!title_execution_should_pause(true, true, true));
     }
 }
 
@@ -1308,6 +1458,8 @@ fn collect_diagnostic_environment(
 ) -> DiagnosticEnvironment {
     let swapchain = gpu.swapchain_info();
     let stats = gpu.tegra_gpu_memory_manager().map(|manager| manager.stats());
+    let (gpu_manager_ready, gpu_manager_detail) =
+        current_gpu_manager_diagnostic(stats.is_some(), memory_diagnostic);
     let (title_active, guest_memory_pools) = collect_active_title_pool_usage();
     DiagnosticEnvironment {
         vulkan_ready: true,
@@ -1316,14 +1468,14 @@ fn collect_diagnostic_environment(
         swapchain_height: swapchain.map_or(0, |info| info.extent.height),
         swapchain_images: swapchain.map_or(0, |info| info.image_count),
         device_name: gpu.physical_device_name().to_owned(),
-        gpu_manager_ready: stats.is_some() && memory_diagnostic.manager_ready,
+        gpu_manager_ready,
         gpu_budget_bytes: stats.map_or(0, |value| value.total_budget_bytes),
         gpu_used_bytes: stats.map_or(0, |value| value.used_bytes),
         gpu_memory_total_bytes: memory_diagnostic.total_memory_bytes,
         gpu_memory_available_bytes: memory_diagnostic.available_memory_bytes,
         gpu_memory_host_reserve_bytes: memory_diagnostic.host_reserve_bytes,
         gpu_requested_budget_bytes: memory_diagnostic.requested_budget_bytes,
-        gpu_manager_detail: memory_diagnostic.detail.clone(),
+        gpu_manager_detail,
         gpu_probe_complete: false,
         gpu_probe_passed: false,
         gpu_probe_detail: String::new(),
@@ -1420,29 +1572,552 @@ fn run_and_record_gpu_memory_probe(
 }
 
 #[cfg(target_os = "android")]
+#[derive(Clone, Debug)]
+struct TitleLaunchSelection {
+    package_path: PathBuf,
+    update_package_path: Option<PathBuf>,
+    prod_keys_path: PathBuf,
+    title_keys_path: Option<PathBuf>,
+}
+
+#[cfg(target_os = "android")]
+#[derive(Debug)]
+struct TitleLaunchResult {
+    success: bool,
+    // Until the main loop accepts a successful result, this owns the newly
+    // published session. Dropping an undelivered result must release the
+    // session so Activity destruction cannot strand pool leases in the registry.
+    session_handle: Option<u64>,
+    detail: String,
+}
+
+#[cfg(target_os = "android")]
+impl Drop for TitleLaunchResult {
+    fn drop(&mut self) {
+        let Some(handle) = self.session_handle.take() else {
+            return;
+        };
+        let status = unsafe { peanuts_title_session_stop_and_release(handle) };
+        if status != 0 && status != TITLE_SESSION_NOT_FOUND {
+            eprintln!(
+                "Unclaimed title session {handle} cleanup returned status {status}"
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+const TITLE_EXECUTION_INSTRUCTION_BUDGET: u64 = 1_000_000;
+#[cfg(target_os = "android")]
+const TITLE_EXECUTION_SLICE_INTERVAL: Duration = Duration::from_millis(16);
+
+#[cfg(target_os = "android")]
+#[derive(Debug)]
+enum TitleExecutionEvent {
+    Progress {
+        slices_completed: u64,
+        thread_id: u64,
+        disposition: u32,
+    },
+    Failed {
+        status: i32,
+    },
+    ProcessTerminated {
+        process_state: u32,
+        slices_completed: u64,
+    },
+}
+
+#[cfg(target_os = "android")]
+struct TitleExecutionWorker {
+    stop_requested: Arc<AtomicBool>,
+    pause_requested: Arc<AtomicBool>,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "android")]
+impl TitleExecutionWorker {
+    fn set_paused(&self, paused: bool) {
+        self.pause_requested.store(paused, Ordering::Release);
+    }
+
+    fn stop_and_join(&mut self) {
+        self.stop_requested.store(true, Ordering::Release);
+        if let Some(join_handle) = self.join_handle.take() {
+            if join_handle.join().is_err() {
+                eprintln!("Peanuts guest CPU worker panicked while shutting down");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for TitleExecutionWorker {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn is_terminal_guest_process_state(process_state: u32) -> bool {
+    process_state == u32::from(GuestProcessState::Stopped as u8)
+        || process_state == u32::from(GuestProcessState::Faulted as u8)
+}
+
+fn title_execution_should_pause(
+    activity_resumed: bool,
+    activity_focused: bool,
+    swapchain_ready: bool,
+) -> bool {
+    !(activity_resumed && activity_focused && swapchain_ready)
+}
+
+#[cfg(target_os = "android")]
+fn update_title_execution_pause(
+    worker: &Option<TitleExecutionWorker>,
+    activity_resumed: bool,
+    activity_focused: bool,
+    swapchain_ready: bool,
+) {
+    if let Some(worker) = worker.as_ref() {
+        worker.set_paused(title_execution_should_pause(
+            activity_resumed,
+            activity_focused,
+            swapchain_ready,
+        ));
+    }
+}
+
+#[cfg(target_os = "android")]
+fn start_title_execution_worker(
+    session_handle: u64,
+    sender: &Sender<TitleExecutionEvent>,
+    initially_paused: bool,
+) -> Result<TitleExecutionWorker, String> {
+    if session_handle == 0 {
+        return Err("cannot start guest CPU execution without a title session".to_owned());
+    }
+
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let pause_requested = Arc::new(AtomicBool::new(initially_paused));
+    let worker_stop_requested = Arc::clone(&stop_requested);
+    let worker_pause_requested = Arc::clone(&pause_requested);
+    let worker_sender = sender.clone();
+    let join_handle = thread::Builder::new()
+        .name("peanuts-title-cpu".to_owned())
+        .spawn(move || {
+            let mut last_progress_report = Instant::now();
+            while !worker_stop_requested.load(Ordering::Acquire) {
+                if worker_pause_requested.load(Ordering::Acquire) {
+                    thread::sleep(TITLE_EXECUTION_SLICE_INTERVAL);
+                    continue;
+                }
+
+                let mut report = PeanutsTitleSessionStepReport::default();
+                let status = unsafe {
+                    peanuts_title_session_run_slice(
+                        session_handle,
+                        TITLE_EXECUTION_INSTRUCTION_BUDGET,
+                        &mut report,
+                    )
+                };
+
+                if status != 0 {
+                    if !worker_stop_requested.load(Ordering::Acquire) {
+                        let _ = worker_sender.send(TitleExecutionEvent::Failed { status });
+                    }
+                    break;
+                }
+
+                if is_terminal_guest_process_state(report.process_state) {
+                    let _ = worker_sender.send(TitleExecutionEvent::ProcessTerminated {
+                        process_state: report.process_state,
+                        slices_completed: report.slices_completed,
+                    });
+                    break;
+                }
+
+                let now = Instant::now();
+                if now.saturating_duration_since(last_progress_report) >= Duration::from_secs(1) {
+                    let _ = worker_sender.send(TitleExecutionEvent::Progress {
+                        slices_completed: report.slices_completed,
+                        thread_id: report.thread_id,
+                        disposition: report.disposition,
+                    });
+                    last_progress_report = now;
+                }
+
+                // A one-million-instruction maximum keeps every scheduler call
+                // bounded. Yield between slices so input, draw draining, and
+                // Vulkan fence retirement can compete for the session registry.
+                thread::sleep(TITLE_EXECUTION_SLICE_INTERVAL);
+            }
+        })
+        .map_err(|error| format!("could not start guest CPU worker: {error}"))?;
+
+    Ok(TitleExecutionWorker {
+        stop_requested,
+        pause_requested,
+        join_handle: Some(join_handle),
+    })
+}
+
+#[cfg(target_os = "android")]
+fn read_title_key_file(path: &Path, maximum_bytes: usize) -> Result<Zeroizing<Vec<u8>>, String> {
+    let file = File::open(path)
+        .map_err(|error| format!("OPEN KEY FILE {}: {error}", path.display()))?;
+    let metadata = file.metadata()
+        .map_err(|error| format!("READ KEY FILE METADATA {}: {error}", path.display()))?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > maximum_bytes as u64 {
+        return Err(format!(
+            "KEY FILE SIZE/TYPE INVALID: {} ({} bytes; maximum {} bytes)",
+            path.display(), metadata.len(), maximum_bytes,
+        ));
+    }
+    let expected = usize::try_from(metadata.len())
+        .map_err(|_| format!("KEY FILE TOO LARGE FOR HOST: {}", path.display()))?;
+    let mut bytes = Zeroizing::new(Vec::new());
+    bytes.try_reserve_exact(expected)
+        .map_err(|_| format!("KEY FILE BUFFER ALLOCATION FAILED: {}", path.display()))?;
+    file.take(maximum_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("READ KEY FILE {}: {error}", path.display()))?;
+    if bytes.is_empty() || bytes.len() > maximum_bytes || bytes.len() != expected {
+        return Err(format!("KEY FILE CHANGED OR EXCEEDED ITS LIMIT: {}", path.display()));
+    }
+    Ok(bytes)
+}
+
+#[cfg(target_os = "android")]
+fn execute_authenticated_title_launch(
+    selection: TitleLaunchSelection,
+) -> TitleLaunchResult {
+    let prod_keys = match read_title_key_file(
+        &selection.prod_keys_path, MAXIMUM_PROD_KEYS_BYTES,
+    ) {
+        Ok(bytes) => bytes,
+        Err(error) => return TitleLaunchResult {
+            success: false, session_handle: None, detail: error,
+        },
+    };
+    let title_keys = match selection.title_keys_path.as_deref() {
+        Some(path) => match read_title_key_file(path, MAXIMUM_TITLE_KEYS_BYTES) {
+            Ok(bytes) => Some(bytes),
+            Err(error) => return TitleLaunchResult {
+                success: false, session_handle: None, detail: error,
+            },
+        },
+        None => None,
+    };
+
+    let package = match File::open(&selection.package_path) {
+        Ok(file) => file,
+        Err(error) => return TitleLaunchResult {
+            success: false,
+            session_handle: None,
+            detail: format!("OPEN NSP PACKAGE {}: {error}", selection.package_path.display()),
+        },
+    };
+    let metadata = match package.metadata() {
+        Ok(metadata) if metadata.is_file() && metadata.len() >= 0x10 => metadata,
+        Ok(_) => return TitleLaunchResult {
+            success: false,
+            session_handle: None,
+            detail: "SELECTED NSP IS NOT A VALID REGULAR PACKAGE FILE".to_owned(),
+        },
+        Err(error) => return TitleLaunchResult {
+            success: false,
+            session_handle: None,
+            detail: format!("READ NSP METADATA: {error}"),
+        },
+    };
+    let package_size = metadata.len();
+
+    let update_is_base_package = selection.update_package_path.as_deref()
+        .is_some_and(|path| path == selection.package_path.as_path());
+    let update_package = match selection.update_package_path.as_deref() {
+        Some(_) if update_is_base_package => None,
+        Some(path) => {
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(error) => return TitleLaunchResult {
+                    success: false,
+                    session_handle: None,
+                    detail: format!("OPEN UPDATE NSP {}: {error}", path.display()),
+                },
+            };
+            match file.metadata() {
+                Ok(metadata) if metadata.is_file() && metadata.len() >= 0x10 => Some(file),
+                Ok(metadata) => return TitleLaunchResult {
+                    success: false,
+                    session_handle: None,
+                    detail: format!(
+                        "SELECTED UPDATE NSP IS NOT A VALID REGULAR PACKAGE FILE ({} bytes)",
+                        metadata.len(),
+                    ),
+                },
+                Err(error) => return TitleLaunchResult {
+                    success: false,
+                    session_handle: None,
+                    detail: format!("READ UPDATE NSP METADATA: {error}"),
+                },
+            }
+        }
+        None => None,
+    };
+    let update_package_size = if update_is_base_package {
+        package_size
+    } else {
+        update_package.as_ref()
+            .and_then(|file| file.metadata().ok())
+            .map_or(0, |metadata| metadata.len())
+    };
+
+    // Refresh host headroom after key/package I/O, immediately before guest
+    // memory admission. A UI-thread sample could be stale by the time this
+    // worker finishes reading files and begins allocating.
+    let Some(sample) = current_guest_memory_sample() else {
+        return TitleLaunchResult {
+            success: false,
+            session_handle: None,
+            detail: "CANNOT READ /PROC/MEMINFO; TITLE START DENIED".to_owned(),
+        };
+    };
+    let plan = calculate_guest_memory_budget(sample);
+    if plan.status != GuestMemoryBudgetStatus::Ready.code() {
+        return TitleLaunchResult {
+            success: false,
+            session_handle: None,
+            detail: format!(
+                "TITLE START BLOCKED BY HOST MEMORY ADMISSION: status={}; available={} MiB; required reserve={} MiB",
+                plan.status,
+                sample.available_memory_bytes / (1024 * 1024),
+                plan.host_reserve_bytes / (1024 * 1024),
+            ),
+        };
+    }
+
+    let owned_fd = package.into_raw_fd();
+    let update_owned_fd = if update_is_base_package {
+        TITLE_SESSION_UPDATE_SAME_AS_BASE_FD
+    } else {
+        update_package.map_or(-1, |file| file.into_raw_fd())
+    };
+
+    let mut report = PeanutsTitleSessionCreateReport::default();
+    let mut memory_plan = PeanutsGuestMemoryBudgetReport::default();
+    // The core takes ownership of both descriptors and closes them on every return path.
+    let status = unsafe {
+        peanuts_title_session_create_from_base_and_update_pfs0_owned_fds_with_memory_sample(
+            owned_fd,
+            update_owned_fd,
+            prod_keys.as_ptr(),
+            prod_keys.len(),
+            title_keys.as_ref().map_or(core::ptr::null(), |bytes| bytes.as_ptr()),
+            title_keys.as_ref().map_or(0, |bytes| bytes.len()),
+            sample.total_memory_bytes,
+            sample.available_memory_bytes,
+            sample.memory_threshold_bytes,
+            sample.low_memory as u32,
+            sample.low_ram_device as u32,
+            &mut report,
+            &mut memory_plan,
+        )
+    };
+    if status != 0 || report.session_handle == 0 {
+        let loader_detail = take_last_title_session_load_error()
+            .unwrap_or_else(|| "DETAILED LOADER DIAGNOSTIC UNAVAILABLE".to_owned());
+        return TitleLaunchResult {
+            success: false,
+            session_handle: None,
+            detail: format!(
+                "AUTHENTICATED NSP LOAD FAILED: status={status}; memory_status={}; base_package={} MiB; update_package={} MiB; admitted_guest={} MiB; loader_detail={loader_detail}",
+                memory_plan.status,
+                package_size / (1024 * 1024),
+                update_package_size / (1024 * 1024),
+                memory_plan.guest_memory_budget_bytes / (1024 * 1024),
+            ),
+        };
+    }
+
+    let key_candidate_detail = if report.flags & TITLE_SESSION_CREATE_FLAG_TICKET_KEY_CANDIDATE_USED != 0 {
+        "; ticket=signature-invalid/key-candidate-used-after-NCA-integrity-verification"
+    } else {
+        "; ticket=authenticated-or-explicit-title-key"
+    };
+    TitleLaunchResult {
+        success: true,
+        session_handle: Some(report.session_handle),
+        detail: format!(
+            "AUTHENTICATED TITLE SESSION LOADED: program_id=0x{:016X}; entry=0x{:016X}; guest_budget={} MiB{}",
+            report.program_id,
+            report.entry_point,
+            report.guest_memory_budget_bytes / (1024 * 1024),
+            key_candidate_detail,
+        ),
+    }
+}
+
+#[cfg(target_os = "android")]
+fn start_authenticated_title_worker(
+    ui: &mut DiagnosticUiModel,
+    sender: &Sender<TitleLaunchResult>,
+) {
+    if ui.title_launch_pending() {
+        ui.title_launch_notice("TITLE AUTHENTICATION IS ALREADY IN PROGRESS");
+        return;
+    }
+    if active_title_session_handle().is_some() {
+        ui.title_launch_notice("STOP THE ACTIVE TITLE BEFORE STARTING ANOTHER");
+        return;
+    }
+    if !ui.title_can_start() {
+        ui.title_launch_finished(false, "SELECT AN NSP AND PROD.KEYS BEFORE STARTING");
+        return;
+    }
+    let Some(package_path) = ui.selected_title_package().map(Path::to_path_buf) else {
+        ui.title_launch_finished(false, "NO NSP PACKAGE SELECTED");
+        return;
+    };
+    let update_package_path = ui.selected_update_package().map(Path::to_path_buf);
+    let Some(prod_keys_path) = ui.selected_prod_keys().map(Path::to_path_buf) else {
+        ui.title_launch_finished(false, "NO PROD.KEYS FILE SELECTED");
+        return;
+    };
+    let title_keys_path = ui.selected_title_keys().map(Path::to_path_buf);
+    let selection = TitleLaunchSelection {
+        package_path,
+        update_package_path,
+        prod_keys_path,
+        title_keys_path,
+    };
+    let sender = sender.clone();
+    ui.title_launch_started();
+    let spawn = thread::Builder::new()
+        .name("peanuts-title-loader".to_owned())
+        .spawn(move || {
+            let result = execute_authenticated_title_launch(selection);
+            if let Err(error) = sender.send(result) {
+                // SendError owns the undelivered result. Its Drop implementation
+                // releases any session handle that was not accepted by android_main.
+                drop(error.0);
+            }
+        });
+    if let Err(error) = spawn {
+        ui.title_launch_finished(false, &format!("TITLE WORKER START FAILED: {error}"));
+    }
+}
+
+#[cfg(target_os = "android")]
+fn stop_authenticated_title(
+    ui: &mut DiagnosticUiModel,
+    active_window: &mut Option<ActiveVulkanWindow>,
+    execution_worker: &mut Option<TitleExecutionWorker>,
+) {
+    // Stop guest instruction submission before checking GPU fences. Once this
+    // joins, no later guest slice can enqueue work behind the retirement check.
+    if let Some(mut worker) = execution_worker.take() {
+        worker.stop_and_join();
+    }
+    let Some(session_handle) = active_title_session_handle() else {
+        ui.title_launch_finished(false, "NO ACTIVE TITLE SESSION TO STOP");
+        return;
+    };
+    if let Some(active) = active_window.as_mut() {
+        let mut backend = AndroidTitleSessionDrawBackend;
+        let outcome = finish_active_frame(active, &mut backend);
+        let fence_safe = matches!(
+            &outcome,
+            FrameRetireOutcome::Idle | FrameRetireOutcome::Completed { .. },
+        ) && !active.frame_coordinator.has_in_flight()
+            && active.pending_gpu_memory_submission_serial.is_none()
+            && active.in_flight_gpu_memory_submission_serial.is_none();
+        if !fence_safe {
+            log_retire_outcome(outcome);
+            ui.title_launch_finished(
+                false,
+                "STOP REFUSED: VULKAN FENCE OR RESOURCE RETIREMENT IS NOT CONFIRMED",
+            );
+            return;
+        }
+        reconcile_guest_gpu_cache_session(active, None);
+    }
+
+    let status = unsafe { peanuts_title_session_stop_and_release(session_handle) };
+    if status == 0 {
+        ui.title_session_stopped("TITLE SESSION STOPPED; GUEST POOL LEASES RELEASED");
+        if let Some(active) = active_window.as_ref() {
+            ui.update_environment(collect_diagnostic_environment(
+                &active._gpu, &active.gpu_memory_diagnostic,
+            ));
+        } else {
+            let mut environment = ui.environment().clone();
+            environment.guest_title_active = false;
+            environment.guest_memory_pools = None;
+            ui.update_environment(environment);
+        }
+    } else {
+        ui.title_launch_finished(
+            false,
+            &format!("TITLE STOP/RELEASE FAILED: status={status}; SESSION RETAINED"),
+        );
+    }
+}
+
+#[cfg(target_os = "android")]
 fn dispatch_diagnostic_ui_action(
     action: DiagnosticUiAction,
     ui: &mut DiagnosticUiModel,
-    gpu: Option<&VulkanAndroidDevice>,
-    gpu_initialization_detail: &str,
+    active_window: &mut Option<ActiveVulkanWindow>,
+    title_launch_sender: &Sender<TitleLaunchResult>,
+    execution_worker: &mut Option<TitleExecutionWorker>,
 ) -> InputStatus {
     match action {
         DiagnosticUiAction::None => InputStatus::Unhandled,
         DiagnosticUiAction::RunAllTests => {
             ui.push_log(DiagnosticLogLevel::Info, "USER STARTED ALL ON-DEVICE DIAGNOSTICS");
-            refresh_diagnostic_title_pool_snapshot(ui);
+            if let Some(active) = active_window.as_ref() {
+                ui.update_environment(collect_diagnostic_environment(
+                    &active._gpu,
+                    &active.gpu_memory_diagnostic,
+                ));
+            } else {
+                refresh_diagnostic_title_pool_snapshot(ui);
+            }
             ui.run_all_tests();
-            run_and_record_gpu_memory_probe(ui, gpu, gpu_initialization_detail);
+            let gpu = active_window.as_ref().map(|active| &active._gpu);
+            let detail = active_window.as_ref()
+                .map_or("VULKAN DEVICE HAS NOT BEEN INITIALIZED", |active| {
+                    active.gpu_memory_diagnostic.detail.as_str()
+                });
+            run_and_record_gpu_memory_probe(ui, gpu, detail);
             InputStatus::Handled
         }
         DiagnosticUiAction::RunTest(id) => {
             ui.push_log(DiagnosticLogLevel::Info, "USER STARTED ONE ON-DEVICE DIAGNOSTIC");
             if id == "guest-gpu-memory" {
-                run_and_record_gpu_memory_probe(ui, gpu, gpu_initialization_detail);
-            } else {
-                if id == "active-title-pools" {
+                if let Some(active) = active_window.as_ref() {
+                    ui.update_environment(collect_diagnostic_environment(
+                        &active._gpu,
+                        &active.gpu_memory_diagnostic,
+                    ));
+                } else {
                     refresh_diagnostic_title_pool_snapshot(ui);
                 }
+                let gpu = active_window.as_ref().map(|active| &active._gpu);
+                let detail = active_window.as_ref()
+                    .map_or("VULKAN DEVICE HAS NOT BEEN INITIALIZED", |active| {
+                        active.gpu_memory_diagnostic.detail.as_str()
+                    });
+                run_and_record_gpu_memory_probe(ui, gpu, detail);
+            } else if id == "active-title-pools" {
+                if let Some(active) = active_window.as_ref() {
+                    ui.update_environment(collect_diagnostic_environment(
+                        &active._gpu,
+                        &active.gpu_memory_diagnostic,
+                    ));
+                }
+                ui.run_test(id);
+            } else {
                 ui.run_test(id);
             }
             InputStatus::Handled
@@ -1455,7 +2130,26 @@ fn dispatch_diagnostic_ui_action(
             export_diagnostic_logs(ui);
             InputStatus::Handled
         }
-        DiagnosticUiAction::CancelFolderPicker => InputStatus::Handled,
+        DiagnosticUiAction::CancelFolderPicker | DiagnosticUiAction::CancelTitlePicker => {
+            InputStatus::Handled
+        }
+        DiagnosticUiAction::OpenTitlePicker => {
+            if active_title_session_handle().is_some() || ui.title_launch_pending() {
+                ui.title_launch_notice("STOP OR WAIT FOR THE CURRENT TITLE BEFORE SELECTING ANOTHER");
+            } else {
+                ui.open_title_picker();
+            }
+            InputStatus::Handled
+        }
+        DiagnosticUiAction::SkipTitleKeys => InputStatus::Handled,
+        DiagnosticUiAction::StartTitle => {
+            start_authenticated_title_worker(ui, title_launch_sender);
+            InputStatus::Handled
+        }
+        DiagnosticUiAction::StopTitle => {
+            stop_authenticated_title(ui, active_window, execution_worker);
+            InputStatus::Handled
+        }
         DiagnosticUiAction::ClearLogs => {
             ui.clear_logs();
             InputStatus::Handled
@@ -1467,8 +2161,9 @@ fn dispatch_diagnostic_ui_action(
 fn handle_diagnostic_ui_input(
     input: &InputEvent<'_>,
     ui: &mut DiagnosticUiModel,
-    gpu: Option<&VulkanAndroidDevice>,
-    gpu_initialization_detail: &str,
+    active_window: &mut Option<ActiveVulkanWindow>,
+    title_launch_sender: &Sender<TitleLaunchResult>,
+    execution_worker: &mut Option<TitleExecutionWorker>,
     surface_width: u32,
     surface_height: u32,
 ) -> InputStatus {
@@ -1488,7 +2183,7 @@ fn handle_diagnostic_ui_input(
     let previous_revision = ui.revision();
     let action = ui.handle_touch(pointer.x(), pointer.y(), surface_width, surface_height);
     let action_status = dispatch_diagnostic_ui_action(
-        action, ui, gpu, gpu_initialization_detail,
+        action, ui, active_window, title_launch_sender, execution_worker,
     );
     if ui.revision() != previous_revision && action_status == InputStatus::Unhandled {
         InputStatus::Handled
@@ -1507,10 +2202,6 @@ fn shutdown_active_window(active_vulkan_window: &mut Option<ActiveVulkanWindow>)
     drop(active_vulkan_window.take());
 }
 
-/// Android NativeActivity calls this exported Rust-ABI entry point on its
-/// dedicated app thread. Rendering is initialized only while a native window
-/// is available; Vulkan objects are destroyed on TerminateWindow before the
-/// Activity releases that window.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 pub fn android_main(app: AndroidApp) {
@@ -1522,6 +2213,11 @@ pub fn android_main(app: AndroidApp) {
     app.enable_motion_axis(Axis::Rtrigger);
 
     let mut diagnostic_ui = DiagnosticUiModel::default();
+    let (title_launch_sender, title_launch_receiver) = mpsc::channel::<TitleLaunchResult>();
+    let (title_execution_sender, title_execution_receiver) = mpsc::channel::<TitleExecutionEvent>();
+    let mut active_title_execution_worker: Option<TitleExecutionWorker> = None;
+    let mut activity_resumed = false;
+    let mut activity_focused = false;
     diagnostic_ui.push_log(DiagnosticLogLevel::Info, "RUST NATIVE DIAGNOSTIC UI STARTED");
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
@@ -1532,6 +2228,9 @@ pub fn android_main(app: AndroidApp) {
     let memory_policy_interval = Duration::from_secs(5);
     let mut last_diagnostic_environment_update: Option<Instant> = None;
     let diagnostic_environment_interval = Duration::from_secs(1);
+    // The GPU manager watermark advances only after the associated Vulkan
+    // fence is confirmed and the guest submission is retired.
+    let mut last_reported_completed_gpu_submission_serial: Option<u64> = None;
 
     while !destroy_requested {
         let event_wait = frame_pacer.wait_duration(
@@ -1542,6 +2241,7 @@ pub fn android_main(app: AndroidApp) {
             match event {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     shutdown_active_window(&mut active_vulkan_window);
+                    last_reported_completed_gpu_submission_serial = None;
                     diagnostic_ui.reset_gpu_memory_probe();
                     native_window_available = app.native_window().is_some();
                     if let Some(window) = app.native_window() {
@@ -1691,6 +2391,15 @@ pub fn android_main(app: AndroidApp) {
                     }
                 }
                 PollEvent::Main(MainEvent::TerminateWindow { .. }) => {
+                    // Stop guest execution before destroying its presentation
+                    // target; otherwise an off-screen title could accumulate
+                    // an unbounded queue of guest GPU submissions.
+                    update_title_execution_pause(
+                        &active_title_execution_worker,
+                        activity_resumed,
+                        activity_focused,
+                        false,
+                    );
                     // Release held controller/touch state so a suspended
                     // activity cannot leave buttons stuck in the guest.
                     if let Some(session) = active_title_session_handle() {
@@ -1743,17 +2452,12 @@ pub fn android_main(app: AndroidApp) {
                     if let Ok(mut input_events) = app.input_events_iter() {
                         while input_events.next(|input| {
                             input_events_seen = input_events_seen.saturating_add(1);
-                            let active_gpu = active_vulkan_window.as_ref()
-                                .map(|active| &active._gpu);
-                            let gpu_initialization_detail = active_vulkan_window.as_ref()
-                                .map_or("VULKAN DEVICE HAS NOT BEEN INITIALIZED", |active| {
-                                    active.gpu_memory_diagnostic.detail.as_str()
-                                });
                             let ui_status = handle_diagnostic_ui_input(
                                 input,
                                 &mut diagnostic_ui,
-                                active_gpu,
-                                gpu_initialization_detail,
+                                &mut active_vulkan_window,
+                                &title_launch_sender,
+                                &mut active_title_execution_worker,
                                 touch_width,
                                 touch_height,
                             );
@@ -1769,14 +2473,66 @@ pub fn android_main(app: AndroidApp) {
                         }) {}
                     }
                 }
-                PollEvent::Main(MainEvent::LostFocus | MainEvent::Pause | MainEvent::Stop) => {
+                PollEvent::Main(MainEvent::LostFocus) => {
+                    activity_focused = false;
                     if let Some(session) = active_title_session_handle() {
                         let _ = reset_title_hid_input(session);
                     }
+                    update_title_execution_pause(
+                        &active_title_execution_worker,
+                        activity_resumed,
+                        activity_focused,
+                        active_vulkan_window.as_ref().is_some_and(|active| {
+                            active._gpu.swapchain_info().is_some()
+                        }),
+                    );
+                }
+                PollEvent::Main(MainEvent::GainedFocus) => {
+                    activity_focused = true;
+                    update_title_execution_pause(
+                        &active_title_execution_worker,
+                        activity_resumed,
+                        activity_focused,
+                        active_vulkan_window.as_ref().is_some_and(|active| {
+                            active._gpu.swapchain_info().is_some()
+                        }),
+                    );
+                }
+                PollEvent::Main(MainEvent::Pause | MainEvent::Stop) => {
+                    activity_resumed = false;
+                    if let Some(session) = active_title_session_handle() {
+                        let _ = reset_title_hid_input(session);
+                    }
+                    update_title_execution_pause(
+                        &active_title_execution_worker,
+                        activity_resumed,
+                        activity_focused,
+                        active_vulkan_window.as_ref().is_some_and(|active| {
+                            active._gpu.swapchain_info().is_some()
+                        }),
+                    );
+                }
+                PollEvent::Main(MainEvent::Resume { .. }) => {
+                    activity_resumed = true;
+                    update_title_execution_pause(
+                        &active_title_execution_worker,
+                        activity_resumed,
+                        activity_focused,
+                        active_vulkan_window.as_ref().is_some_and(|active| {
+                            active._gpu.swapchain_info().is_some()
+                        }),
+                    );
                 }
                 PollEvent::Main(MainEvent::Destroy) => {
                     if let Some(session) = active_title_session_handle() {
                         let _ = reset_title_hid_input(session);
+                        // Confirm fence retirement and release live pool leases
+                        // before the NativeActivity process is torn down.
+                        stop_authenticated_title(
+                            &mut diagnostic_ui,
+                            &mut active_vulkan_window,
+                            &mut active_title_execution_worker,
+                        );
                     }
                     shutdown_active_window(&mut active_vulkan_window);
                     destroy_requested = true;
@@ -1790,15 +2546,140 @@ pub fn android_main(app: AndroidApp) {
             break;
         }
 
+        update_title_execution_pause(
+            &active_title_execution_worker,
+            activity_resumed,
+            activity_focused,
+            active_vulkan_window.as_ref().is_some_and(|active| {
+                active._gpu.swapchain_info().is_some()
+            }),
+        );
+
+        while let Ok(mut result) = title_launch_receiver.try_recv() {
+            // Taking the handle transfers ownership from the queued result to
+            // the live Activity. If this loop is skipped during destruction,
+            // dropping the queued result instead releases the session.
+            let accepted_handle = if result.success {
+                result.session_handle.take()
+            } else {
+                None
+            };
+            let accepted_session = accepted_handle.is_some();
+            let detail = if result.success && !accepted_session {
+                "TITLE WORKER REPORTED SUCCESS WITHOUT A SESSION HANDLE"
+            } else {
+                result.detail.as_str()
+            };
+            diagnostic_ui.title_launch_finished(accepted_session, detail);
+            if let Some(session_handle) = accepted_handle {
+                let mut environment = diagnostic_ui.environment().clone();
+                environment.guest_title_active = true;
+                diagnostic_ui.update_environment(environment);
+
+                // A previous worker may have exited after a guest fault. Join
+                // it before installing the worker for this newly accepted title.
+                if let Some(mut previous) = active_title_execution_worker.take() {
+                    previous.stop_and_join();
+                }
+                let initially_paused = title_execution_should_pause(
+                    activity_resumed,
+                    activity_focused,
+                    active_vulkan_window.as_ref().is_some_and(|active| {
+                        active._gpu.swapchain_info().is_some()
+                    }),
+                );
+                match start_title_execution_worker(
+                    session_handle,
+                    &title_execution_sender,
+                    initially_paused,
+                ) {
+                    Ok(worker) => {
+                        active_title_execution_worker = Some(worker);
+                        diagnostic_ui.push_log(
+                            DiagnosticLogLevel::Info,
+                            "GUEST CPU SCHEDULER STARTED: bounded 1,000,000-instruction slices on a dedicated Rust worker",
+                        );
+                    }
+                    Err(error) => {
+                        diagnostic_ui.push_log(
+                            DiagnosticLogLevel::Error,
+                            &format!("AUTHENTICATED TITLE SESSION IS LOADED BUT CPU EXECUTION DID NOT START: {error}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        while let Ok(event) = title_execution_receiver.try_recv() {
+            match event {
+                TitleExecutionEvent::Progress {
+                    slices_completed,
+                    thread_id,
+                    disposition,
+                } => {
+                    diagnostic_ui.push_log(
+                        DiagnosticLogLevel::Info,
+                        &format!(
+                            "GUEST CPU SCHEDULER RUNNING: slices={slices_completed}; last_thread={thread_id}; disposition={disposition}",
+                        ),
+                    );
+                }
+                TitleExecutionEvent::Failed { status } => {
+                    diagnostic_ui.push_log(
+                        DiagnosticLogLevel::Error,
+                        &format!(
+                            "GUEST CPU SCHEDULER STOPPED: title-session slice failed with status={status}; session retained for Stop Title",
+                        ),
+                    );
+                }
+                TitleExecutionEvent::ProcessTerminated {
+                    process_state,
+                    slices_completed,
+                } => {
+                    let level = if process_state == u32::from(GuestProcessState::Faulted as u8) {
+                        DiagnosticLogLevel::Error
+                    } else {
+                        DiagnosticLogLevel::Info
+                    };
+                    diagnostic_ui.push_log(
+                        level,
+                        &format!(
+                            "GUEST PROCESS TERMINATED: state={process_state}; slices={slices_completed}; title session retained for explicit cleanup",
+                        ),
+                    );
+                }
+            }
+        }
+
         let environment_now = Instant::now();
         if last_diagnostic_environment_update.is_none_or(|last| {
             environment_now.saturating_duration_since(last) >= diagnostic_environment_interval
         }) {
             if let Some(active) = active_vulkan_window.as_ref() {
-                diagnostic_ui.update_environment(collect_diagnostic_environment(
+                let environment = collect_diagnostic_environment(
                     &active._gpu,
                     &active.gpu_memory_diagnostic,
-                ));
+                );
+                if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
+                    let stats = manager.stats();
+                    let previous = last_reported_completed_gpu_submission_serial
+                        .replace(stats.completed_submission_serial)
+                        .unwrap_or(0);
+                    if stats.completed_submission_serial > previous {
+                        let message = format!(
+                            "GUEST VULKAN DRAW FENCE COMPLETED: serial={}; prepared_submissions={}; tracked_resource_refs={}",
+                            stats.completed_submission_serial,
+                            stats.prepared_submission_count,
+                            stats.submitted_resource_references,
+                        );
+                        diagnostic_ui.push_log(DiagnosticLogLevel::Info, &message);
+                    }
+                } else {
+                    last_reported_completed_gpu_submission_serial = None;
+                }
+                diagnostic_ui.update_environment(environment);
+            } else {
+                last_reported_completed_gpu_submission_serial = None;
             }
             last_diagnostic_environment_update = Some(environment_now);
         }
@@ -2090,3 +2971,34 @@ pub fn android_main(app: AndroidApp) {
     );
 }
 
+
+#[cfg(test)]
+mod gpu_manager_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn live_manager_overrides_stale_failed_initialization_snapshot() {
+        let previous = GuestGpuMemoryInitDiagnostic {
+            manager_ready: false,
+            detail: "GPU MEMORY MANAGER INITIALIZATION FAILED IN EARLIER SNAPSHOT".to_owned(),
+            ..GuestGpuMemoryInitDiagnostic::default()
+        };
+        let (ready, detail) = current_gpu_manager_diagnostic(true, &previous);
+        assert!(ready);
+        assert!(detail.contains("CURRENTLY AVAILABLE"));
+        assert!(detail.contains("STALE"));
+    }
+
+    #[test]
+    fn missing_live_manager_overrides_stale_successful_initialization_snapshot() {
+        let previous = GuestGpuMemoryInitDiagnostic {
+            manager_ready: true,
+            detail: "NATIVE VULKAN-BACKED MANAGER INITIALIZED".to_owned(),
+            ..GuestGpuMemoryInitDiagnostic::default()
+        };
+        let (ready, detail) = current_gpu_manager_diagnostic(false, &previous);
+        assert!(!ready);
+        assert!(detail.contains("NO LIVE"));
+        assert!(detail.contains("PREVIOUS INITIALIZATION"));
+    }
+}

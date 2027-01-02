@@ -21,6 +21,7 @@ pub enum Pfs0Error {
     InvalidMagic,
     EntryCountOutOfRange,
     StringTableTooLarge,
+    NameStorageLimitExceeded,
     MetadataOutOfBounds,
     EntryTableReadFailed,
     StringTableReadFailed,
@@ -117,6 +118,52 @@ impl<'a> Pfs0Archive<'a> {
             .ok_or(Pfs0Error::MetadataOutOfBounds)?;
         let data_region_size = source_len - data_region_offset;
 
+        let count = entry_count as usize;
+
+        // Admit the complete parser workspace before allocating any raw tables,
+        // retained entry metadata, duplicate-name keys or range-validation data.
+        // The reservation follows the archive for its full lifetime.
+        let memory_reservation = match memory_pools {
+            Some(pools) => {
+                let count_bytes = u64::from(entry_count);
+                let retained_entry_bytes = count_bytes
+                    .checked_mul(core::mem::size_of::<Pfs0Entry>() as u64)
+                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
+                let range_workspace_bytes = count_bytes
+                    .checked_mul(core::mem::size_of::<(u64, u64)>() as u64)
+                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
+                let name_offset_workspace_bytes = count_bytes
+                    .checked_mul(core::mem::size_of::<usize>() as u64)
+                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
+                // One cloned String lives in the duplicate-name HashSet. The
+                // extra 64 bytes per entry conservatively cover its hash-table
+                // bucket/control metadata and spare capacity.
+                let duplicate_name_bytes = count_bytes
+                    .checked_mul((core::mem::size_of::<String>() as u64) + 64)
+                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
+                // The raw string table plus the retained entry names and the
+                // temporary duplicate-name copies can each be as large as the
+                // complete bounded input string table.
+                let string_storage_bytes = u64::from(string_table_size)
+                    .checked_mul(3)
+                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
+                let reserve_bytes = entry_table_size
+                    .checked_add(retained_entry_bytes)
+                    .and_then(|value| value.checked_add(range_workspace_bytes))
+                    .and_then(|value| value.checked_add(name_offset_workspace_bytes))
+                    .and_then(|value| value.checked_add(duplicate_name_bytes))
+                    .and_then(|value| value.checked_add(string_storage_bytes))
+                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
+                if reserve_bytes == 0 {
+                    None
+                } else {
+                    Some(pools.reserve_system_temporary(reserve_bytes)
+                        .map_err(Pfs0Error::MemoryPool)?)
+                }
+            }
+            None => None,
+        };
+
         let entry_table_len = usize::try_from(entry_table_size)
             .map_err(|_| Pfs0Error::MetadataOutOfBounds)?;
         let mut raw_entries = bounded_vec(entry_table_len)
@@ -135,43 +182,50 @@ impl<'a> Pfs0Archive<'a> {
                 .map_err(|error| map_read_error(error, Pfs0Error::StringTableReadFailed))?;
         }
 
-        let count = entry_count as usize;
-        let memory_reservation = match memory_pools {
-            Some(pools) => {
-                let count_bytes = u64::from(entry_count);
-                let retained_entry_bytes = count_bytes
-                    .checked_mul(core::mem::size_of::<Pfs0Entry>() as u64)
-                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
-                let range_workspace_bytes = count_bytes
-                    .checked_mul(core::mem::size_of::<(u64, u64)>() as u64)
-                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
-                // One cloned String lives in the duplicate-name HashSet. The
-                // extra 64 bytes per entry conservatively cover its hash-table
-                // bucket/control metadata and spare capacity.
-                let duplicate_name_bytes = count_bytes
-                    .checked_mul((core::mem::size_of::<String>() as u64) + 64)
-                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
-                // The raw string table plus the retained entry names and the
-                // temporary duplicate-name copies can each be as large as the
-                // complete bounded input string table.
-                let string_storage_bytes = u64::from(string_table_size)
-                    .checked_mul(3)
-                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
-                let reserve_bytes = entry_table_size
-                    .checked_add(retained_entry_bytes)
-                    .and_then(|value| value.checked_add(range_workspace_bytes))
-                    .and_then(|value| value.checked_add(duplicate_name_bytes))
-                    .and_then(|value| value.checked_add(string_storage_bytes))
-                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
-                if reserve_bytes == 0 {
-                    None
-                } else {
-                    Some(pools.reserve_system_temporary(reserve_bytes)
-                        .map_err(Pfs0Error::MemoryPool)?)
+        // PFS0 offsets are attacker-controlled and may point into the middle
+        // of another string. Bound the aggregate cloned name bytes before
+        // allocation, but sort offsets so terminator discovery is linear in the
+        // string-table size rather than rescanning every suffix independently.
+        let mut name_offsets = Vec::new();
+        name_offsets
+            .try_reserve_exact(count)
+            .map_err(|_| Pfs0Error::AllocationFailure)?;
+        for index in 0..count {
+            let raw_offset = index * ENTRY_SIZE as usize;
+            let raw = &raw_entries[raw_offset..raw_offset + ENTRY_SIZE as usize];
+            let name_offset = read_u32_le(&raw[16..20]) as usize;
+            if name_offset >= strings.len() {
+                return Err(Pfs0Error::InvalidNameOffset);
+            }
+            name_offsets.push(name_offset);
+        }
+        name_offsets.sort_unstable();
+
+        let mut total_entry_name_bytes = 0usize;
+        let mut terminator = 0usize;
+        for name_offset in name_offsets.iter().copied() {
+            if name_offset >= terminator {
+                terminator = name_offset;
+                while terminator < strings.len() && strings[terminator] != 0 {
+                    terminator += 1;
                 }
             }
-            None => None,
-        };
+            if terminator == strings.len() {
+                return Err(Pfs0Error::UnterminatedName);
+            }
+            let name_length = terminator - name_offset;
+            if name_length == 0 {
+                return Err(Pfs0Error::EmptyName);
+            }
+            total_entry_name_bytes = total_entry_name_bytes
+                .checked_add(name_length)
+                .ok_or(Pfs0Error::NameStorageLimitExceeded)?;
+            if total_entry_name_bytes > strings.len() {
+                return Err(Pfs0Error::NameStorageLimitExceeded);
+            }
+        }
+        drop(name_offsets);
+
         let mut entries = Vec::new();
         entries.try_reserve_exact(count).map_err(|_| Pfs0Error::AllocationFailure)?;
         let mut names = HashSet::new();
@@ -518,6 +572,28 @@ mod tests {
         let second_offset = HEADER_SIZE as usize + ENTRY_SIZE as usize;
         overlap[second_offset..second_offset + 8].copy_from_slice(&2u64.to_le_bytes());
         assert_eq!(Pfs0Archive::parse(&SliceSource::new(&overlap)).err(), Some(Pfs0Error::OverlappingFileRanges));
+    }
+
+    #[test]
+    fn rejects_overlapping_name_offsets_that_amplify_retained_storage() {
+        // Both names are distinct, valid suffixes of one four-byte string
+        // table. Their combined cloned storage exceeds the original table.
+        let mut archive = Vec::new();
+        archive.extend_from_slice(b"PFS0");
+        archive.extend_from_slice(&2u32.to_le_bytes());
+        archive.extend_from_slice(&4u32.to_le_bytes());
+        archive.extend_from_slice(&0u32.to_le_bytes());
+        for name_offset in [0u32, 1u32] {
+            archive.extend_from_slice(&0u64.to_le_bytes());
+            archive.extend_from_slice(&0u64.to_le_bytes());
+            archive.extend_from_slice(&name_offset.to_le_bytes());
+            archive.extend_from_slice(&0u32.to_le_bytes());
+        }
+        archive.extend_from_slice(&[b'a', b'b', b'c', 0]);
+        assert_eq!(
+            Pfs0Archive::parse(&SliceSource::new(&archive)).err(),
+            Some(Pfs0Error::NameStorageLimitExceeded),
+        );
     }
 
     #[test]

@@ -15,7 +15,7 @@ use zeroize::Zeroize;
 
 use crate::{
     nca_crypto::{aes128_decrypt_block, SecretKey16},
-    ticket::TicketTitleKeyType,
+    ticket::{ParsedTicket, TicketTitleKeyType},
     ticket_pki::AuthenticatedTicket,
 };
 
@@ -221,6 +221,40 @@ pub fn decrypt_common_ticket_title_key(
     result
 }
 
+/// Recover a title-key candidate from an untrusted ParsedTicket.
+///
+/// This is intentionally not an authentication API and does not produce an
+/// AuthenticatedTicket. Callers may use the result only in the dedicated
+/// NCA-integrity-gated fallback: production NCA Sign1, exact Rights-ID
+/// equality, and the NCA section hash tree must all pass before bytes are
+/// exposed. Normal title loading must continue to prefer AuthenticatedTicket.
+pub(crate) fn decrypt_ticket_title_key_candidate(
+    ticket: &ParsedTicket<'_>,
+    key_file_contents: &[u8],
+) -> Result<SecretKey16, TicketKeyError> {
+    validate_key_file_size(key_file_contents)?;
+    match ticket.title_key_type() {
+        TicketTitleKeyType::Aes128Cbc => {
+            let encrypted_title_key = ticket
+                .encrypted_common_title_key()
+                .ok_or(TicketKeyError::MissingCommonTitleKey)?;
+            let revision = master_key_revision_from_common_key_id(ticket.common_key_id());
+            let titlekek = resolve_ticket_common_key(key_file_contents, revision)?;
+            let mut decrypted = aes128_decrypt_block(titlekek.as_bytes(), encrypted_title_key);
+            let result = SecretKey16::from_bytes(&decrypted)
+                .map_err(|_| TicketKeyError::InvalidKeyMaterial);
+            decrypted.zeroize();
+            result
+        }
+        TicketTitleKeyType::Rsa2048 => {
+            let ciphertext = ticket
+                .personalized_title_key_ciphertext()
+                .ok_or(TicketKeyError::PersonalizedTitleKeyUnsupported)?;
+            decrypt_personalized_title_key_block(ciphertext, key_file_contents)
+        }
+    }
+}
+
 /// Parse the caller-provided 0x210-byte `eticket_rsa_keypair` record.
 /// Layout: 0x100-byte private exponent D, 0x100-byte modulus N, 4-byte
 /// big-endian public exponent E, and 0x0c reserved bytes. The secret D bytes
@@ -414,7 +448,6 @@ mod tests {
     fn decrypts_personalized_title_key_with_blinded_rsa_oaep_sha256() {
         let key_file = personalized_key_file();
         let private_key = parse_eticket_rsa_keypair(&key_file).unwrap();
-        use rsa::traits::PublicKeyParts;
         assert_eq!(private_key.size(), 0x100);
         assert_eq!(private_key.e(), &BoxedUint::from(65_537u64));
 
@@ -431,6 +464,34 @@ mod tests {
                 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
             ]
         );
+    }
+
+    #[test]
+    fn untrusted_personalized_ticket_candidate_is_only_a_key_candidate() {
+        let key_file = personalized_key_file();
+        let body_offset = crate::ticket::TicketSignatureType::Rsa2048Sha256.envelope_size();
+        let mut bytes = vec![0u8; body_offset + crate::ticket::TICKET_BODY_SIZE];
+        bytes[..4].copy_from_slice(
+            &crate::ticket::TicketSignatureType::Rsa2048Sha256.raw_value().to_le_bytes(),
+        );
+        bytes[body_offset + 0x40..body_offset + 0x140]
+            .copy_from_slice(&decode_fixture_hex(TEST_PERSONALIZED_TITLE_KEY_CIPHERTEXT_HEX));
+        bytes[body_offset + 0x140] = crate::ticket::TICKET_FORMAT_VERSION;
+        bytes[body_offset + 0x141] = TicketTitleKeyType::Rsa2048.raw_value();
+
+        let parsed = crate::ticket::parse_ticket(&bytes).unwrap();
+        let candidate = decrypt_ticket_title_key_candidate(&parsed, &key_file).unwrap();
+        assert_eq!(
+            candidate.as_bytes(),
+            &[
+                0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87,
+                0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x0f,
+            ]
+        );
+
+        // Parsing and key recovery do not turn an invalid signature into an
+        // authenticated-ticket capability; the type remains ParsedTicket.
+        assert_eq!(parsed.title_key_type(), TicketTitleKeyType::Rsa2048);
     }
 
     #[test]

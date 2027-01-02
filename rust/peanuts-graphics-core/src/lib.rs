@@ -49,6 +49,7 @@ pub mod tegra_gpu_address_space;
 pub mod tegra_gpu_memory;
 pub mod ash_vulkan_memory;
 pub mod ash_vulkan_device;
+pub mod bktr;
 pub mod cnmt;
 pub mod cnmt_catalog;
 pub mod cnmt_patch;
@@ -69,6 +70,7 @@ pub mod ticket;
 pub mod ticket_pki;
 pub mod ticket_keys;
 pub mod title_program_loader;
+pub mod title_content_resolver;
 pub mod npdm;
 pub mod npdm_title_loader;
 pub mod nso;
@@ -108,6 +110,7 @@ pub mod guest_thread_transaction;
 pub mod guest_scheduler;
 pub mod package;
 pub mod metadata_nca_loader;
+pub mod patch_metadata_discovery;
 #[cfg(unix)]
 pub mod android_title_session;
 #[cfg(unix)]
@@ -197,6 +200,7 @@ pub fn peanuts_rust_core_self_check() -> i32 {
             && tegra_gpu_memory::abi_self_check()
             && ash_vulkan_memory::abi_self_check()
             && ash_vulkan_device::abi_self_check()
+            && bktr::abi_self_check()
             && cnmt::abi_self_check()
             && cnmt_catalog::abi_self_check()
             && cnmt_patch::abi_self_check()
@@ -217,6 +221,7 @@ pub fn peanuts_rust_core_self_check() -> i32 {
             && ticket_keys::abi_self_check()
             && es_rsa::abi_self_check()
             && title_program_loader::abi_self_check()
+            && title_content_resolver::abi_self_check()
             && npdm::abi_self_check()
             && npdm_title_loader::abi_self_check()
             && nso::abi_self_check()
@@ -238,6 +243,7 @@ pub fn peanuts_rust_core_self_check() -> i32 {
             && guest_scheduler::GuestRoundRobinScheduler::abi_self_check()
             && package_fd_abi_self_check()
             && metadata_nca_loader::abi_self_check()
+            && patch_metadata_discovery::abi_self_check()
             && android_title_session_abi_self_check(),
     )
 }

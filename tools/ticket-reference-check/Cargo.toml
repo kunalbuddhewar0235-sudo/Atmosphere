@@ -1,0 +1,12 @@
+[package]
+name = "peanuts-ticket-reference-check"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101.0"
+publish = false
+
+[dependencies]
+libhac = "=0.1.3"
+peanuts-graphics-core = { path = "../../rust/peanuts-graphics-core", default-features = false }
+
+[workspace]

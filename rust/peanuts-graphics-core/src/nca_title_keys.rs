@@ -95,6 +95,13 @@ pub fn resolve_title_key(
         return Err(TitleKeyLookupError::InvalidEntry);
     }
 
+    // Some editors prepend a UTF-8 BOM to otherwise valid title.keys text.
+    // Strip it only at the start; the configured input-size limit above still
+    // applies to the complete file as read from storage.
+    let title_keys_contents = title_keys_contents
+        .strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(title_keys_contents);
+
     let expected_rights_id = rights_id_hex(rights_id);
     let mut found = false;
     let mut candidate = [0u8; 16];
@@ -172,6 +179,17 @@ mod tests {
     fn resolves_exact_rights_id_and_accepts_case_and_crlf() {
         let input = b"# comment\r\n101112131415161718191A1B1C1D1E1F = 000102030405060708090a0b0c0d0e0f\r\n";
         let key = resolve_title_key(input, &RIGHTS_ID).unwrap();
+        assert_eq!(key.as_bytes(), &core::array::from_fn(|index| index as u8));
+    }
+
+    #[test]
+    fn resolves_reported_rights_id_when_utf8_bom_precedes_first_mapping() {
+        const REPORTED_RIGHTS_ID: [u8; 16] = [
+            0x01, 0x00, 0xdc, 0xa0, 0x06, 0x4a, 0x60, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08,
+        ];
+        let input = b"\xEF\xBB\xBF0100dca0064a60000000000000000008 = 000102030405060708090a0b0c0d0e0f\r\n";
+        let key = resolve_title_key(input, &REPORTED_RIGHTS_ID).unwrap();
         assert_eq!(key.as_bytes(), &core::array::from_fn(|index| index as u8));
     }
 

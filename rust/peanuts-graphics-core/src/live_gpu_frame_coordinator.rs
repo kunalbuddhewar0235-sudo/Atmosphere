@@ -432,7 +432,9 @@ mod tests {
                 mapped_segment_count: 1,
                 mapped_bytes: PAGE_SIZE as u64,
             },
+            additional_modules: Vec::new(),
             npdm: crate::authenticated_title_runtime::tests::authenticated_test_metadata(),
+            ticket_key_candidate_used: false,
         };
         let config = AuthenticatedTitleRuntimeConfig {
             guest_memory_budget_bytes: 8 * 1024 * 1024,
