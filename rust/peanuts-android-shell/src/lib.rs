@@ -86,7 +86,7 @@ use std::time::{Duration, Instant};
 use peanuts_graphics_core::guest_memory_budget::{
     calculate_guest_memory_budget, split_guest_memory_backing_budget,
     GuestMemoryBudgetSample, GuestMemoryBudgetStatus,
-    MINIMUM_GUEST_MEMORY_BUDGET_BYTES,
+    MINIMUM_GUEST_MEMORY_BUDGET_BYTES, MINIMUM_HOST_HEADROOM_BYTES,
 };
 use peanuts_graphics_core::guest_process::GuestProcessState;
 /// Present at the requested native 30/60 FPS cadence instead of rendering
