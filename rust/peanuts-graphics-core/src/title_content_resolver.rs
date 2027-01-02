@@ -282,13 +282,15 @@ mod tests {
     fn selects_patch_program_metadata_and_falls_back_when_absent() {
         let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 5, 0, 0x0100_1234_0000_0800, &[0]);
         let patch = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 7, 0x0100_1234_0000_0000, 0, &[0]);
-        let resolved = resolve_verified_title_content(&base, &[patch]).unwrap();
+        let patches = [patch];
+        let resolved = resolve_verified_title_content(&base, &patches).unwrap();
         let (selected, source) = resolved.program_metadata_for_id_offset(0).unwrap();
         assert_eq!(source, ProgramMetadataSource::Patch);
         assert_eq!(selected.summary().content_meta_type, PATCH_CONTENT_META_TYPE);
 
         let data_only_patch = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 8, 0x0100_1234_0000_0000, 0, &[]);
-        let resolved = resolve_verified_title_content(&base, &[data_only_patch]).unwrap();
+        let data_only_patches = [data_only_patch];
+        let resolved = resolve_verified_title_content(&base, &data_only_patches).unwrap();
         let (selected, source) = resolved.program_metadata_for_id_offset(0).unwrap();
         assert_eq!(source, ProgramMetadataSource::BaseApplication);
         assert_eq!(selected.summary().content_meta_type, APPLICATION_CONTENT_META_TYPE);
