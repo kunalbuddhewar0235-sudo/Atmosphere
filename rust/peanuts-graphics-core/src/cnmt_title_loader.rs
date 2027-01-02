@@ -12,7 +12,7 @@ use crate::{
         parse_cnmt, parsed_cnmt_memory_reservation_bytes, CnmtContentMetaRecordFfi,
         CnmtContentRecordFfi, CnmtSummaryFfi, ParsedCnmt, CNMT_MAXIMUM_FILE_SIZE,
     },
-    cnmt_digest::{verify_cnmt_digest, CNMT_DIGEST_MISMATCH},
+    cnmt_digest::{inspect_cnmt_digest, CnmtDigestReport},
     cnmt_extended_header::{
         parse_cnmt_extended_header, CnmtExtendedHeaderInputFfi,
         CnmtExtendedMetadataSummaryFfi,
@@ -48,6 +48,13 @@ pub enum VerifiedCnmtLoadError {
     SourceChanged,
     SourceRead(SourceReadError),
     Digest(i32),
+    DigestMismatch {
+        entry_name: String,
+        entry_size: u64,
+        hashed_bytes: usize,
+        calculated_digest: [u8; 32],
+        stored_digest: [u8; 32],
+    },
     Parse(i32),
     ExtendedHeader(i32),
 }
@@ -63,6 +70,7 @@ pub struct VerifiedCnmt {
     content_records: Vec<CnmtContentRecordFfi>,
     content_meta_records: Vec<CnmtContentMetaRecordFfi>,
     digest_status: VerifiedCnmtDigestStatus,
+    digest_evidence: CnmtDigestReport,
     extended_metadata: CnmtExtendedMetadataSummaryFfi,
     /// Retained parsed-CNMT heap footprint charged to System-core while this
     /// verified metadata object is live during authenticated title creation.
@@ -75,6 +83,7 @@ impl PartialEq for VerifiedCnmt {
             && self.content_records == other.content_records
             && self.content_meta_records == other.content_meta_records
             && self.digest_status == other.digest_status
+            && self.digest_evidence == other.digest_evidence
             && self.extended_metadata == other.extended_metadata
     }
 }
@@ -98,6 +107,10 @@ impl VerifiedCnmt {
         self.digest_status
     }
 
+    pub fn digest_evidence(&self) -> &CnmtDigestReport {
+        &self.digest_evidence
+    }
+
     pub fn extended_metadata(&self) -> &CnmtExtendedMetadataSummaryFfi {
         &self.extended_metadata
     }
@@ -110,11 +123,32 @@ impl VerifiedCnmt {
         content_records: Vec<CnmtContentRecordFfi>,
         content_meta_records: Vec<CnmtContentMetaRecordFfi>,
     ) -> Self {
+        Self::from_parts_for_tests_with_digest_status(
+            summary,
+            content_records,
+            content_meta_records,
+            VerifiedCnmtDigestStatus::LocallyVerified,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_tests_with_digest_status(
+        summary: CnmtSummaryFfi,
+        content_records: Vec<CnmtContentRecordFfi>,
+        content_meta_records: Vec<CnmtContentMetaRecordFfi>,
+        digest_status: VerifiedCnmtDigestStatus,
+    ) -> Self {
         Self {
             summary,
             content_records,
             content_meta_records,
-            digest_status: VerifiedCnmtDigestStatus::LocallyVerified,
+            digest_status,
+            digest_evidence: CnmtDigestReport {
+                hashed_bytes: 0,
+                calculated_digest: [0; 32],
+                stored_digest: [0; 32],
+                matches: digest_status == VerifiedCnmtDigestStatus::LocallyVerified,
+            },
             extended_metadata: CnmtExtendedMetadataSummaryFfi::default(),
             _memory_reservation: None,
         }
@@ -269,17 +303,24 @@ fn load_verified_cnmt_from_pfs0_archive(
         return Err(VerifiedCnmtLoadError::SourceChanged);
     }
 
-    let digest_status = match verify_cnmt_digest(&bytes) {
-        Ok(_) => VerifiedCnmtDigestStatus::LocallyVerified,
-        Err(CNMT_DIGEST_MISMATCH)
-            if digest_policy == CnmtDigestPolicy::AllowInheritedDevelopmentDigest =>
-        {
-            // Production CNMT files can retain the digest from their development
-            // counterpart. This policy is only reachable from the authenticated
-            // production Meta-NCA discovery path above.
-            VerifiedCnmtDigestStatus::InheritedDevelopmentDigest
-        }
-        Err(error) => return Err(VerifiedCnmtLoadError::Digest(error)),
+    let digest_evidence =
+        inspect_cnmt_digest(&bytes).map_err(VerifiedCnmtLoadError::Digest)?;
+    let digest_status = if digest_evidence.matches {
+        VerifiedCnmtDigestStatus::LocallyVerified
+    } else if digest_policy == CnmtDigestPolicy::AllowInheritedDevelopmentDigest {
+        // Production CNMT files can retain the digest from their development
+        // counterpart. This policy is only reachable from the authenticated
+        // production Meta-NCA discovery path above. The mismatch is retained
+        // as evidence and is not mislabeled as a locally verified digest.
+        VerifiedCnmtDigestStatus::InheritedDevelopmentDigest
+    } else {
+        return Err(VerifiedCnmtLoadError::DigestMismatch {
+            entry_name: try_copy_diagnostic_name(entry_name)?,
+            entry_size: entry_len,
+            hashed_bytes: digest_evidence.hashed_bytes,
+            calculated_digest: digest_evidence.calculated_digest,
+            stored_digest: digest_evidence.stored_digest,
+        });
     };
     // Admit the parsed record vectors before parse_cnmt performs either
     // try_reserve_exact allocation. Keep this lease with VerifiedCnmt.
@@ -312,9 +353,18 @@ fn load_verified_cnmt_from_pfs0_archive(
         content_records: parsed.content_records,
         content_meta_records: parsed.content_meta_records,
         digest_status,
+        digest_evidence,
         extended_metadata,
         _memory_reservation: memory_reservation,
     })
+}
+
+fn try_copy_diagnostic_name(name: &str) -> Result<String, VerifiedCnmtLoadError> {
+    let mut copy = String::new();
+    copy.try_reserve_exact(name.len())
+        .map_err(|_| VerifiedCnmtLoadError::AllocationFailure)?;
+    copy.push_str(name);
+    Ok(copy)
 }
 
 /// Fixed integration contract check for the verified NCA → PFS0 → CNMT path.
@@ -553,7 +603,7 @@ mod tests {
 
         assert_eq!(
             load_fixture(&cnmt, CNMT_ENTRY_NAME),
-            Err(VerifiedCnmtLoadError::Digest(CNMT_DIGEST_MISMATCH))
+            Err(VerifiedCnmtLoadError::DigestMismatch { .. })
         );
     }
 
@@ -572,6 +622,8 @@ mod tests {
             parsed.digest_status(),
             VerifiedCnmtDigestStatus::InheritedDevelopmentDigest,
         );
+        assert!(!parsed.digest_evidence().matches);
+        assert_eq!(parsed.digest_evidence().hashed_bytes, cnmt.len() - CNMT_DIGEST_SIZE);
         assert_eq!(parsed.summary.trailing_digest_verified, 0);
         assert_eq!(parsed.extended_metadata().extended_header_validated, 1);
     }
@@ -583,7 +635,7 @@ mod tests {
 
         assert_eq!(
             load_fixture(&cnmt, CNMT_ENTRY_NAME),
-            Err(VerifiedCnmtLoadError::Digest(CNMT_DIGEST_MISMATCH))
+            Err(VerifiedCnmtLoadError::DigestMismatch { .. })
         );
     }
 
