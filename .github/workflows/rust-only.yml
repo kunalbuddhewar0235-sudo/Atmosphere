@@ -10,10 +10,10 @@ on:
 permissions:
   contents: read
 
-# Keep only the newest validation run for this branch. Both push and PR events
-# target the same ref, so superseded test matrices do not occupy runner slots.
+# Push and PR events for one source branch share a group, so a new commit
+# supersedes both event variants instead of leaving duplicate test matrices running.
 concurrency:
-  group: rust-only-${{ github.ref }}
+  group: rust-only-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
@@ -54,7 +54,7 @@ jobs:
           test -f Cargo.lock
           test -f rust-toolchain.toml
       - name: Format Rust workspace in the isolated CI checkout
-        run: cargo fmt --all
+        run: cargo fmt --all -- --check
       - name: Clippy production safety and panic guardrails
         run: >-
           cargo clippy --locked --package peanuts-graphics-core --lib --
