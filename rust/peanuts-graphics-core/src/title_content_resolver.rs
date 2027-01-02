@@ -269,7 +269,7 @@ mod tests {
 
     #[test]
     fn selects_highest_compatible_patch_version() {
-        let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 5, 0, 0x0100_1234_0000_0800, 0, &[0]);
+        let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 4, 0, 0x0100_1234_0000_0800, 0, &[0]);
         let older = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 3, 0x0100_1234_0000_0000, 0, 2, &[0]);
         let newer = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 7, 0x0100_1234_0000_0000, 0, 5, &[0]);
         let patches = vec![older, newer];
