@@ -248,6 +248,15 @@ pub enum TicketPkiError {
     },
     /// A certificate's signed body failed RSA verification with its resolved issuer key.
     CertificateSignatureVerificationFailed { certificate_id: u32 },
+    /// Non-secret stage details for a failed issuer-certificate signature check.
+    CertificateSignatureVerificationFailedDetailed {
+        certificate_id: u32,
+        stage: RsaVerificationError,
+        signature_type: u32,
+        signature_len: usize,
+        issuer_modulus_len: usize,
+        signed_body_len: usize,
+    },
     /// Internal low-level mismatch, mapped to the ticket or certificate context by callers.
     SignatureVerificationFailed,
 }
@@ -462,30 +471,6 @@ pub fn parse_certificate_chain(bytes: &[u8]) -> Result<ParsedCertificateChain<'_
     Ok(ParsedCertificateChain { certificates })
 }
 
-fn verify_es_signature(
-    signature_type: TicketSignatureType,
-    signature: &[u8],
-    modulus: &[u8],
-    message: &[u8],
-) -> Result<(), TicketPkiError> {
-    let verified = match signature_type {
-        TicketSignatureType::Rsa2048Sha1 | TicketSignatureType::Rsa4096Sha1 => {
-            verify_rsa_pkcs1_sha1(signature, modulus, message)
-        }
-        TicketSignatureType::Rsa2048Sha256 | TicketSignatureType::Rsa4096Sha256 => {
-            verify_rsa_pkcs1_sha256(signature, modulus, message)
-        }
-        TicketSignatureType::EcdsaSha1 | TicketSignatureType::EcdsaSha256 => {
-            return Err(TicketPkiError::UnsupportedEcdsaSignature)
-        }
-    };
-    if verified {
-        Ok(())
-    } else {
-        Err(TicketPkiError::SignatureVerificationFailed)
-    }
-}
-
 fn verify_certificate_signature(
     certificate: &ParsedEsCertificate<'_>,
     issuer_modulus: &[u8],
@@ -500,15 +485,35 @@ fn verify_certificate_signature(
     if issuer_modulus.len() != expected_size {
         return Err(TicketPkiError::UnsupportedSignatureType(certificate.signature_type.raw_value()));
     }
-    verify_es_signature(certificate.signature_type, certificate.signature, issuer_modulus, certificate.body)
-        .map_err(|error| match error {
-            TicketPkiError::SignatureVerificationFailed => {
-                TicketPkiError::CertificateSignatureVerificationFailed {
-                    certificate_id: certificate.certificate_id,
-                }
-            }
-            other => other,
-        })
+    let verification = match certificate.signature_type {
+        TicketSignatureType::Rsa2048Sha1 | TicketSignatureType::Rsa4096Sha1 => {
+            verify_rsa_pkcs1_sha1_detailed(
+                certificate.signature,
+                issuer_modulus,
+                certificate.body,
+            )
+        }
+        TicketSignatureType::Rsa2048Sha256 | TicketSignatureType::Rsa4096Sha256 => {
+            verify_rsa_pkcs1_sha256_detailed(
+                certificate.signature,
+                issuer_modulus,
+                certificate.body,
+            )
+        }
+        TicketSignatureType::EcdsaSha1 | TicketSignatureType::EcdsaSha256 => {
+            return Err(TicketPkiError::UnsupportedEcdsaSignature)
+        }
+    };
+    verification.map_err(|stage| {
+        TicketPkiError::CertificateSignatureVerificationFailedDetailed {
+            certificate_id: certificate.certificate_id,
+            stage,
+            signature_type: certificate.signature_type.raw_value(),
+            signature_len: certificate.signature.len(),
+            issuer_modulus_len: issuer_modulus.len(),
+            signed_body_len: certificate.body.len(),
+        }
+    })
 }
 
 fn verify_ticket_signature(
@@ -881,10 +886,35 @@ mod tests {
         let parsed = crate::ticket::parse_ticket(&ticket_bytes).unwrap();
         assert_eq!(
             authenticate_ticket(parsed, &tampered_chain, &root).err(),
-            Some(TicketPkiError::CertificateSignatureVerificationFailed {
+            Some(TicketPkiError::CertificateSignatureVerificationFailedDetailed {
                 certificate_id: 1,
+                ..
             })
         );
+    }
+
+    #[test]
+    fn reports_certificate_signature_out_of_range_as_a_distinct_stage() {
+        let root = resolve_pki_root_modulus(b"").unwrap();
+        let mut chain_bytes = signed_certificate_chain();
+        chain_bytes[4..4 + CERTIFICATE_RSA4096_MODULUS_SIZE].fill(0xff);
+        let chain = parse_certificate_chain(&chain_bytes).unwrap();
+        let ticket_bytes = signed_ticket();
+        let ticket = crate::ticket::parse_ticket(&ticket_bytes).unwrap();
+
+        assert!(matches!(
+            authenticate_ticket(ticket, &chain, &root),
+            Err(TicketPkiError::CertificateSignatureVerificationFailedDetailed {
+                certificate_id: 1,
+                stage: RsaVerificationError::PublicOperationFailed(
+                    crate::es_rsa::RsaPublicOperationError::SignatureOutOfRange,
+                ),
+                signature_type: 0x0001_0003,
+                signature_len: CERTIFICATE_RSA4096_MODULUS_SIZE,
+                issuer_modulus_len: CERTIFICATE_RSA4096_MODULUS_SIZE,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -904,8 +934,9 @@ mod tests {
 
         assert_eq!(
             authenticate_ticket(parsed_ticket, &chain, &root).err(),
-            Some(TicketPkiError::CertificateSignatureVerificationFailed {
+            Some(TicketPkiError::CertificateSignatureVerificationFailedDetailed {
                 certificate_id: 1,
+                ..
             })
         );
     }
