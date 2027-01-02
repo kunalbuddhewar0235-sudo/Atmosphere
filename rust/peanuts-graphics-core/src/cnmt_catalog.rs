@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::{
-    cnmt_title_loader::VerifiedCnmt,
+    cnmt_title_loader::{VerifiedCnmt, VerifiedCnmtDigestStatus},
     guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools, PoolReservation},
     package::{
         pfs0::{Pfs0Archive, Pfs0EntrySource, Pfs0Error},
@@ -577,7 +577,15 @@ fn reconcile_verified_cnmt_with_pfs0_inner(
     cnmt: &VerifiedCnmt,
     memory_pools: Option<&GuestMemoryPools>,
 ) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
-    if cnmt.summary().trailing_digest_present != 1 || cnmt.summary().trailing_digest_verified != 1 {
+    let digest_status_is_consistent = match cnmt.digest_status() {
+        VerifiedCnmtDigestStatus::LocallyVerified => {
+            cnmt.summary().trailing_digest_verified == 1
+        }
+        VerifiedCnmtDigestStatus::InheritedDevelopmentDigest => {
+            cnmt.summary().trailing_digest_verified == 0
+        }
+    };
+    if cnmt.summary().trailing_digest_present != 1 || !digest_status_is_consistent {
         return Err(CatalogValidationError::UnverifiedCnmt);
     }
 
@@ -1109,6 +1117,21 @@ mod tests {
             reconcile_verified_cnmt_with_pfs0(&package, &unverified),
             Err(CatalogValidationError::UnverifiedCnmt)
         );
+
+        // An inherited development digest is accepted only as its distinct
+        // provenance state; it must never be relabeled as locally verified.
+        let inherited = VerifiedCnmt::from_parts_for_tests_with_digest_status(
+            crate::cnmt::CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 1,
+                trailing_digest_verified: 0,
+                ..crate::cnmt::CnmtSummaryFfi::default()
+            },
+            vec![record(0x54, b"payload".len() as u64)],
+            Vec::new(),
+            VerifiedCnmtDigestStatus::InheritedDevelopmentDigest,
+        );
+        assert!(reconcile_verified_cnmt_with_pfs0(&package, &inherited).is_ok());
     }
 
     #[test]
