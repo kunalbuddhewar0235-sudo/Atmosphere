@@ -21,6 +21,7 @@ use peanuts_graphics_core::android_title_session::{
     PeanutsGuestMemoryBudgetReport, PeanutsTitleSessionCreateReport,
     PeanutsTitleSessionStepReport, peanuts_title_session_run_slice,
     TITLE_SESSION_UPDATE_SAME_AS_BASE_FD,
+    TITLE_SESSION_CREATE_FLAG_TICKET_KEY_CANDIDATE_USED,
     reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
     update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
 };
@@ -1938,14 +1939,20 @@ fn execute_authenticated_title_launch(
         };
     }
 
+    let key_candidate_detail = if report.flags & TITLE_SESSION_CREATE_FLAG_TICKET_KEY_CANDIDATE_USED != 0 {
+        "; ticket=signature-invalid/key-candidate-used-after-NCA-integrity-verification"
+    } else {
+        "; ticket=authenticated-or-explicit-title-key"
+    };
     TitleLaunchResult {
         success: true,
         session_handle: Some(report.session_handle),
         detail: format!(
-            "AUTHENTICATED TITLE SESSION LOADED: program_id=0x{:016X}; entry=0x{:016X}; guest_budget={} MiB",
+            "AUTHENTICATED TITLE SESSION LOADED: program_id=0x{:016X}; entry=0x{:016X}; guest_budget={} MiB{}",
             report.program_id,
             report.entry_point,
             report.guest_memory_budget_bytes / (1024 * 1024),
+            key_candidate_detail,
         ),
     }
 }
