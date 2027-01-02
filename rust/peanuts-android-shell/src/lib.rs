@@ -1448,8 +1448,26 @@ struct TitleLaunchSelection {
 #[derive(Debug)]
 struct TitleLaunchResult {
     success: bool,
+    // Until the main loop accepts a successful result, this owns the newly
+    // published session. Dropping an undelivered result must release the
+    // session so Activity destruction cannot strand pool leases in the registry.
     session_handle: Option<u64>,
     detail: String,
+}
+
+#[cfg(target_os = "android")]
+impl Drop for TitleLaunchResult {
+    fn drop(&mut self) {
+        let Some(handle) = self.session_handle.take() else {
+            return;
+        };
+        let status = unsafe { peanuts_title_session_stop_and_release(handle) };
+        if status != 0 {
+            eprintln!(
+                "Unclaimed title session {handle} cleanup returned status {status}"
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -1632,11 +1650,10 @@ fn start_authenticated_title_worker(
         .name("peanuts-title-loader".to_owned())
         .spawn(move || {
             let result = execute_authenticated_title_launch(selection);
-            let orphan_handle = result.session_handle;
-            if sender.send(result).is_err() {
-                if let Some(handle) = orphan_handle {
-                    let _ = unsafe { peanuts_title_session_stop_and_release(handle) };
-                }
+            if let Err(error) = sender.send(result) {
+                // SendError owns the undelivered result. Its Drop implementation
+                // releases any session handle that was not accepted by android_main.
+                drop(error.0);
             }
         });
     if let Err(error) = spawn {
@@ -2100,9 +2117,18 @@ pub fn android_main(app: AndroidApp) {
             break;
         }
 
-        while let Ok(result) = title_launch_receiver.try_recv() {
-            diagnostic_ui.title_launch_finished(result.success, &result.detail);
-            if result.success {
+        while let Ok(mut result) = title_launch_receiver.try_recv() {
+            // Taking the handle transfers ownership from the queued result to
+            // the live Activity. If this loop is skipped during destruction,
+            // dropping the queued result instead releases the session.
+            let accepted_session = result.success && result.session_handle.take().is_some();
+            let detail = if result.success && !accepted_session {
+                "TITLE WORKER REPORTED SUCCESS WITHOUT A SESSION HANDLE"
+            } else {
+                result.detail.as_str()
+            };
+            diagnostic_ui.title_launch_finished(accepted_session, detail);
+            if accepted_session {
                 let mut environment = diagnostic_ui.environment().clone();
                 environment.guest_title_active = true;
                 diagnostic_ui.update_environment(environment);
