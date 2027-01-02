@@ -368,9 +368,16 @@ impl AuthenticatedTitleRuntime {
         // Keep the base package, update package and patch metadata set alive
         // through authentication and mapping. Their own System-pool leases
         // unwind automatically after loading or any error.
+        let base_ticket_packages = [&base_package];
+        let both_ticket_packages = [&base_package, &update_package];
+        let ticket_packages: &[&Pfs0Archive<'_>] = if std::ptr::eq(base_source, update_source) {
+            &base_ticket_packages
+        } else {
+            &both_ticket_packages
+        };
         Self::load_from_verified_package_with_memory_pools_and_ticket_packages(
             selected_package,
-            &[&base_package, &update_package],
+            ticket_packages,
             selected_cnmt,
             prod_keys_contents,
             title_keys_contents,
