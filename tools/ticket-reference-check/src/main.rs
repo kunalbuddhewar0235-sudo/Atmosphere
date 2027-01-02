@@ -113,8 +113,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "SKIPPED(unsupported-by-libhac-signature-type)".to_owned()
     } else if signed_body_offset != 0x140
         || section_header_offset == 0
-        || signed_body_offset.checked_add(signed_body_len)
-            != Some(section_header_offset as usize)
+        || signed_body_offset.checked_add(signed_body_len) != Some(section_header_offset as usize)
     {
         "SKIPPED(unexpected-signed-body-layout)".to_owned()
     } else {
