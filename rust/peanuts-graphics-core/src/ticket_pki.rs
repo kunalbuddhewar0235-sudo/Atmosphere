@@ -59,6 +59,23 @@ fn trim_ascii(mut value: &[u8]) -> &[u8] {
     value
 }
 
+fn ascii_equal_ignore_case(lhs: &[u8], rhs: &[u8]) -> bool {
+    lhs.len() == rhs.len()
+        && lhs.iter().zip(rhs.iter()).all(|(left, right)| {
+            let left = if (b'A'..=b'Z').contains(left) {
+                *left + (b'a' - b'A')
+            } else {
+                *left
+            };
+            let right = if (b'A'..=b'Z').contains(right) {
+                *right + (b'a' - b'A')
+            } else {
+                *right
+            };
+            left == right
+        })
+}
+
 fn hex_nibble(value: u8) -> Option<u8> {
     match value {
         b'0'..=b'9' => Some(value - b'0'),
@@ -99,7 +116,7 @@ pub fn parse_pki_root_modulus(contents: &[u8]) -> Result<PkiRootModulus, PkiRoot
         if !line.is_empty() && line[0] != b'#' && line[0] != b';' {
             if let Some(equals) = line.iter().position(|byte| *byte == b'=') {
                 let name = trim_ascii(&line[..equals]);
-                if name == b"pki_root_sign_key_modulus" {
+                if ascii_equal_ignore_case(name, b"pki_root_sign_key_modulus") {
                     if candidate.is_some() {
                         return Err(PkiRootKeyError::Duplicate);
                     }
@@ -836,6 +853,33 @@ mod tests {
             )
             .err(),
             Some(crate::nca_filesystem::NcaFilesystemOpenError::TicketRightsIdMismatch)
+        );
+    }
+
+    #[test]
+    fn root_modulus_key_name_is_case_insensitive() {
+        let expected = decode_hex(ROOT_MODULUS_HEX);
+        for key_name in [
+            "pki_root_sign_key_modulus",
+            "PKI_ROOT_SIGN_KEY_MODULUS",
+            "Pki_Root_Sign_Key_Modulus",
+        ] {
+            let key_file = format!("{key_name} = {ROOT_MODULUS_HEX}\\n");
+            let root = parse_pki_root_modulus(key_file.as_bytes()).unwrap();
+            assert_eq!(root.as_bytes().as_slice(), expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn root_modulus_duplicate_detection_is_case_insensitive() {
+        let duplicate = format!(
+            "pki_root_sign_key_modulus={}\\nPKI_ROOT_SIGN_KEY_MODULUS={}\\n",
+            ROOT_MODULUS_HEX,
+            ROOT_MODULUS_HEX
+        );
+        assert_eq!(
+            parse_pki_root_modulus(duplicate.as_bytes()).err(),
+            Some(PkiRootKeyError::Duplicate)
         );
     }
 
