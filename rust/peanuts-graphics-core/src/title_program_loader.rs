@@ -166,8 +166,29 @@ pub enum EmbeddedTicketLoadError {
 struct EmbeddedTicketMaterial {
     ticket: Vec<u8>,
     certificate_chain: Vec<u8>,
+    ticket_entry_name: String,
+    certificate_entry_name: String,
+    rights_id_hex: String,
+    ticket_issuer: String,
     _ticket_reservation: PoolReservation,
     _certificate_reservation: PoolReservation,
+}
+
+fn format_rights_id_hex(rights_id: &[u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = String::with_capacity(32);
+    for byte in rights_id {
+        output.push(HEX[(byte >> 4) as usize] as char);
+        output.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    output
+}
+
+fn ticket_issuer_for_diagnostics(issuer: &[u8; 0x40]) -> String {
+    let end = issuer.iter().position(|byte| *byte == 0).unwrap_or(issuer.len());
+    core::str::from_utf8(&issuer[..end])
+        .unwrap_or("<invalid-utf8>")
+        .to_owned()
 }
 
 fn has_package_extension(name: &str, extension: &str) -> bool {
@@ -211,6 +232,8 @@ fn read_matching_embedded_ticket(
         &crate::package::pfs0::Pfs0Entry,
         Vec<u8>,
         PoolReservation,
+        String,
+        String,
     )> = None;
     for entry in package.entries() {
         if !has_package_extension(&entry.name, "tik") {
@@ -231,11 +254,13 @@ fn read_matching_embedded_ticket(
             if selected_ticket.is_some() {
                 return Err(EmbeddedTicketLoadError::MultipleMatchingTickets);
             }
-            selected_ticket = Some((entry, bytes, reservation));
+            let rights_id_hex = format_rights_id_hex(parsed.rights_id());
+            let ticket_issuer = ticket_issuer_for_diagnostics(parsed.issuer());
+            selected_ticket = Some((entry, bytes, reservation, rights_id_hex, ticket_issuer));
         }
     }
 
-    let Some((ticket_entry, ticket, ticket_reservation)) = selected_ticket else {
+    let Some((ticket_entry, ticket, ticket_reservation, rights_id_hex, ticket_issuer)) = selected_ticket else {
         return Ok(None);
     };
 
@@ -271,6 +296,10 @@ fn read_matching_embedded_ticket(
     Ok(Some(EmbeddedTicketMaterial {
         ticket,
         certificate_chain,
+        ticket_entry_name: ticket_entry.name.clone(),
+        certificate_entry_name: certificate_entry.name.clone(),
+        rights_id_hex,
+        ticket_issuer,
         _ticket_reservation: ticket_reservation,
         _certificate_reservation: certificate_reservation,
     }))
@@ -720,6 +749,18 @@ fn load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
                     load_from_verified_data(verified_data, nca_header, decrypted_main_header)
                 },
             )
+            .map_err(|error| match error {
+                NcaFilesystemOpenError::TicketAuthentication(cause) => {
+                    NcaFilesystemOpenError::TicketAuthenticationContext {
+                        cause,
+                        ticket_file: material.ticket_entry_name.clone(),
+                        certificate_file: material.certificate_entry_name.clone(),
+                        rights_id_hex: material.rights_id_hex.clone(),
+                        ticket_issuer: material.ticket_issuer.clone(),
+                    }
+                }
+                other => other,
+            })
         }
         other => other,
     };
