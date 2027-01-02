@@ -1806,11 +1806,14 @@ fn dispatch_diagnostic_ui_action(
         DiagnosticUiAction::None => InputStatus::Unhandled,
         DiagnosticUiAction::RunAllTests => {
             ui.push_log(DiagnosticLogLevel::Info, "USER STARTED ALL ON-DEVICE DIAGNOSTICS");
-            let (title_active, pools) = collect_active_title_pool_usage();
-            let mut environment = ui.environment().clone();
-            environment.guest_title_active = title_active;
-            environment.guest_memory_pools = pools;
-            ui.update_environment(environment);
+            if let Some(active) = active_window.as_ref() {
+                ui.update_environment(collect_diagnostic_environment(
+                    &active._gpu,
+                    &active.gpu_memory_diagnostic,
+                ));
+            } else {
+                refresh_diagnostic_title_pool_snapshot(ui);
+            }
             ui.run_all_tests();
             let gpu = active_window.as_ref().map(|active| &active._gpu);
             let detail = active_window.as_ref()
@@ -1823,6 +1826,14 @@ fn dispatch_diagnostic_ui_action(
         DiagnosticUiAction::RunTest(id) => {
             ui.push_log(DiagnosticLogLevel::Info, "USER STARTED ONE ON-DEVICE DIAGNOSTIC");
             if id == "guest-gpu-memory" {
+                if let Some(active) = active_window.as_ref() {
+                    ui.update_environment(collect_diagnostic_environment(
+                        &active._gpu,
+                        &active.gpu_memory_diagnostic,
+                    ));
+                } else {
+                    refresh_diagnostic_title_pool_snapshot(ui);
+                }
                 let gpu = active_window.as_ref().map(|active| &active._gpu);
                 let detail = active_window.as_ref()
                     .map_or("VULKAN DEVICE HAS NOT BEEN INITIALIZED", |active| {
