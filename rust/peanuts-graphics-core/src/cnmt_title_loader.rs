@@ -465,7 +465,7 @@ mod tests {
         put64(&mut bytes, 0, 0x0100_abcd_1234_0000);
         put32(&mut bytes, 8, 42);
         bytes[0x0c] = 0x80;
-        bytes[0x0d] = 1;
+        bytes[0x0d] = 0;
         put16(&mut bytes, 0x10, 1);
         put16(&mut bytes, 0x12, 0);
 
