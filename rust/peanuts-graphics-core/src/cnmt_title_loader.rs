@@ -12,7 +12,11 @@ use crate::{
         parse_cnmt, parsed_cnmt_memory_reservation_bytes, CnmtContentMetaRecordFfi,
         CnmtContentRecordFfi, CnmtSummaryFfi, ParsedCnmt, CNMT_MAXIMUM_FILE_SIZE,
     },
-    cnmt_digest::verify_cnmt_digest,
+    cnmt_digest::{verify_cnmt_digest, CNMT_DIGEST_MISMATCH},
+    cnmt_extended_header::{
+        parse_cnmt_extended_header, CnmtExtendedHeaderInputFfi,
+        CnmtExtendedMetadataSummaryFfi,
+    },
     nca_fs_header::NcaVerifiedDataSource,
     package::{
         pfs0::{Pfs0Archive, Pfs0Error},
@@ -20,6 +24,18 @@ use crate::{
     },
     guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools, PoolReservation},
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifiedCnmtDigestStatus {
+    LocallyVerified,
+    InheritedDevelopmentDigest,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CnmtDigestPolicy {
+    RequireMatch,
+    AllowInheritedDevelopmentDigest,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerifiedCnmtLoadError {
@@ -33,6 +49,7 @@ pub enum VerifiedCnmtLoadError {
     SourceRead(SourceReadError),
     Digest(i32),
     Parse(i32),
+    ExtendedHeader(i32),
 }
 
 /// CNMT data exposed only after both the containing NCA section and the
@@ -45,6 +62,8 @@ pub struct VerifiedCnmt {
     summary: CnmtSummaryFfi,
     content_records: Vec<CnmtContentRecordFfi>,
     content_meta_records: Vec<CnmtContentMetaRecordFfi>,
+    digest_status: VerifiedCnmtDigestStatus,
+    extended_metadata: CnmtExtendedMetadataSummaryFfi,
     /// Retained parsed-CNMT heap footprint charged to System-core while this
     /// verified metadata object is live during authenticated title creation.
     _memory_reservation: Option<Arc<PoolReservation>>,
@@ -55,6 +74,8 @@ impl PartialEq for VerifiedCnmt {
         self.summary == other.summary
             && self.content_records == other.content_records
             && self.content_meta_records == other.content_meta_records
+            && self.digest_status == other.digest_status
+            && self.extended_metadata == other.extended_metadata
     }
 }
 
@@ -73,6 +94,14 @@ impl VerifiedCnmt {
         &self.content_meta_records
     }
 
+    pub fn digest_status(&self) -> VerifiedCnmtDigestStatus {
+        self.digest_status
+    }
+
+    pub fn extended_metadata(&self) -> &CnmtExtendedMetadataSummaryFfi {
+        &self.extended_metadata
+    }
+
     /// Synthetic construction is available only to this crate's unit tests.
     /// Production callers can obtain this type only from the verified loader.
     #[cfg(test)]
@@ -85,6 +114,8 @@ impl VerifiedCnmt {
             summary,
             content_records,
             content_meta_records,
+            digest_status: VerifiedCnmtDigestStatus::LocallyVerified,
+            extended_metadata: CnmtExtendedMetadataSummaryFfi::default(),
             _memory_reservation: None,
         }
     }
