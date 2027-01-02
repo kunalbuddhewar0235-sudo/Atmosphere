@@ -269,7 +269,18 @@ fn load_verified_cnmt_from_pfs0_archive(
         return Err(VerifiedCnmtLoadError::SourceChanged);
     }
 
-    verify_cnmt_digest(&bytes).map_err(VerifiedCnmtLoadError::Digest)?;
+    let digest_status = match verify_cnmt_digest(&bytes) {
+        Ok(_) => VerifiedCnmtDigestStatus::LocallyVerified,
+        Err(CNMT_DIGEST_MISMATCH)
+            if digest_policy == CnmtDigestPolicy::AllowInheritedDevelopmentDigest =>
+        {
+            // Production CNMT files can retain the digest from their development
+            // counterpart. This policy is only reachable from the authenticated
+            // production Meta-NCA discovery path above.
+            VerifiedCnmtDigestStatus::InheritedDevelopmentDigest
+        }
+        Err(error) => return Err(VerifiedCnmtLoadError::Digest(error)),
+    };
     // Admit the parsed record vectors before parse_cnmt performs either
     // try_reserve_exact allocation. Keep this lease with VerifiedCnmt.
     let retained_bytes = parsed_cnmt_memory_reservation_bytes(&bytes)
@@ -281,7 +292,18 @@ fn load_verified_cnmt_from_pfs0_archive(
         .map(Arc::new);
 
     let mut parsed: ParsedCnmt = parse_cnmt(&bytes).map_err(VerifiedCnmtLoadError::Parse)?;
-    parsed.summary.trailing_digest_verified = 1;
+    let extended_input = CnmtExtendedHeaderInputFfi {
+        content_meta_type: parsed.summary.content_meta_type,
+        reserved: 0,
+        extended_header_size: parsed.summary.extended_header_size,
+        content_count: parsed.summary.content_count,
+        content_meta_count: parsed.summary.content_meta_count,
+        opaque_extended_data_bytes: parsed.summary.opaque_extended_data_bytes,
+    };
+    let extended_metadata = parse_cnmt_extended_header(&bytes, &extended_input)
+        .map_err(VerifiedCnmtLoadError::ExtendedHeader)?;
+    parsed.summary.trailing_digest_verified =
+        u8::from(digest_status == VerifiedCnmtDigestStatus::LocallyVerified);
     drop(bytes);
     drop(_input_reservation);
 
@@ -289,6 +311,8 @@ fn load_verified_cnmt_from_pfs0_archive(
         summary: parsed.summary,
         content_records: parsed.content_records,
         content_meta_records: parsed.content_meta_records,
+        digest_status,
+        extended_metadata,
         _memory_reservation: memory_reservation,
     })
 }
@@ -338,7 +362,15 @@ mod tests {
     }
 
     fn make_cnmt() -> Vec<u8> {
-        let mut bytes = vec![0u8; CNMT_HEADER_SIZE + CNMT_CONTENT_RECORD_SIZE + CNMT_DIGEST_SIZE];
+        const APPLICATION_EXTENDED_HEADER_SIZE: usize = 0x10;
+        let mut bytes = vec![
+            0u8;
+            CNMT_HEADER_SIZE
+                + APPLICATION_EXTENDED_HEADER_SIZE
+                + CNMT_CONTENT_RECORD_SIZE
+                + CNMT_DIGEST_SIZE
+        ];
+        put16(&mut bytes, 0x0e, APPLICATION_EXTENDED_HEADER_SIZE as u16);
         put64(&mut bytes, 0, 0x0100_abcd_1234_0000);
         put32(&mut bytes, 8, 42);
         bytes[0x0c] = 0x80;
@@ -346,7 +378,7 @@ mod tests {
         put16(&mut bytes, 0x10, 1);
         put16(&mut bytes, 0x12, 0);
 
-        let record = CNMT_HEADER_SIZE;
+        let record = CNMT_HEADER_SIZE + APPLICATION_EXTENDED_HEADER_SIZE;
         for index in 0..32 {
             bytes[record + index] = (index + 1) as u8;
         }
@@ -469,9 +501,10 @@ mod tests {
         (fs_header, storage, info)
     }
 
-    fn load_fixture(
+    fn load_fixture_with_policy(
         cnmt: &[u8],
         entry_name: &str,
+        digest_policy: CnmtDigestPolicy,
     ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
         let (fs_header, storage, info) = make_verified_nca_fixture(cnmt);
         let section = SliceSource::new(&storage[SECTION_OFFSET..SECTION_OFFSET + SECTION_SIZE]);
@@ -483,7 +516,15 @@ mod tests {
             false,
         )
         .unwrap();
-        load_verified_cnmt_from_nca_pfs0(&verified, entry_name)
+        let pfs0 = Pfs0Archive::parse(&verified).unwrap();
+        load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name, None, digest_policy)
+    }
+
+    fn load_fixture(
+        cnmt: &[u8],
+        entry_name: &str,
+    ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
+        load_fixture_with_policy(cnmt, entry_name, CnmtDigestPolicy::RequireMatch)
     }
 
     #[test]
@@ -495,6 +536,8 @@ mod tests {
         assert_eq!(parsed.summary.version, 42);
         assert_eq!(parsed.summary.trailing_digest_present, 1);
         assert_eq!(parsed.summary.trailing_digest_verified, 1);
+        assert_eq!(parsed.digest_status(), VerifiedCnmtDigestStatus::LocallyVerified);
+        assert_eq!(parsed.extended_metadata().extended_header_validated, 1);
         assert_eq!(parsed.summary.content_count, 1);
         assert_eq!(parsed.content_records.len(), 1);
         assert_eq!(parsed.content_records[0].content_id[0], 0xa0);
@@ -505,6 +548,36 @@ mod tests {
 
     #[test]
     fn rejects_cnmt_digest_mismatch_inside_valid_nca_section() {
+        let mut cnmt = make_cnmt();
+        *cnmt.last_mut().unwrap() ^= 0x80;
+
+        assert_eq!(
+            load_fixture(&cnmt, CNMT_ENTRY_NAME),
+            Err(VerifiedCnmtLoadError::Digest(CNMT_DIGEST_MISMATCH))
+        );
+    }
+
+    #[test]
+    fn accepts_inherited_digest_only_with_production_metadata_policy() {
+        let mut cnmt = make_cnmt();
+        *cnmt.last_mut().unwrap() ^= 0x80;
+
+        let parsed = load_fixture_with_policy(
+            &cnmt,
+            CNMT_ENTRY_NAME,
+            CnmtDigestPolicy::AllowInheritedDevelopmentDigest,
+        ).unwrap();
+
+        assert_eq!(
+            parsed.digest_status(),
+            VerifiedCnmtDigestStatus::InheritedDevelopmentDigest,
+        );
+        assert_eq!(parsed.summary.trailing_digest_verified, 0);
+        assert_eq!(parsed.extended_metadata().extended_header_validated, 1);
+    }
+
+    #[test]
+    fn rejects_inherited_digest_mismatch_in_strict_loader() {
         let mut cnmt = make_cnmt();
         *cnmt.last_mut().unwrap() ^= 0x80;
 
