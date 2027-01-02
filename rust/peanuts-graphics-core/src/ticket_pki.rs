@@ -1,8 +1,10 @@
 //! Bounded ES certificate-chain parsing and RSA ticket authentication.
 //!
-//! The trust anchor is always supplied by the caller from its own key file.
-//! No Nintendo public/private key material is embedded in this module. ECDSA
-//! certificates and signatures fail closed until a Rust ECDSA verifier exists.
+//! Retail Switch ES tickets are validated against the embedded, independently
+//! cross-checked RSA-4096 Root public modulus. A matching optional prod.keys
+//! entry is accepted; a conflicting override is rejected. No private Nintendo
+//! key material is embedded. ECDSA certificates and signatures fail closed
+//! until a Rust ECDSA verifier exists.
 
 use crate::{
     es_rsa::{verify_rsa_pkcs1_sha1, verify_rsa_pkcs1_sha256},
@@ -81,8 +83,8 @@ pub enum PkiRootKeyError {
     UntrustedOverride,
 }
 
-/// Caller-supplied, public RSA-4096 root modulus. It is not a built-in trust
-/// anchor and is not secret key material.
+/// Public RSA-4096 root modulus used as a retail ES trust anchor.
+/// This may be the pinned built-in key or an exact matching key-file copy.
 pub struct PkiRootModulus([u8; CERTIFICATE_RSA4096_MODULUS_SIZE]);
 
 impl PkiRootModulus {
