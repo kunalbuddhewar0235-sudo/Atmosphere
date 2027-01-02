@@ -623,6 +623,39 @@ pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title_with_me
     )
 }
 
+/// Authenticated Program loader which may search ticket/certificate pairs
+/// in the base and update NSPs while loading the selected Program NCA.
+pub fn load_program_nso_with_authenticated_npdm_from_authenticated_title_with_ticket_packages(
+    package: &Pfs0Archive<'_>,
+    ticket_packages: &[&Pfs0Archive<'_>],
+    cnmt: &VerifiedCnmt,
+    catalog: &VerifiedPackageCatalog,
+    prod_keys_contents: &[u8],
+    title_keys_contents: Option<&[u8]>,
+    program_id_offset: u8,
+    filesystem_index: usize,
+    npdm_entry_name: &str,
+    nso_entry_name: &str,
+    memory: &mut GuestMemory,
+    module_base: u64,
+) -> Result<LoadedAuthenticatedProgramNso, AuthenticatedProgramNsoLoadError> {
+    load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
+        package,
+        ticket_packages,
+        cnmt,
+        catalog,
+        prod_keys_contents,
+        title_keys_contents,
+        program_id_offset,
+        filesystem_index,
+        npdm_entry_name,
+        nso_entry_name,
+        memory,
+        module_base,
+        None,
+    )
+}
+
 /// Pool-aware authenticated Program loader which may search ticket/certificate
 /// pairs in the base and update NSPs while loading the selected Program NCA
 /// from exactly one package. Rights ID and same-package ticket/cert pairing
