@@ -590,7 +590,7 @@ mod tests {
 
     fn signed_ticket() -> Vec<u8> {
         let mut bytes = vec![0u8; TicketSignatureType::Rsa2048Sha256.envelope_size() + crate::ticket::TICKET_SIGNED_DATA_SIZE];
-        bytes[..4].copy_from_slice(&TicketSignatureType::Rsa2048Sha256.raw_value().to_be_bytes());
+        bytes[..4].copy_from_slice(&TicketSignatureType::Rsa2048Sha256.raw_value().to_le_bytes());
         let signature = decode_hex(TICKET_SIGNATURE_HEX);
         bytes[4..4 + signature.len()].copy_from_slice(&signature);
         bytes[TicketSignatureType::Rsa2048Sha256.envelope_size()..].copy_from_slice(&ticket_body());
