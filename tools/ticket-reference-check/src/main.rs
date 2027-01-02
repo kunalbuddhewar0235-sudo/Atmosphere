@@ -111,10 +111,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // the signer certificate resolved by Peanuts.
     let libhac_status = if raw_signature_type != TicketSignatureType::Rsa2048Sha256.raw_value() {
         "SKIPPED(unsupported-by-libhac-signature-type)".to_owned()
-    } else if signed_body_offset != 0x140 || signed_body_len != 0x180 {
+    } else if signed_body_offset != 0x140
+        || section_header_offset == 0
+        || signed_body_offset.checked_add(signed_body_len)
+            != Some(section_header_offset as usize)
+    {
         "SKIPPED(unexpected-signed-body-layout)".to_owned()
-    } else if section_header_offset != 0x2c0 {
-        "SKIPPED(unexpected-ticket-section-header-offset)".to_owned()
     } else {
         let signer = certificate_chain.certificates().iter().find(|certificate| {
             certificate.subject() == issuer.as_str()
