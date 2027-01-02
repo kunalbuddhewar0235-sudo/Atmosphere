@@ -254,6 +254,31 @@ impl MetadataNcaDiscoveryError {
                     failing_block_offset_bytes.map_or_else(|| "-".to_owned(), |value| format!("{value:x}")),
                 )
             },
+            Self::Cnmt(VerifiedCnmtLoadError::DigestMismatch {
+                entry_name,
+                entry_size,
+                hashed_bytes,
+                calculated_digest,
+                stored_digest,
+            }) => {
+                // Keep both 32-byte digests visible in the 384-byte Android
+                // diagnostic. A Debug array expansion can be truncated before
+                // the stored digest, which defeats the device-side comparison.
+                use std::fmt::Write as _;
+                let mut summary = format!(
+                    "CNMT_DIGEST_MISMATCH:size={entry_size}:hashed={hashed_bytes}:calc="
+                );
+                for byte in calculated_digest {
+                    let _ = write!(&mut summary, "{byte:02x}");
+                }
+                summary.push_str(":stored=");
+                for byte in stored_digest {
+                    let _ = write!(&mut summary, "{byte:02x}");
+                }
+                summary.push_str(":file=");
+                summary.push_str(entry_name);
+                summary
+            }
             Self::NcaFilesystem(NcaFilesystemOpenError::FileSystemHeader(
                 NcaFsHeaderError::IntegrityVerificationFailed {
                     error_code,
@@ -660,6 +685,27 @@ mod tests {
         assert!(bounded.len() <= MAXIMUM_METADATA_DIAGNOSTIC_BYTES);
         assert!(bounded.is_char_boundary(bounded.len()));
         assert!(bounded.ends_with("..."));
+    }
+
+    #[test]
+    fn cnmt_digest_mismatch_diagnostic_preserves_both_hashes_and_metadata_identity() {
+        let filename = "0100abcd12340000.cnmt";
+        let error = MetadataNcaDiscoveryError::Cnmt(
+            VerifiedCnmtLoadError::DigestMismatch {
+                entry_name: filename.to_owned(),
+                entry_size: 6_504,
+                hashed_bytes: 6_472,
+                calculated_digest: [0x11; 32],
+                stored_digest: [0x22; 32],
+            },
+        );
+        let summary = error.diagnostic_summary();
+        assert!(summary.len() <= MAXIMUM_METADATA_DIAGNOSTIC_BYTES);
+        assert!(summary.contains(filename));
+        assert!(summary.contains("size=6504"));
+        assert!(summary.contains("hashed=6472"));
+        assert!(summary.contains(&format!("calc={}", "11".repeat(32))));
+        assert!(summary.contains(&format!("stored={}", "22".repeat(32))));
     }
     use crate::nca_fs_header::NcaEncryptionType;
     use crate::package::SliceSource;
