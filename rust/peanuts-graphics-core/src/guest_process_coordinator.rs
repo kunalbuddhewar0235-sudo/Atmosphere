@@ -2711,6 +2711,7 @@ mod tests {
             },
             additional_modules: Vec::new(),
             npdm: metadata,
+            ticket_key_candidate_used: false,
         };
 
         // The same GuestMemory contains the verified loader's executable text
@@ -3523,6 +3524,7 @@ mod tests {
             },
             additional_modules: Vec::new(),
             npdm: metadata,
+            ticket_key_candidate_used: false,
         };
         let mut coordinator = GuestProcessSessionCoordinator::new();
         let mut process = coordinator
