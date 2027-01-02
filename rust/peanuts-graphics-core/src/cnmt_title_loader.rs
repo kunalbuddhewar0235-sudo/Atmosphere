@@ -161,6 +161,17 @@ impl VerifiedCnmt {
             _memory_reservation: None,
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts_for_tests_with_extended_metadata(
+        summary: CnmtSummaryFfi,
+        content_records: Vec<CnmtContentRecordFfi>,
+        extended_metadata: CnmtExtendedMetadataSummaryFfi,
+    ) -> Self {
+        let mut value = Self::from_parts_for_tests(summary, content_records, Vec::new());
+        value.extended_metadata = extended_metadata;
+        value
+    }
 }
 
 impl From<Pfs0Error> for VerifiedCnmtLoadError {
