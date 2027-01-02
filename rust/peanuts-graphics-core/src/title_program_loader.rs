@@ -47,8 +47,11 @@ use crate::nca_filesystem::{
     with_verified_nca_filesystem, with_verified_nca_filesystem_with_title_keys,
 };
 
-/// CNMT content-record type value for an NCA containing the program executable.
-pub const CNMT_CONTENT_TYPE_PROGRAM: u8 = 0;
+/// CNMT PackagedContentInfo content type for a Program NCA.
+/// Switch CNMT uses Meta=0, Program=1, Data=2, Control=3.
+pub const CNMT_CONTENT_TYPE_PROGRAM: u8 = 1;
+/// NCA main-header content type for a Program NCA (a separate enum from CNMT).
+pub const NCA_CONTENT_TYPE_PROGRAM: u8 = 0;
 pub const DEFAULT_PROGRAM_NSO_ENTRY: &str = "main";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,7 +192,7 @@ fn load_program_nso_from_integrity_verified_title(
             title_keys,
             filesystem_index,
             |verified_data, nca_header, _| {
-                if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+                if nca_header.content_type != NCA_CONTENT_TYPE_PROGRAM {
                     return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
                 }
                 load_nso_entry_from_verified_nca_pfs0(
@@ -206,7 +209,7 @@ fn load_program_nso_from_integrity_verified_title(
             prod_keys_contents,
             filesystem_index,
             |verified_data, nca_header, _| {
-                if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+                if nca_header.content_type != NCA_CONTENT_TYPE_PROGRAM {
                     return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
                 }
                 load_nso_entry_from_verified_nca_pfs0(
@@ -247,7 +250,7 @@ fn load_program_nso_with_authenticated_npdm_from_integrity_verified_title(
 
     let mut load_from_verified_data = |verified_data: &crate::nca_fs_header::NcaVerifiedDataSource<'_>,
                                    nca_header: crate::nca_main_header::NcaMainHeaderMetadataFfi| {
-        if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+        if nca_header.content_type != NCA_CONTENT_TYPE_PROGRAM {
             return Err(AuthenticatedProgramNsoLoadError::NcaContentTypeMismatch);
         }
         let npdm = load_authenticated_npdm_from_verified_exefs(
@@ -312,7 +315,7 @@ pub fn load_program_nso_from_authenticated_title(
             title_keys,
             filesystem_index,
             |verified_data, nca_header, _| {
-                if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+                if nca_header.content_type != NCA_CONTENT_TYPE_PROGRAM {
                     return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
                 }
                 load_nso_entry_with_mod0_from_verified_nca_pfs0(
@@ -329,7 +332,7 @@ pub fn load_program_nso_from_authenticated_title(
             prod_keys_contents,
             filesystem_index,
             |verified_data, nca_header, _| {
-                if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+                if nca_header.content_type != NCA_CONTENT_TYPE_PROGRAM {
                     return Err(ProgramNsoLoadError::NcaContentTypeMismatch);
                 }
                 load_nso_entry_with_mod0_from_verified_nca_pfs0(
@@ -433,7 +436,7 @@ fn load_program_nso_with_authenticated_npdm_from_authenticated_title_inner(
         nca_header: crate::nca_main_header::NcaMainHeaderMetadataFfi,
         decrypted_main_header: &[u8],
     | {
-        if nca_header.content_type != CNMT_CONTENT_TYPE_PROGRAM {
+        if nca_header.content_type != NCA_CONTENT_TYPE_PROGRAM {
             return Err(AuthenticatedProgramNsoLoadError::NcaContentTypeMismatch);
         }
         let npdm = match memory_pools {
@@ -589,7 +592,7 @@ pub fn load_program_nso_with_authenticated_npdm_from_verified_title(
 }
 
 pub fn abi_self_check() -> bool {
-    CNMT_CONTENT_TYPE_PROGRAM == 0 && DEFAULT_PROGRAM_NSO_ENTRY == "main"
+    CNMT_CONTENT_TYPE_PROGRAM == 1 && NCA_CONTENT_TYPE_PROGRAM == 0 && DEFAULT_PROGRAM_NSO_ENTRY == "main"
 }
 
 #[cfg(test)]
@@ -697,7 +700,7 @@ mod tests {
     }
 
     fn make_nca(nso: &[u8]) -> Vec<u8> {
-        make_nca_with_content_type(nso, CNMT_CONTENT_TYPE_PROGRAM)
+        make_nca_with_content_type(nso, NCA_CONTENT_TYPE_PROGRAM)
     }
 
     fn make_nca_with_content_type(nso: &[u8], content_type: u8) -> Vec<u8> {
