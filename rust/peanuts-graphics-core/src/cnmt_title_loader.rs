@@ -89,7 +89,10 @@ impl VerifiedCnmt {
 
 impl From<Pfs0Error> for VerifiedCnmtLoadError {
     fn from(value: Pfs0Error) -> Self {
-        Self::Pfs0(value)
+        match value {
+            Pfs0Error::MemoryPool(error) => Self::MemoryPool(error),
+            other => Self::Pfs0(other),
+        }
     }
 }
 
