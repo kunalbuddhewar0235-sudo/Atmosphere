@@ -765,7 +765,7 @@ mod tests {
         put_test_u64(&mut bytes, 0, TEST_TITLE_ID);
         put_test_u32(&mut bytes, 8, 42);
         bytes[0x0c] = 0x80;
-        bytes[0x0d] = 1;
+        bytes[0x0d] = 0;
         put_test_u16(&mut bytes, 0x10, 1);
         put_test_u16(&mut bytes, 0x12, 0);
         let record = HEADER_SIZE + EXTENDED_HEADER_SIZE;
