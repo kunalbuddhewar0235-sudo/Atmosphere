@@ -10,6 +10,7 @@ use std::collections::HashMap;
 
 use crate::{
     cnmt_title_loader::VerifiedCnmt,
+    guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools},
     package::{
         pfs0::{Pfs0Archive, Pfs0EntrySource, Pfs0Error},
         ReadAt, SourceReadError,
@@ -236,6 +237,7 @@ pub enum CatalogValidationError {
         actual: u64,
     },
     AllocationFailure,
+    MemoryPool(GuestMemoryPoolError),
     PackageSource(Pfs0Error),
     PackageEntryChanged,
 }
@@ -319,6 +321,20 @@ impl VerifiedPackageCatalog {
         )
     }
 
+    pub fn verify_nca_content_hash_default_with_memory_pools<'source>(
+        &self,
+        package: &Pfs0Archive<'source>,
+        content_id: &[u8; 16],
+        memory_pools: &GuestMemoryPools,
+    ) -> Result<CnmtHashMatchedNcaEntry<'source>, NcaContentHashError> {
+        self.verify_nca_content_hash_with_memory_pools(
+            package,
+            content_id,
+            DEFAULT_NCA_CONTENT_HASH_CHUNK_BYTES,
+            memory_pools,
+        )
+    }
+
     /// Hashes every byte of a catalogued NCA entry against the matching CNMT
     /// content record. Reads are streamed through one reusable bounded buffer;
     /// the full NCA is never materialized in memory.
@@ -327,6 +343,31 @@ impl VerifiedPackageCatalog {
         package: &Pfs0Archive<'source>,
         content_id: &[u8; 16],
         chunk_bytes: usize,
+    ) -> Result<CnmtHashMatchedNcaEntry<'source>, NcaContentHashError> {
+        self.verify_nca_content_hash_inner(package, content_id, chunk_bytes, None)
+    }
+
+    pub fn verify_nca_content_hash_with_memory_pools<'source>(
+        &self,
+        package: &Pfs0Archive<'source>,
+        content_id: &[u8; 16],
+        chunk_bytes: usize,
+        memory_pools: &GuestMemoryPools,
+    ) -> Result<CnmtHashMatchedNcaEntry<'source>, NcaContentHashError> {
+        self.verify_nca_content_hash_inner(
+            package,
+            content_id,
+            chunk_bytes,
+            Some(memory_pools),
+        )
+    }
+
+    fn verify_nca_content_hash_inner<'source>(
+        &self,
+        package: &Pfs0Archive<'source>,
+        content_id: &[u8; 16],
+        chunk_bytes: usize,
+        memory_pools: Option<&GuestMemoryPools>,
     ) -> Result<CnmtHashMatchedNcaEntry<'source>, NcaContentHashError> {
         if chunk_bytes == 0 || chunk_bytes > MAXIMUM_NCA_CONTENT_HASH_CHUNK_BYTES {
             return Err(NcaContentHashError::InvalidChunkSize);
@@ -357,6 +398,10 @@ impl VerifiedPackageCatalog {
 
         let buffer_size = usize::try_from(source_size.min(chunk_bytes as u64))
             .map_err(|_| NcaContentHashError::AllocationFailure)?;
+        let _buffer_reservation = memory_pools
+            .map(|pools| pools.reserve_system_temporary(buffer_size.max(1) as u64))
+            .transpose()
+            .map_err(NcaContentHashError::MemoryPool)?;
         let mut buffer = Vec::new();
         buffer
             .try_reserve_exact(buffer_size)
@@ -411,6 +456,7 @@ pub enum NcaContentHashError {
     Catalog(CatalogValidationError),
     InvalidChunkSize,
     AllocationFailure,
+    MemoryPool(GuestMemoryPoolError),
     SourceChanged,
     SourceRead(SourceReadError),
     HashMismatch {
@@ -503,6 +549,22 @@ pub fn reconcile_verified_cnmt_with_pfs0(
     package: &Pfs0Archive<'_>,
     cnmt: &VerifiedCnmt,
 ) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
+    reconcile_verified_cnmt_with_pfs0_inner(package, cnmt, None)
+}
+
+pub fn reconcile_verified_cnmt_with_pfs0_with_memory_pools(
+    package: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    memory_pools: &GuestMemoryPools,
+) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
+    reconcile_verified_cnmt_with_pfs0_inner(package, cnmt, Some(memory_pools))
+}
+
+fn reconcile_verified_cnmt_with_pfs0_inner(
+    package: &Pfs0Archive<'_>,
+    cnmt: &VerifiedCnmt,
+    memory_pools: Option<&GuestMemoryPools>,
+) -> Result<VerifiedPackageCatalog, CatalogValidationError> {
     if cnmt.summary().trailing_digest_present != 1 || cnmt.summary().trailing_digest_verified != 1 {
         return Err(CatalogValidationError::UnverifiedCnmt);
     }
@@ -518,6 +580,24 @@ pub fn reconcile_verified_cnmt_with_pfs0(
     if cnmt.content_records().len() > CATALOG_MAXIMUM_CONTENT_RECORDS {
         return Err(CatalogValidationError::TooManyContentRecords);
     }
+
+    // Reserve bounded catalog scratch before allocating the lookup table and
+    // the CNMT-ordered result vector. The outer PFS0 entries and retained CNMT
+    // records already own separate lifetime reservations.
+    let _catalog_reservation = memory_pools
+        .map(|pools| {
+            let records = cnmt.content_records().len() as u64;
+            let per_record = (core::mem::size_of::<([u8; 16], SafeContentState)>()
+                + core::mem::size_of::<VerifiedPackageContentEntry>()
+                + 128) as u64;
+            records
+                .checked_mul(per_record)
+                .and_then(|bytes| bytes.checked_add(64 * 1024))
+                .ok_or(GuestMemoryPoolError::ArithmeticOverflow)
+                .and_then(|bytes| pools.reserve_system_temporary(bytes.max(1)))
+        })
+        .transpose()
+        .map_err(CatalogValidationError::MemoryPool)?;
 
     let mut content_by_id: HashMap<[u8; 16], SafeContentState> = HashMap::new();
     content_by_id
