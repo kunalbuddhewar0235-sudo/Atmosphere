@@ -725,6 +725,211 @@ mod tests {
         assert!(summary.contains(&format!("stored={}", "22".repeat(32))));
     }
     use crate::nca_fs_header::NcaEncryptionType;
+    // End-to-end test fixture: a synthetic NCA2 Meta file, signed with a
+    // test-only key and containing a CNMT whose production-copy trailer keeps
+    // the development digest. The NCA section HTree is independently valid.
+    const TEST_META_NCA_ENTRY_NAME: &str =
+        "0123456789abcdef0123456789abcdef.cnmt.nca";
+    const TEST_CNMT_ENTRY_NAME: &str = "0100abcd12340000.cnmt";
+    const TEST_TITLE_ID: u64 = 0x0100_abcd_1234_0000;
+    const TEST_NCA_HEADER_REGION_SIZE: usize = 0xC00;
+    const TEST_NCA_SECTION_OFFSET: usize = 0xC00;
+    const TEST_NCA_SECTION_SIZE: usize = 0x5000;
+    const TEST_NCA_DATA_REGION_OFFSET: usize = 0x1000;
+    const TEST_NCA_DATA_REGION_SIZE: usize = 0x805;
+    const TEST_NCA_HASH_REGION_OFFSET: usize = 0x200;
+    const TEST_NCA_HASH_BLOCK_SIZE: usize = 0x400;
+
+    fn put_test_u16(bytes: &mut [u8], offset: usize, value: u16) {
+        bytes[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_test_u32(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_test_u64(bytes: &mut [u8], offset: usize, value: u64) {
+        bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn make_inherited_digest_cnmt() -> Vec<u8> {
+        const HEADER_SIZE: usize = 0x20;
+        const EXTENDED_HEADER_SIZE: usize = 0x10;
+        const CONTENT_RECORD_SIZE: usize = 0x38;
+        const DIGEST_SIZE: usize = 0x20;
+        let mut bytes = vec![
+            0u8;
+            HEADER_SIZE + EXTENDED_HEADER_SIZE + CONTENT_RECORD_SIZE + DIGEST_SIZE
+        ];
+        put_test_u16(&mut bytes, 0x0e, EXTENDED_HEADER_SIZE as u16);
+        put_test_u64(&mut bytes, 0, TEST_TITLE_ID);
+        put_test_u32(&mut bytes, 8, 42);
+        bytes[0x0c] = 0x80;
+        bytes[0x0d] = 1;
+        put_test_u16(&mut bytes, 0x10, 1);
+        put_test_u16(&mut bytes, 0x12, 0);
+        let record = HEADER_SIZE + EXTENDED_HEADER_SIZE;
+        for index in 0..32 {
+            bytes[record + index] = (index + 1) as u8;
+        }
+        for index in 0..16 {
+            bytes[record + 0x20 + index] = 0xa0 + index as u8;
+        }
+        let content_size = 0x01_2345_6789u64;
+        for index in 0..5 {
+            bytes[record + 0x30 + index] = (content_size >> (index * 8)) as u8;
+        }
+        bytes[record + 0x35] = 0x5a;
+        bytes[record + 0x36] = 1;
+        bytes[record + 0x37] = 2;
+        let digest_start = bytes.len() - DIGEST_SIZE;
+        let digest = crate::sha256::digest(&bytes[..digest_start]);
+        bytes[digest_start..].copy_from_slice(&digest);
+        // Production CNMT copies may retain the digest from their development
+        // counterpart. Keep a structurally valid trailer that is not the hash
+        // of the production bytes, without changing the authenticated section.
+        bytes[digest_start] ^= 1;
+        bytes
+    }
+
+    fn make_signed_meta_nca(
+        corrupt_sign1: bool,
+        corrupt_section_data: bool,
+    ) -> (Vec<u8>, String) {
+        let cnmt = make_inherited_digest_cnmt();
+        let mut data_region = make_pfs0(&[(TEST_CNMT_ENTRY_NAME, &cnmt)]);
+        assert!(data_region.len() <= TEST_NCA_DATA_REGION_SIZE);
+        data_region.resize(TEST_NCA_DATA_REGION_SIZE, 0);
+
+        let mut section = vec![0u8; TEST_NCA_SECTION_SIZE];
+        section[TEST_NCA_DATA_REGION_OFFSET
+            ..TEST_NCA_DATA_REGION_OFFSET + TEST_NCA_DATA_REGION_SIZE]
+            .copy_from_slice(&data_region);
+        for (block_index, offset) in (0..TEST_NCA_DATA_REGION_SIZE)
+            .step_by(TEST_NCA_HASH_BLOCK_SIZE)
+            .enumerate()
+        {
+            let amount = (TEST_NCA_DATA_REGION_SIZE - offset).min(TEST_NCA_HASH_BLOCK_SIZE);
+            let digest = crate::sha256::digest(&data_region[offset..offset + amount]);
+            let hash_start = TEST_NCA_HASH_REGION_OFFSET + block_index * 32;
+            section[hash_start..hash_start + 32].copy_from_slice(&digest);
+        }
+
+        let mut fs_header = [0u8; 0x200];
+        put_test_u16(&mut fs_header, 0, 2);
+        fs_header[2] = 1; // PartitionFS
+        fs_header[3] = 2; // Hierarchical SHA-256
+        fs_header[4] = 1; // No section encryption
+        fs_header[5] = 0; // No metadata hash layer
+        put_test_u32(&mut fs_header, 0x28, TEST_NCA_HASH_BLOCK_SIZE as u32);
+        put_test_u32(&mut fs_header, 0x2c, 2);
+        put_test_u64(&mut fs_header, 0x30, TEST_NCA_HASH_REGION_OFFSET as u64);
+        put_test_u64(&mut fs_header, 0x38, 0x60);
+        put_test_u64(&mut fs_header, 0x40, TEST_NCA_DATA_REGION_OFFSET as u64);
+        put_test_u64(&mut fs_header, 0x48, TEST_NCA_DATA_REGION_SIZE as u64);
+        let master_hash = crate::sha256::digest(
+            &section[TEST_NCA_HASH_REGION_OFFSET..TEST_NCA_HASH_REGION_OFFSET + 0x60],
+        );
+        fs_header[0x08..0x28].copy_from_slice(&master_hash);
+
+        let nca_size = TEST_NCA_SECTION_OFFSET + TEST_NCA_SECTION_SIZE;
+        let mut plaintext_header = [0u8; TEST_NCA_HEADER_REGION_SIZE];
+        plaintext_header[..0x100]
+            .copy_from_slice(&crate::nca_header_signature::TEST_META_NCA_SIGN1_SIGNATURE);
+        if corrupt_sign1 {
+            plaintext_header[0] ^= 1;
+        }
+        plaintext_header[0x200..0x204].copy_from_slice(b"NCA2");
+        plaintext_header[0x204] = 0;
+        plaintext_header[0x205] = 1; // Meta NCA
+        plaintext_header[0x206] = 0;
+        plaintext_header[0x207] = 0;
+        put_test_u64(&mut plaintext_header, 0x208, nca_size as u64);
+        put_test_u64(&mut plaintext_header, 0x210, TEST_TITLE_ID);
+        put_test_u32(&mut plaintext_header, 0x218, 0);
+        put_test_u32(&mut plaintext_header, 0x21c, 0);
+        plaintext_header[0x220] = 0;
+        plaintext_header[0x221] = 0;
+        put_test_u32(&mut plaintext_header, 0x240, 6);
+        put_test_u32(&mut plaintext_header, 0x244, 46);
+        plaintext_header[0x280..0x2a0].copy_from_slice(&crate::sha256::digest(&fs_header));
+        plaintext_header[0x3fc..0x400].copy_from_slice(b"PMT1");
+        plaintext_header[0x400..0x600].copy_from_slice(&fs_header);
+
+        let header_key: [u8; 32] = core::array::from_fn(|index| index as u8);
+        let encrypted_header = crate::nca_crypto::encrypt_nca2_header_for_test(
+            &plaintext_header,
+            &header_key,
+        );
+        let mut nca = vec![0u8; nca_size];
+        nca[..TEST_NCA_HEADER_REGION_SIZE].copy_from_slice(&encrypted_header);
+        nca[TEST_NCA_SECTION_OFFSET..].copy_from_slice(&section);
+        if corrupt_section_data {
+            nca[TEST_NCA_SECTION_OFFSET + TEST_NCA_DATA_REGION_OFFSET + 0x20] ^= 1;
+        }
+
+        let mut prod_keys = String::from("header_key = ");
+        for byte in header_key {
+            use core::fmt::Write as _;
+            write!(&mut prod_keys, "{byte:02x}").expect("String writes cannot fail");
+        }
+        prod_keys.push('\n');
+        (nca, prod_keys)
+    }
+
+    #[test]
+    fn production_meta_nca_discovery_accepts_inherited_digest_only_after_sign1_and_section_verification() {
+        let (nca, prod_keys) = make_signed_meta_nca(false, false);
+        let package = make_pfs0(&[(TEST_META_NCA_ENTRY_NAME, &nca)]);
+        let source = SliceSource::new(&package);
+        let cnmt = discover_verified_cnmt_from_pfs0_package(
+            &source,
+            prod_keys.as_bytes(),
+            None,
+            0,
+        )
+        .expect("synthetic production Meta NCA must pass its complete authenticated path");
+
+        assert_eq!(cnmt.summary().title_id, TEST_TITLE_ID);
+        assert_eq!(cnmt.summary().content_meta_type, 0x80);
+        assert_eq!(cnmt.summary().trailing_digest_verified, 0);
+        assert_eq!(cnmt.content_records().len(), 1);
+        assert_eq!(
+            cnmt.digest_status(),
+            crate::cnmt_title_loader::VerifiedCnmtDigestStatus::InheritedDevelopmentDigest,
+        );
+        assert!(!cnmt.digest_evidence().matches);
+        assert_eq!(cnmt.digest_evidence().hashed_bytes, 0x20 + 0x10 + 0x38);
+    }
+
+    #[test]
+    fn production_meta_nca_discovery_rejects_a_bad_sign1_before_inherited_digest_policy() {
+        let (nca, prod_keys) = make_signed_meta_nca(true, false);
+        let package = make_pfs0(&[(TEST_META_NCA_ENTRY_NAME, &nca)]);
+        let source = SliceSource::new(&package);
+        assert!(matches!(
+            discover_verified_cnmt_from_pfs0_package(&source, prod_keys.as_bytes(), None, 0),
+            Err(MetadataNcaDiscoveryError::NcaFilesystem(
+                NcaFilesystemOpenError::HeaderSign1(
+                    crate::nca_header_signature::NcaHeaderSign1Error::SignatureMismatch
+                )
+            ))
+        ));
+    }
+
+    #[test]
+    fn production_meta_nca_discovery_rejects_section_data_outside_the_verified_integrity_tree() {
+        let (nca, prod_keys) = make_signed_meta_nca(false, true);
+        let package = make_pfs0(&[(TEST_META_NCA_ENTRY_NAME, &nca)]);
+        let source = SliceSource::new(&package);
+        assert!(matches!(
+            discover_verified_cnmt_from_pfs0_package(&source, prod_keys.as_bytes(), None, 0),
+            Err(MetadataNcaDiscoveryError::NcaFilesystem(
+                NcaFilesystemOpenError::SectionIntegrityFailure { .. }
+            ))
+        ));
+    }
+
     use crate::package::SliceSource;
 
     fn make_pfs0(entries: &[(&str, &[u8])]) -> Vec<u8> {

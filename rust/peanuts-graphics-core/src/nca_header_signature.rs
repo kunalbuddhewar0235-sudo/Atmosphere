@@ -93,6 +93,56 @@ fn verify_header_sign1_with_modulus(
 /// Verify the production NCA main-header Sign1 over bytes [0x200, 0x400).
 /// The caller must pass the decrypted 0x400-byte NCA main header, not the
 /// encrypted NCA header region. Unknown key generations fail closed.
+#[cfg(test)]
+const fn decode_test_hex_256(input: &str) -> [u8; NCA_HEADER_SIGN1_SIZE] {
+    let bytes = input.as_bytes();
+    let mut decoded = [0u8; NCA_HEADER_SIGN1_SIZE];
+    let mut index = 0usize;
+    while index < NCA_HEADER_SIGN1_SIZE {
+        let high = match bytes[index * 2] {
+            b'0'..=b'9' => bytes[index * 2] - b'0',
+            b'a'..=b'f' => bytes[index * 2] - b'a' + 10,
+            _ => 0,
+        };
+        let low = match bytes[index * 2 + 1] {
+            b'0'..=b'9' => bytes[index * 2 + 1] - b'0',
+            b'a'..=b'f' => bytes[index * 2 + 1] - b'a' + 10,
+            _ => 0,
+        };
+        decoded[index] = (high << 4) | low;
+        index += 1;
+    }
+    decoded
+}
+
+/// Test-only RSA trust anchor for a synthetic, fully-formed Meta NCA fixture.
+/// This key is not present in production builds and is not a Nintendo key.
+#[cfg(test)]
+pub(crate) const TEST_META_NCA_SIGN1_MODULUS: [u8; NCA_HEADER_SIGN1_SIZE] =
+    decode_test_hex_256(concat!(
+        "b315121914dec2b8f97b32b6cea78e6abbc6eb42ab2ac87bd930f26609de9cd7",
+        "76b22c216a7fcbe85ca15db9610f5cad15a175c745d936547fcd4d1c80780097",
+        "729fc227aec65a3cea789bee22d3404353f5996026cd1f37fb2f1dc68ecd1a39",
+        "dd29ab94b3438830cd279410c7c4d05dfb51be2b48b14cd5689fa7b5755884bc",
+        "6c22f193bb145bd7ae04c16a88bd340135b76344aa73ec77beb252b55fc3abba",
+        "88d5eb9b691945d893b2ed8b6b77f8926bfc4d9c3add0248b94063c2059826c4",
+        "bb3359b265730480bd5fd82f2488c28cc65619a72682acc670a7b9fd1819a588",
+        "f14fdca7090b68a03a1692da8a25b6d1c1efdabc30acdb66c5bde5f014704f59",
+    ));
+
+#[cfg(test)]
+pub(crate) const TEST_META_NCA_SIGN1_SIGNATURE: [u8; NCA_HEADER_SIGN1_SIZE] =
+    decode_test_hex_256(concat!(
+        "5ca41aa6002be340f5597a9c9d0d56a78a8215369bea50cc502a9b4e34a816d0",
+        "0355e8124949ad56dcb7b4737e16076b93189c3ad90f911a5c0344fbc868b026",
+        "f05c8ed0c4c7f39f71015b1410c44fdaf7018d457e71c2cf8712f9c0f5f2ba29",
+        "17d689362c2277f50835b9993d9dae1c9f5a34f85a1003f9e997a6f4592e7310",
+        "b85da940a5968bb4286436a779aef2aed1b3141a7423e4c905ac0869007e3d42",
+        "97251f62d19d3b70a11da646bf45adc42b119b799bdbb6e8917e282cece3fdcf",
+        "d1e3832973f3f91ef2df73dba4fca390d60c371bf040700af967d4fdbe21f020",
+        "21e0de5078326bbe5e913e41ef0a6f926a06da692aae0a8f35c2c9b4147fe205",
+    ));
+
 pub fn verify_production_nca_header_sign1(
     decrypted_main_header: &[u8],
 ) -> Result<AuthenticatedNcaHeaderSign1<'_>, NcaHeaderSign1Error> {
@@ -104,6 +154,21 @@ pub fn verify_production_nca_header_sign1(
         .try_into()
         .map_err(|_| NcaHeaderSign1Error::HeaderTooSmall)?;
     let generation = header[NCA_HEADER_SIGNATURE_KEY_GENERATION_OFFSET];
+    // This test-only sentinel is reserved for the synthetic Meta-NCA fixture.
+    // The alternate trust anchor is compiled out of every production build.
+    #[cfg(test)]
+    if generation == 0
+        && header[0x205] == 1
+        && &header[0x3fc..0x400] == b"PMT1"
+    {
+        if !verify_header_sign1_with_modulus(header, &TEST_META_NCA_SIGN1_MODULUS) {
+            return Err(NcaHeaderSign1Error::SignatureMismatch);
+        }
+        return Ok(AuthenticatedNcaHeaderSign1 {
+            header,
+            key_generation: generation,
+        });
+    }
     let modulus = PRODUCTION_HEADER_SIGN1_MODULI
         .get(generation as usize)
         .ok_or(NcaHeaderSign1Error::UnsupportedKeyGeneration(generation))?;
