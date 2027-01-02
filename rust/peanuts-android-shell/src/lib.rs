@@ -15,7 +15,7 @@ use android_activity::ndk::native_window::NativeWindow;
 #[cfg(target_os = "android")]
 use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, apply_title_memory_pressure_sample,
-    peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample,
+    peanuts_title_session_create_from_base_and_update_pfs0_owned_fds_with_memory_sample,
     peanuts_title_session_stop_and_release, take_last_title_session_load_error,
     title_memory_pool_snapshot, TITLE_SESSION_NOT_FOUND,
     PeanutsGuestMemoryBudgetReport, PeanutsTitleSessionCreateReport,
@@ -1573,6 +1573,7 @@ fn run_and_record_gpu_memory_probe(
 #[derive(Clone, Debug)]
 struct TitleLaunchSelection {
     package_path: PathBuf,
+    update_package_path: Option<PathBuf>,
     prod_keys_path: PathBuf,
     title_keys_path: Option<PathBuf>,
 }
@@ -1829,6 +1830,39 @@ fn execute_authenticated_title_launch(
     };
     let package_size = metadata.len();
 
+    let update_package = match selection.update_package_path.as_deref() {
+        Some(path) => {
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(error) => return TitleLaunchResult {
+                    success: false,
+                    session_handle: None,
+                    detail: format!("OPEN UPDATE NSP {}: {error}", path.display()),
+                },
+            };
+            match file.metadata() {
+                Ok(metadata) if metadata.is_file() && metadata.len() >= 0x10 => Some(file),
+                Ok(metadata) => return TitleLaunchResult {
+                    success: false,
+                    session_handle: None,
+                    detail: format!(
+                        "SELECTED UPDATE NSP IS NOT A VALID REGULAR PACKAGE FILE ({} bytes)",
+                        metadata.len(),
+                    ),
+                },
+                Err(error) => return TitleLaunchResult {
+                    success: false,
+                    session_handle: None,
+                    detail: format!("READ UPDATE NSP METADATA: {error}"),
+                },
+            }
+        }
+        None => None,
+    };
+    let update_package_size = update_package.as_ref()
+        .and_then(|file| file.metadata().ok())
+        .map_or(0, |metadata| metadata.len());
+
     // Refresh host headroom after key/package I/O, immediately before guest
     // memory admission. A UI-thread sample could be stale by the time this
     // worker finishes reading files and begins allocating.
@@ -1854,13 +1888,15 @@ fn execute_authenticated_title_launch(
     }
 
     let owned_fd = package.into_raw_fd();
+    let update_owned_fd = update_package.map_or(-1, |file| file.into_raw_fd());
 
     let mut report = PeanutsTitleSessionCreateReport::default();
     let mut memory_plan = PeanutsGuestMemoryBudgetReport::default();
-    // The core takes ownership of owned_fd and closes it on every return path.
+    // The core takes ownership of both descriptors and closes them on every return path.
     let status = unsafe {
-        peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample(
+        peanuts_title_session_create_from_base_and_update_pfs0_owned_fds_with_memory_sample(
             owned_fd,
+            update_owned_fd,
             prod_keys.as_ptr(),
             prod_keys.len(),
             title_keys.as_ref().map_or(core::ptr::null(), |bytes| bytes.as_ptr()),
@@ -1881,9 +1917,10 @@ fn execute_authenticated_title_launch(
             success: false,
             session_handle: None,
             detail: format!(
-                "AUTHENTICATED NSP LOAD FAILED: status={status}; memory_status={}; package={} MiB; admitted_guest={} MiB; loader_detail={loader_detail}",
+                "AUTHENTICATED NSP LOAD FAILED: status={status}; memory_status={}; base_package={} MiB; update_package={} MiB; admitted_guest={} MiB; loader_detail={loader_detail}",
                 memory_plan.status,
                 package_size / (1024 * 1024),
+                update_package_size / (1024 * 1024),
                 memory_plan.guest_memory_budget_bytes / (1024 * 1024),
             ),
         };
@@ -1922,6 +1959,7 @@ fn start_authenticated_title_worker(
         ui.title_launch_finished(false, "NO NSP PACKAGE SELECTED");
         return;
     };
+    let update_package_path = ui.selected_update_package().map(Path::to_path_buf);
     let Some(prod_keys_path) = ui.selected_prod_keys().map(Path::to_path_buf) else {
         ui.title_launch_finished(false, "NO PROD.KEYS FILE SELECTED");
         return;
@@ -1929,6 +1967,7 @@ fn start_authenticated_title_worker(
     let title_keys_path = ui.selected_title_keys().map(Path::to_path_buf);
     let selection = TitleLaunchSelection {
         package_path,
+        update_package_path,
         prod_keys_path,
         title_keys_path,
     };
