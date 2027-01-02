@@ -20,6 +20,7 @@ use peanuts_graphics_core::android_title_session::{
     title_memory_pool_snapshot, TITLE_SESSION_NOT_FOUND,
     PeanutsGuestMemoryBudgetReport, PeanutsTitleSessionCreateReport,
     PeanutsTitleSessionStepReport, peanuts_title_session_run_slice,
+    TITLE_SESSION_UPDATE_SAME_AS_BASE_FD,
     reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
     update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
 };
@@ -1830,7 +1831,10 @@ fn execute_authenticated_title_launch(
     };
     let package_size = metadata.len();
 
+    let update_is_base_package = selection.update_package_path.as_deref()
+        .is_some_and(|path| path == selection.package_path.as_path());
     let update_package = match selection.update_package_path.as_deref() {
+        Some(_) if update_is_base_package => None,
         Some(path) => {
             let file = match File::open(path) {
                 Ok(file) => file,
@@ -1859,9 +1863,13 @@ fn execute_authenticated_title_launch(
         }
         None => None,
     };
-    let update_package_size = update_package.as_ref()
-        .and_then(|file| file.metadata().ok())
-        .map_or(0, |metadata| metadata.len());
+    let update_package_size = if update_is_base_package {
+        package_size
+    } else {
+        update_package.as_ref()
+            .and_then(|file| file.metadata().ok())
+            .map_or(0, |metadata| metadata.len())
+    };
 
     // Refresh host headroom after key/package I/O, immediately before guest
     // memory admission. A UI-thread sample could be stale by the time this
@@ -1888,7 +1896,11 @@ fn execute_authenticated_title_launch(
     }
 
     let owned_fd = package.into_raw_fd();
-    let update_owned_fd = update_package.map_or(-1, |file| file.into_raw_fd());
+    let update_owned_fd = if update_is_base_package {
+        TITLE_SESSION_UPDATE_SAME_AS_BASE_FD
+    } else {
+        update_package.map_or(-1, |file| file.into_raw_fd())
+    };
 
     let mut report = PeanutsTitleSessionCreateReport::default();
     let mut memory_plan = PeanutsGuestMemoryBudgetReport::default();
