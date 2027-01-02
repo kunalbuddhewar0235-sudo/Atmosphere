@@ -849,6 +849,36 @@ mod tests {
     }
 
     #[test]
+    fn isolates_ticket_signature_out_of_range_after_validating_the_real_signer_chain() {
+        let root_file = root_key_file();
+        let root = parse_pki_root_modulus(&root_file).unwrap();
+        let chain_bytes = signed_certificate_chain();
+        let chain = parse_certificate_chain(&chain_bytes).unwrap();
+
+        let mut ticket_bytes = signed_ticket();
+        let signed_body_offset = TicketSignatureType::Rsa2048Sha256.envelope_size();
+        // Keep the signature type/body layout intact but make the RSA integer
+        // greater than every 2048-bit modulus.
+        ticket_bytes[4..signed_body_offset].fill(0xff);
+        let parsed = crate::ticket::parse_ticket(&ticket_bytes).unwrap();
+
+        assert!(matches!(
+            verify_ticket_signature_with_chain(&parsed, &chain, &root),
+            Err(TicketPkiError::TicketSignatureVerificationFailedDetailed {
+                stage: RsaVerificationError::PublicOperationFailed(
+                    crate::es_rsa::RsaPublicOperationError::SignatureOutOfRange,
+                ),
+                signature_type: 0x0001_0004,
+                signature_len: 0x100,
+                signer_modulus_len: 0x100,
+                signed_body_offset: 0x140,
+                signed_body_len: crate::ticket::TICKET_BODY_SIZE,
+                ..
+            })
+        ));
+    }
+
+    #[test]
     fn rejects_tampered_signed_ticket_body_but_never_trusts_appended_sections() {
         let root_file = root_key_file();
         let root = parse_pki_root_modulus(&root_file).unwrap();
