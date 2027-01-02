@@ -2,8 +2,8 @@
 //!
 //! This path accepts only an NCA data source whose section integrity has
 //! already been verified. It then bounds and reads the selected CNMT entry,
-//! verifies its own trailing SHA-256 digest, and only then exposes parsed
-//! metadata through fully owned Rust values.
+//! applies the caller's digest policy, validates the CNMT type-specific
+//! extended header, and only then exposes fully owned Rust metadata.
 
 use std::sync::Arc;
 
@@ -59,8 +59,9 @@ pub enum VerifiedCnmtLoadError {
     ExtendedHeader(i32),
 }
 
-/// CNMT data exposed only after both the containing NCA section and the
-/// CNMT trailing SHA-256 digest have passed their respective integrity gates.
+/// CNMT data exposed only after the containing NCA section is authenticated
+/// and its digest policy is satisfied: a local digest match for strict callers,
+/// or an inherited development digest for the production-authenticated path.
 /// It is intentionally not `Clone`: cloning the owned record vectors would
 /// duplicate heap use while sharing only one pool reservation. Share it with
 /// `Arc<VerifiedCnmt>` when multiple owners need the same verified metadata.
@@ -381,6 +382,7 @@ mod tests {
             CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS,
         },
         cnmt_digest::CNMT_DIGEST_MISMATCH,
+        cnmt_extended_header::HEADER_SIZE_MISMATCH,
         nca_fs_header::{
             verify_nca_section_and_open_pfs0, NCA_FS_HEADER_SIZE, NCA_SECTOR_SIZE,
             ENCRYPTION_NONE, HASH_TYPE_HIERARCHICAL_SHA256, NcaFsType,
@@ -648,6 +650,18 @@ mod tests {
         assert_eq!(
             load_fixture(&cnmt, CNMT_ENTRY_NAME),
             Err(VerifiedCnmtLoadError::Parse(CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_application_extended_header_even_with_valid_digest() {
+        let mut cnmt = make_cnmt();
+        put16(&mut cnmt, 0x0e, 0x0f);
+        reseal_cnmt_digest(&mut cnmt);
+
+        assert_eq!(
+            load_fixture(&cnmt, CNMT_ENTRY_NAME),
+            Err(VerifiedCnmtLoadError::ExtendedHeader(HEADER_SIZE_MISMATCH))
         );
     }
 
