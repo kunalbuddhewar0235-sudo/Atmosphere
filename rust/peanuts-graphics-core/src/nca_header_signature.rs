@@ -117,32 +117,33 @@ const fn decode_test_hex_256(input: &str) -> [u8; NCA_HEADER_SIGN1_SIZE] {
 
 /// Test-only RSA trust anchor for a synthetic, fully-formed Meta NCA fixture.
 /// This key is not present in production builds and is not a Nintendo key.
+/// Test-only RSA trust anchor for a synthetic NX-platform Meta NCA fixture.
+/// Its private key is not stored in the repository and is not a Nintendo key.
 #[cfg(test)]
 pub(crate) const TEST_META_NCA_SIGN1_MODULUS: [u8; NCA_HEADER_SIGN1_SIZE] =
     decode_test_hex_256(concat!(
-        "b315121914dec2b8f97b32b6cea78e6abbc6eb42ab2ac87bd930f26609de9cd7",
-        "76b22c216a7fcbe85ca15db9610f5cad15a175c745d936547fcd4d1c80780097",
-        "729fc227aec65a3cea789bee22d3404353f5996026cd1f37fb2f1dc68ecd1a39",
-        "dd29ab94b3438830cd279410c7c4d05dfb51be2b48b14cd5689fa7b5755884bc",
-        "6c22f193bb145bd7ae04c16a88bd340135b76344aa73ec77beb252b55fc3abba",
-        "88d5eb9b691945d893b2ed8b6b77f8926bfc4d9c3add0248b94063c2059826c4",
-        "bb3359b265730480bd5fd82f2488c28cc65619a72682acc670a7b9fd1819a588",
-        "f14fdca7090b68a03a1692da8a25b6d1c1efdabc30acdb66c5bde5f014704f59",
+        "b85381ced855a1398715fa314e339d607634d6c42494ef45e2ef92f17c592748",
+        "ab923177d50dd1a6c5b65e5ddbd3361b13fffc93e1d2aa10990c55964a6981b1",
+        "0f2c32fa57cccfaef1f06c2de0a89a56b1d305e73422f6770b955ce37851340f",
+        "a6ff48a8ac72d9a690662bf1f51a75eefa57dadb163db10edf4e17f20e1551e5",
+        "802d9f8dcefdbe53897d0fbe83cc085e30810fe75832ed8dca6aa554ff963205",
+        "be186b8cd0809d2a3fb559e2a057aad424a53f2373ca0a83cea8860c3faf6076",
+        "f8d52546297a0847eaa1b7d3f7e0e8f5d7d278bc0fc0878baab4206f6c44692c",
+        "6748f3c81e7c53d582d63ee984d7ebead2a500ac860632c28b9df53199fc5d2d",
     ));
 
 #[cfg(test)]
 pub(crate) const TEST_META_NCA_SIGN1_SIGNATURE: [u8; NCA_HEADER_SIGN1_SIZE] =
     decode_test_hex_256(concat!(
-        "5ca41aa6002be340f5597a9c9d0d56a78a8215369bea50cc502a9b4e34a816d0",
-        "0355e8124949ad56dcb7b4737e16076b93189c3ad90f911a5c0344fbc868b026",
-        "f05c8ed0c4c7f39f71015b1410c44fdaf7018d457e71c2cf8712f9c0f5f2ba29",
-        "17d689362c2277f50835b9993d9dae1c9f5a34f85a1003f9e997a6f4592e7310",
-        "b85da940a5968bb4286436a779aef2aed1b3141a7423e4c905ac0869007e3d42",
-        "97251f62d19d3b70a11da646bf45adc42b119b799bdbb6e8917e282cece3fdcf",
-        "d1e3832973f3f91ef2df73dba4fca390d60c371bf040700af967d4fdbe21f020",
-        "21e0de5078326bbe5e913e41ef0a6f926a06da692aae0a8f35c2c9b4147fe205",
+        "3636fe0bb9bccba0936c7211ddff484ff786c806229db050c3e2380750f37865",
+        "b0b1f0942eba232d3dadf112b6ae38f2b0dc271101b6a313d35d1ebef7f9a7b4",
+        "455e14952548b4854ac5f96ee5a1f85be7b97b45374ae4635628ee0219395886",
+        "6f3d9ddb14ff9312cf37aaa20cf8e2776467b41b3d7441900cb8feab7a69512a",
+        "bdb6797d0177372eff7a30a50b93cfd362361d7a450c4e02a022f7681026dba0",
+        "aef2bc92274fcc32c4a896c9668e56f5407704812de65ea3e4b6c52a0de3afad",
+        "9598e28495e206bc466c06c8b2be7bfb15f1214dda894728e9ea92792c2be6e8",
+        "1530ddea51580e695794a5a8a8fe849e4781c99e2e7f42fad871c40ed462588e",
     ));
-
 pub fn verify_production_nca_header_sign1(
     decrypted_main_header: &[u8],
 ) -> Result<AuthenticatedNcaHeaderSign1<'_>, NcaHeaderSign1Error> {
