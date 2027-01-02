@@ -23,7 +23,7 @@ use crate::maxwell_vulkan_graphics_pipeline::{
 pub const UI_WIDTH: f32 = 960.0;
 pub const UI_HEIGHT: f32 = 540.0;
 const MAX_LOG_ENTRIES: usize = 128;
-const MAX_LOG_MESSAGE_BYTES: usize = 384;
+const MAX_LOG_MESSAGE_BYTES: usize = 1024;
 const MAX_UI_VERTICES: usize = 60_000;
 const UI_PIPELINE_COMPATIBILITY_KEY: u64 = 0x5045_414E_5554_5301;
 
@@ -2420,6 +2420,20 @@ mod tests {
         assert_eq!(test.state, DiagnosticTestState::Failed);
         assert!(test.detail.contains("below reserve"));
         assert!(ui.failed_count() > 0);
+    }
+
+    #[test]
+    fn report_export_preserves_ticket_authentication_context_beyond_old_log_limit() {
+        let mut ui = DiagnosticUiModel::default();
+        let detail = format!(
+            "TicketAuthenticationContext {{ ticket_file: \"{}\", certificate_file: \"{}\", rights_id_hex: 0123456789abcdef0123456789abcdef }}",
+            "a".repeat(240),
+            "b".repeat(240),
+        );
+        assert!(detail.len() > 384);
+        ui.push_log(DiagnosticLogLevel::Error, &detail);
+        assert_eq!(ui.logs().last().map(|entry| entry.message.as_str()), Some(detail.as_str()));
+        assert!(ui.export_text().contains(&detail));
     }
 
     #[test]
