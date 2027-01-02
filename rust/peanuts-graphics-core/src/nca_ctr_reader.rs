@@ -380,10 +380,10 @@ mod tests {
     }
 
     #[test]
-    fn decrypts_hash_layer_against_independent_openssl_ctr_vectors() {
-        // Fixed known-answer fixtures produced independently with OpenSSL
-        // AES-128-ECB over the big-endian NCA CTR blocks, followed by XOR with
-        // the plaintext. Do not generate these fixtures with this module.
+    fn decrypts_hash_layer_against_independent_ctr_vectors() {
+        // Fixed known-answer fixtures independently cross-checked using
+        // AES-128-ECB over big-endian NCA CTR blocks, then XORed with plaintext.
+        // Do not generate these fixtures with this module.
         const KEY: [u8; 16] = [
             0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
             0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
