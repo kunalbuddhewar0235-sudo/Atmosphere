@@ -6,6 +6,7 @@ use crate::guest_memory_pools::GuestMemoryPools;
 const FS_HEADER_SIZE: usize = 0x200;
 const HASH_SIZE: usize = 0x20;
 const SECTOR_SIZE: u64 = 0x200;
+const MINIMUM_SECTION_START_SECTOR: u64 = 0xC00 / SECTOR_SIZE;
 const MAX_HASH_BLOCK_SIZE: u32 = 1024 * 1024;
 const EXPECTED_LAYER_COUNT: u32 = 2;
 const HASH_TYPE_HIERARCHICAL_SHA256: u8 = 2;
@@ -162,7 +163,7 @@ fn parse_layout(
 
     let start_sector = u64::from(fs_info.start_sector);
     let end_sector = u64::from(fs_info.end_sector);
-    if start_sector == 0 || end_sector <= start_sector {
+    if start_sector < MINIMUM_SECTION_START_SECTOR || end_sector <= start_sector {
         return Err(ERROR_INVALID_SECTION_RANGE);
     }
     let section_offset = start_sector.checked_mul(SECTOR_SIZE)
@@ -662,6 +663,8 @@ mod tests {
         let mut header = valid_header();
         let info = NcaFileSystemInfoFfi { start_sector: u32::MAX, end_sector: u32::MAX, hash_sectors: 0, reserved: 0 };
         assert_eq!(parse_layout(&header, info, u64::MAX, false), Err(ERROR_INVALID_SECTION_RANGE));
+        let header_overlap = NcaFileSystemInfoFfi { start_sector: 5, end_sector: 46, hash_sectors: 0, reserved: 0 };
+        assert_eq!(parse_layout(&header, header_overlap, 0x10000, false), Err(ERROR_INVALID_SECTION_RANGE));
         let info = NcaFileSystemInfoFfi { start_sector: 6, end_sector: 46, hash_sectors: 0, reserved: 0 };
         assert_eq!(parse_layout(&header, info, 0x1000, false), Err(ERROR_SECTION_OUT_OF_BOUNDS));
         header[0x40..0x48].copy_from_slice(&0x208u64.to_le_bytes());
