@@ -432,6 +432,7 @@ mod tests {
                 mapped_segment_count: 1,
                 mapped_bytes: PAGE_SIZE as u64,
             },
+            additional_modules: Vec::new(),
             npdm: crate::authenticated_title_runtime::tests::authenticated_test_metadata(),
         };
         let config = AuthenticatedTitleRuntimeConfig {

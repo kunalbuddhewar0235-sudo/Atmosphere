@@ -3482,6 +3482,7 @@ mod tests {
                 mapped_segment_count: 1,
                 mapped_bytes: PAGE_SIZE as u64,
             },
+            additional_modules: Vec::new(),
             npdm: metadata,
         };
         let mut coordinator = GuestProcessSessionCoordinator::new();
