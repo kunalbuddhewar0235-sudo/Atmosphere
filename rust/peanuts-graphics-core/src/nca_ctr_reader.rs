@@ -440,7 +440,7 @@ mod tests {
         section.read_exact_at(
             0,
             &mut decrypted_hash_layer,
-            decrypted_hash_layer.len() as u64,
+            HASH_LAYER_PLAINTEXT.len() as u64,
         ).unwrap();
         assert_eq!(decrypted_hash_layer, HASH_LAYER_PLAINTEXT);
 
@@ -481,7 +481,7 @@ mod tests {
         unaligned_section.read_exact_at(
             7,
             &mut unaligned_plaintext,
-            unaligned_plaintext.len() as u64,
+            UNALIGNED_PLAINTEXT.len() as u64,
         ).unwrap();
         assert_eq!(unaligned_plaintext, UNALIGNED_PLAINTEXT);
     }
