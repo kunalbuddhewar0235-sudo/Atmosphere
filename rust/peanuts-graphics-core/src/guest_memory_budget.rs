@@ -233,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    fn low_ram_device_uses_larger_reserve_and_lower_budget_cap() {
+    fn low_ram_device_uses_lower_budget_cap() {
         let mut input = sample(
             4 * 1024 * 1024 * 1024,
             3 * 1024 * 1024 * 1024,
