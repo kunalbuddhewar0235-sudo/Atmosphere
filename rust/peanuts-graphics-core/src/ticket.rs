@@ -572,7 +572,10 @@ mod tests {
         assert_eq!(parsed.rights_id(), &RIGHTS_ID);
         assert_eq!(parsed.account_id(), 0x1234_5678);
         assert_eq!(parsed.section_total_size(), 0x30);
-        assert_eq!(parsed.section_header_offset(), 0x10);
+        assert_eq!(
+            parsed.section_header_offset(),
+            (TicketSignatureType::Rsa2048Sha256.envelope_size() + TICKET_BODY_SIZE) as u32,
+        );
         assert_eq!(parsed.section_count(), 2);
         assert_eq!(parsed.section_entry_size(), 0x10);
         assert_eq!(parsed.encrypted_common_title_key(), Some(&[0xa5; 16]));
