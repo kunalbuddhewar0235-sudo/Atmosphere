@@ -610,12 +610,12 @@ mod tests {
                     section_start_sector: 6,
                     section_end_sector: 7,
                     section_offset_bytes: 0xC00,
-                    data_offset_bytes: 0xC20,
+                    data_offset_bytes: 0xC40,
                     data_size_bytes: 0x190,
                     hash_block_size: 0x1000,
-                    hash_region_offset: 0,
+                    hash_region_offset: 0x20,
                     hash_region_size: 0x20,
-                    data_region_offset: 0x20,
+                    data_region_offset: 0x40,
                     data_region_size: 0x190,
                     encryption_type: NcaEncryptionType::AesCtr,
                 },
@@ -637,9 +637,9 @@ mod tests {
         assert!(summary.contains("kg=0/0/0"));
         assert!(summary.contains("ki=0:rid=0"));
         assert!(summary.contains("iv=1122334455667788"));
-        assert!(summary.contains("ctr=112233445566778800000000000000c0"));
+        assert!(summary.contains("ctr=112233445566778800000000000000c2"));
         assert!(summary.contains("s=6-7@c00"));
-        assert!(summary.contains("d=c20+190"));
+        assert!(summary.contains("d=c40+190"));
         assert!(!summary.contains("section_key"));
     }
 
