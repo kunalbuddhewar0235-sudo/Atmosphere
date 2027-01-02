@@ -1826,6 +1826,7 @@ mod tests {
         let mut dispatcher = GuestSvcDispatcher::new();
         assert!(register_core_guest_svc_handlers(&mut dispatcher));
         let mut scheduler = GuestRoundRobinScheduler::new();
+        assert_eq!(scheduler.enqueue_ready_thread(&process, 1), EnqueueResult::Queued);
         let step = scheduler.run_next_slice_with_process_services(
             &mut process, 1, &dispatcher,
         );

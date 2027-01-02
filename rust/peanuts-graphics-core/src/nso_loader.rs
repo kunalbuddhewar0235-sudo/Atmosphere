@@ -797,7 +797,7 @@ mod tests {
         let mut memory = GuestMemory::new(1024 * 1024).unwrap();
 
         assert_eq!(
-            load_nso_module(&archive, &mut memory, u64::MAX - 1),
+            load_nso_module(&archive, &mut memory, u64::MAX - (PAGE_SIZE as u64 - 1)),
             Err(NsoLoadError::Memory(MemoryError::AddressOverflow))
         );
         assert!(memory.is_empty());
@@ -999,7 +999,8 @@ mod tests {
         let bytes = fixture();
         let source = SliceSource::new(&bytes);
         let archive = NsoArchive::parse(&source).unwrap();
-        let mut memory = GuestMemory::new(8192).unwrap();
+        let mut memory = GuestMemory::new((PAGE_SIZE * 3) as u64).unwrap();
+        memory.set_backing_budget_limit(PAGE_SIZE as u64);
 
         assert_eq!(
             load_nso_module(&archive, &mut memory, 0x0500_0000),
