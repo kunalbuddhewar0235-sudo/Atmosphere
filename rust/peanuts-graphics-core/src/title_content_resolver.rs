@@ -21,7 +21,6 @@ pub enum TitleContentResolveError {
     PatchMetadataInvalid,
     ApplicationDoesNotDeclarePatch,
     PatchTitleIdMismatch { expected: u64, actual: u64 },
-    NoCompatiblePatch { required_application_version: u32, base_application_version: u32 },
     AmbiguousPatchVersion(u32),
     ContentRecordCountMismatch,
     DuplicateProgramRecord { id_offset: u8 },
@@ -125,11 +124,9 @@ pub fn resolve_verified_title_content<'a>(
     }
 
     let base_title_id = application.summary().title_id;
-    let base_version = application.summary().version;
     let declared_patch_id = application.extended_metadata().patch_id;
 
     let mut selected: Option<&VerifiedCnmt> = None;
-    let mut saw_too_new_requirement: Option<u32> = None;
 
     for candidate in patch_candidates {
         if !has_valid_extended_header(candidate, PATCH_CONTENT_META_TYPE)
@@ -155,16 +152,6 @@ pub fn resolve_verified_title_content<'a>(
             });
         }
 
-        if patch_extended.required_application_version > base_version {
-            saw_too_new_requirement = Some(
-                saw_too_new_requirement
-                    .map_or(patch_extended.required_application_version, |current| {
-                        current.min(patch_extended.required_application_version)
-                    }),
-            );
-            continue;
-        }
-
         match selected {
             None => selected = Some(candidate),
             Some(current) if candidate.summary().version > current.summary().version => {
@@ -176,15 +163,6 @@ pub fn resolve_verified_title_content<'a>(
                 ));
             }
             Some(_) => {}
-        }
-    }
-
-    if let Some(required_application_version) = saw_too_new_requirement {
-        if selected.is_none() {
-            return Err(TitleContentResolveError::NoCompatiblePatch {
-                required_application_version,
-                base_application_version: base_version,
-            });
         }
     }
 
@@ -214,7 +192,6 @@ mod tests {
         version: u32,
         application_id: u64,
         patch_id: u64,
-        required_application_version: u32,
         program_offsets: &[u8],
     ) -> VerifiedCnmt {
         let mut summary = CnmtSummaryFfi {
@@ -243,7 +220,6 @@ mod tests {
             nested_extended_data_validated: 1,
             application_id,
             patch_id,
-            required_application_version,
             required_system_version: 0x1234,
             ..CnmtExtendedMetadataSummaryFfi::default()
         };
@@ -257,9 +233,9 @@ mod tests {
 
     #[test]
     fn selects_only_patch_that_matches_both_application_ids() {
-        let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 4, 0, 0x0100_1234_0000_0800, 0, &[0]);
-        let unrelated = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_9999_0000_0800, 10, 0x0100_9999_0000_0000, 0, 0, &[0]);
-        let matching = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 5, 0x0100_1234_0000_0000, 0, 4, &[0]);
+        let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 4, 0, 0x0100_1234_0000_0800, &[0]);
+        let unrelated = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_9999_0000_0800, 10, 0x0100_9999_0000_0000, 0, &[0]);
+        let matching = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 5, 0x0100_1234_0000_0000, 0, &[0]);
         let patches = vec![unrelated, matching];
 
         let resolved = resolve_verified_title_content(&base, &patches).unwrap();
@@ -268,19 +244,19 @@ mod tests {
     }
 
     #[test]
-    fn selects_highest_compatible_patch_version() {
-        let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 4, 0, 0x0100_1234_0000_0800, 0, &[0]);
-        let older = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 3, 0x0100_1234_0000_0000, 0, 2, &[0]);
-        let newer = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 7, 0x0100_1234_0000_0000, 0, 5, &[0]);
+    fn selects_highest_patch_version_independently_of_base_application_version() {
+        let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 0, 0, 0x0100_1234_0000_0800, &[0]);
+        let older = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 196608, 0x0100_1234_0000_0000, 0, &[0]);
+        let newer = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 327680, 0x0100_1234_0000_0000, 0, &[0]);
         let patches = vec![older, newer];
 
         let resolved = resolve_verified_title_content(&base, &patches).unwrap();
-        assert_eq!(resolved.selected_patch_version(), Some(3));
+        assert_eq!(resolved.selected_patch_version(), Some(327680));
     }
 
     #[test]
     fn rejects_patch_title_id_that_does_not_match_application_patch_id() {
-        let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 5, 0, 0x0100_1234_0000_0800, 0, &[]);
+        let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 5, 0, 0x0100_1234_0000_0800, &[]);
         let wrong_patch = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_1800, 7, 0x0100_1234_0000_0000, 0, 0, &[]);
         assert_eq!(
             resolve_verified_title_content(&base, &[wrong_patch]).err(),
@@ -292,21 +268,8 @@ mod tests {
     }
 
     #[test]
-    fn rejects_patch_that_requires_a_newer_base_application_version() {
-        let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 4, 0, 0x0100_1234_0000_0800, 0, &[]);
-        let patch = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 7, 0x0100_1234_0000_0000, 0, 5, &[]);
-        assert_eq!(
-            resolve_verified_title_content(&base, &[patch]).err(),
-            Some(TitleContentResolveError::NoCompatiblePatch {
-                required_application_version: 5,
-                base_application_version: 4,
-            }),
-        );
-    }
-
-    #[test]
     fn rejects_duplicate_patch_versions_instead_of_choosing_arbitrarily() {
-        let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 5, 0, 0x0100_1234_0000_0800, 0, &[]);
+        let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 5, 0, 0x0100_1234_0000_0800, &[]);
         let first = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 7, 0x0100_1234_0000_0000, 0, 4, &[]);
         let second = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 7, 0x0100_1234_0000_0000, 0, 4, &[]);
         assert_eq!(
@@ -317,14 +280,14 @@ mod tests {
 
     #[test]
     fn selects_patch_program_metadata_and_falls_back_when_absent() {
-        let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 5, 0, 0x0100_1234_0000_0800, 0, &[0]);
-        let patch = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 7, 0x0100_1234_0000_0000, 0, 4, &[0]);
+        let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 5, 0, 0x0100_1234_0000_0800, &[0]);
+        let patch = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 7, 0x0100_1234_0000_0000, 0, &[0]);
         let resolved = resolve_verified_title_content(&base, &[patch]).unwrap();
         let (selected, source) = resolved.program_metadata_for_id_offset(0).unwrap();
         assert_eq!(source, ProgramMetadataSource::Patch);
         assert_eq!(selected.summary().content_meta_type, PATCH_CONTENT_META_TYPE);
 
-        let data_only_patch = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 8, 0x0100_1234_0000_0000, 0, 4, &[]);
+        let data_only_patch = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 8, 0x0100_1234_0000_0000, 0, &[]);
         let resolved = resolve_verified_title_content(&base, &[data_only_patch]).unwrap();
         let (selected, source) = resolved.program_metadata_for_id_offset(0).unwrap();
         assert_eq!(source, ProgramMetadataSource::BaseApplication);
