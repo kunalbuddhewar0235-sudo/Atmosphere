@@ -16,7 +16,7 @@ use peanuts_graphics_core::android_title_session::{
     active_title_session_handle, apply_title_memory_pressure_sample,
     peanuts_title_session_create_from_pfs0_owned_fd_with_memory_sample,
     peanuts_title_session_stop_and_release, take_last_title_session_load_error,
-    title_memory_pool_snapshot,
+    title_memory_pool_snapshot, TITLE_SESSION_NOT_FOUND,
     PeanutsGuestMemoryBudgetReport, PeanutsTitleSessionCreateReport,
     reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
     update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
@@ -1462,7 +1462,7 @@ impl Drop for TitleLaunchResult {
             return;
         };
         let status = unsafe { peanuts_title_session_stop_and_release(handle) };
-        if status != 0 {
+        if status != 0 && status != TITLE_SESSION_NOT_FOUND {
             eprintln!(
                 "Unclaimed title session {handle} cleanup returned status {status}"
             );
