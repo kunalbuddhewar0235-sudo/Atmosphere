@@ -2,15 +2,18 @@ name: Rust 1.101.0 — Rust-only validation
 
 on:
   pull_request:
+  push:
+    branches:
+      - android/horizon-physical-memory
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Keep only the newest validation run for this branch. Both push and PR events
-# target the same ref, so superseded test matrices do not occupy runner slots.
+# Push and PR events for this source branch share one group, so a new
+# commit supersedes both event variants instead of duplicating the test matrix.
 concurrency:
-  group: rust-only-${{ github.ref }}
+  group: rust-only-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
