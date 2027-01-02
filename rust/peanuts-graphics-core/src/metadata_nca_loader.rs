@@ -4,7 +4,9 @@
 //! inspect its content-type byte, but no candidate is trusted on that basis.
 //! A selected Meta NCA must then pass production Sign1 verification and the
 //! NCA filesystem's hierarchical SHA-256 verification before its unique CNMT
-//! entry is accepted after its own trailing digest and structural checks.
+//! entry is accepted after bounded structural and type-specific extended-header
+//! validation. A production CNMT may carry the development counterpart's
+//! trailing digest; that mismatch is accepted only inside this authenticated path.
 
 use crate::guest_memory_pools::GuestMemoryPools;
 use crate::nca_fs_header::NcaFsHeaderError;
@@ -15,8 +17,8 @@ use crate::{
         is_canonical_metadata_nca_entry_name, is_canonical_nca_entry_name,
     },
     cnmt_title_loader::{
-        load_verified_cnmt_from_nca_pfs0_auto,
-        load_verified_cnmt_from_nca_pfs0_auto_with_memory_pools,
+        load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca,
+        load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca_with_memory_pools,
         VerifiedCnmt, VerifiedCnmtLoadError,
     },
     nca_filesystem::{
@@ -399,7 +401,7 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
                 filesystem_index,
                 pools,
                 |verified_data, _metadata, _filesystem| {
-                    load_verified_cnmt_from_nca_pfs0_auto_with_memory_pools(verified_data, pools)
+                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca_with_memory_pools(verified_data, pools)
                 },
             ),
             None => with_authenticated_metadata_nca_filesystem_from_package_entry(
@@ -408,7 +410,7 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
                 title_keys_contents,
                 filesystem_index,
                 |verified_data, _metadata, _filesystem| {
-                    load_verified_cnmt_from_nca_pfs0_auto(verified_data)
+                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca(verified_data)
                 },
             ),
         };
@@ -571,7 +573,7 @@ fn discover_verified_cnmt_from_xci_package_inner(
                 filesystem_index,
                 pools,
                 |verified_data, _metadata, _filesystem| {
-                    load_verified_cnmt_from_nca_pfs0_auto_with_memory_pools(verified_data, pools)
+                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca_with_memory_pools(verified_data, pools)
                 },
             ),
             None => with_authenticated_metadata_nca_filesystem_from_package_entry(
@@ -580,7 +582,7 @@ fn discover_verified_cnmt_from_xci_package_inner(
                 title_keys_contents,
                 filesystem_index,
                 |verified_data, _metadata, _filesystem| {
-                    load_verified_cnmt_from_nca_pfs0_auto(verified_data)
+                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca(verified_data)
                 },
             ),
         };
