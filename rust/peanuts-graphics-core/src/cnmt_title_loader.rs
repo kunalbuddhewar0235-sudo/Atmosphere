@@ -117,7 +117,10 @@ fn load_verified_cnmt_from_nca_pfs0_inner(
     entry_name: &str,
     memory_pools: Option<&GuestMemoryPools>,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
-    let pfs0 = Pfs0Archive::parse(verified_data)?;
+    let pfs0 = match memory_pools {
+        Some(pools) => Pfs0Archive::parse_with_memory_pools(verified_data, pools),
+        None => Pfs0Archive::parse(verified_data),
+    }?;
     load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name, memory_pools)
 }
 
@@ -141,7 +144,10 @@ fn load_verified_cnmt_from_nca_pfs0_auto_inner(
     verified_data: &NcaVerifiedDataSource<'_>,
     memory_pools: Option<&GuestMemoryPools>,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
-    let pfs0 = Pfs0Archive::parse(verified_data)?;
+    let pfs0 = match memory_pools {
+        Some(pools) => Pfs0Archive::parse_with_memory_pools(verified_data, pools),
+        None => Pfs0Archive::parse(verified_data),
+    }?;
     let mut selected: Option<&str> = None;
 
     for entry in pfs0.entries() {
