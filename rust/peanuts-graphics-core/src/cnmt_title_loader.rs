@@ -381,7 +381,6 @@ mod tests {
             CNMT_CONTENT_RECORD_SIZE, CNMT_DIGEST_SIZE, CNMT_HEADER_SIZE,
             CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS,
         },
-        cnmt_digest::CNMT_DIGEST_MISMATCH,
         cnmt_extended_header::HEADER_SIZE_MISMATCH,
         nca_fs_header::{
             verify_nca_section_and_open_pfs0, NCA_FS_HEADER_SIZE, NCA_SECTOR_SIZE,
@@ -603,10 +602,10 @@ mod tests {
         let mut cnmt = make_cnmt();
         *cnmt.last_mut().unwrap() ^= 0x80;
 
-        assert_eq!(
+        assert!(matches!(
             load_fixture(&cnmt, CNMT_ENTRY_NAME),
             Err(VerifiedCnmtLoadError::DigestMismatch { .. })
-        );
+        ));
     }
 
     #[test]
@@ -635,10 +634,10 @@ mod tests {
         let mut cnmt = make_cnmt();
         *cnmt.last_mut().unwrap() ^= 0x80;
 
-        assert_eq!(
+        assert!(matches!(
             load_fixture(&cnmt, CNMT_ENTRY_NAME),
             Err(VerifiedCnmtLoadError::DigestMismatch { .. })
-        );
+        ));
     }
 
     #[test]
