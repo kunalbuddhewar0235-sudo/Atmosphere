@@ -78,6 +78,9 @@ pub enum NcaFilesystemOpenError {
     TicketRequiresAesCtr,
     TicketKey(TicketKeyError),
     TitleKeyLookup(TitleKeyLookupError),
+    /// Missing user-supplied title-key mapping, with the non-secret Rights ID
+    /// needed to identify the exact title.keys entry. Never includes key bytes.
+    TitleKeyLookupMissing { rights_id_hex: String },
     KeyAreaUnwrap(NcaCryptoError),
     CtrReader(NcaCtrReaderError),
     SectionRangeInvalid,
@@ -528,8 +531,18 @@ fn with_verified_nca_filesystem_inner<R>(
                 } else {
                     let title_keys = title_keys_contents
                         .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
-                    resolve_title_key(title_keys, &metadata.rights_id)
-                        .map_err(NcaFilesystemOpenError::TitleKeyLookup)?
+                    resolve_title_key(title_keys, &metadata.rights_id).map_err(|error| {
+                        if error == TitleKeyLookupError::Missing {
+                            let mut rights_id_hex = String::with_capacity(32);
+                            for byte in metadata.rights_id {
+                                use core::fmt::Write as _;
+                                let _ = write!(&mut rights_id_hex, "{byte:02x}");
+                            }
+                            NcaFilesystemOpenError::TitleKeyLookupMissing { rights_id_hex }
+                        } else {
+                            NcaFilesystemOpenError::TitleKeyLookup(error)
+                        }
+                    })?
                 }
             } else {
                 let key_area_access_key = parse_key_area_access_key_safe(
@@ -1299,9 +1312,9 @@ mod tests {
                 0,
                 |_, _, _| (),
             ),
-            Err(NcaFilesystemOpenError::TitleKeyLookup(
-                TitleKeyLookupError::Missing
-            ))
+            Err(NcaFilesystemOpenError::TitleKeyLookupMissing {
+                rights_id_hex: "11111111111111111111111111111111".to_owned(),
+            })
         );
     }
 
