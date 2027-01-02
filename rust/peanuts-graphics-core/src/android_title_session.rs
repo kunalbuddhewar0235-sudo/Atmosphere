@@ -1119,6 +1119,7 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
     guest_memory_budget_bytes: u64,
     output: *mut PeanutsTitleSessionCreateReport,
 ) -> i32 {
+    set_last_title_session_load_error(None);
     if owned_fd < 0 {
         if let Some(output) = unsafe { output.as_mut() } {
             write_create_report(output, TITLE_SESSION_INVALID_FD);
@@ -1132,7 +1133,6 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
         return TITLE_SESSION_INVALID_ARGUMENT;
     };
     write_create_report(output_ref, TITLE_SESSION_INVALID_ARGUMENT);
-    set_last_title_session_load_error(None);
 
     if prod_keys.is_null()
         || prod_keys_size == 0
@@ -2170,6 +2170,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_fd_and_initializes_output_report() {
+        set_last_title_session_load_error(Some("stale diagnostic".to_owned()));
         let mut report = PeanutsTitleSessionCreateReport::default();
         let status = unsafe {
             peanuts_title_session_create_from_pfs0_owned_fd(
@@ -2186,6 +2187,7 @@ mod tests {
         assert_eq!(report.abi_version, TITLE_SESSION_ABI_VERSION);
         assert_eq!(report.status, TITLE_SESSION_INVALID_FD);
         assert_eq!(report.session_handle, 0);
+        assert_eq!(take_last_title_session_load_error(), None);
     }
 
     #[test]
