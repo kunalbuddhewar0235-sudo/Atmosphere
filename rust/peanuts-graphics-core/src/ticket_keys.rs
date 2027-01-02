@@ -448,7 +448,6 @@ mod tests {
     fn decrypts_personalized_title_key_with_blinded_rsa_oaep_sha256() {
         let key_file = personalized_key_file();
         let private_key = parse_eticket_rsa_keypair(&key_file).unwrap();
-        use rsa::traits::PublicKeyParts;
         assert_eq!(private_key.size(), 0x100);
         assert_eq!(private_key.e(), &BoxedUint::from(65_537u64));
 
