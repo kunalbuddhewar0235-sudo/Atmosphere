@@ -188,7 +188,7 @@ pub(crate) fn parsed_cnmt_memory_reservation_bytes(bytes: &[u8]) -> Result<u64, 
         .checked_add(meta_bytes)
         .and_then(|bytes| bytes.checked_mul(2))
         .and_then(|bytes| bytes.checked_add(
-            (core::mem::size_of::<ParsedCnmt>() + core::mem::size_of::<VerifiedCnmt>() + 128) as u64
+            (core::mem::size_of::<ParsedCnmt>() + 128) as u64
         ))
         .ok_or(CNMT_PARSE_LAYOUT_OUT_OF_BOUNDS)
 }
