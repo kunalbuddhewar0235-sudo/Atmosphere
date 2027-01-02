@@ -16,8 +16,9 @@ pub const TICKET_COMMON_TITLE_KEY_SIZE: usize = 0x10;
 pub const TICKET_FORMAT_VERSION: u8 = 2;
 pub const MAXIMUM_TICKET_FILE_SIZE: usize = 1024 * 1024;
 
-// Fixed TicketBody_v2 layout from ES. Signature identifiers are BE32;
-// all multibyte fields inside the body are little-endian.
+// Switch .tik SignatureBlock type is a little-endian u32. Multibyte fields
+// inside TicketBody_v2 are also little-endian. Concatenated .cert records use
+// a separate big-endian SignatureBlock format handled by ticket_pki.rs.
 const ISSUER_OFFSET: usize = 0x000;
 const TITLE_KEY_BLOCK_OFFSET: usize = 0x040;
 const FORMAT_VERSION_OFFSET: usize = 0x140;
@@ -326,8 +327,9 @@ pub fn parse_ticket(bytes: &[u8]) -> Result<ParsedTicket<'_>, TicketParseError> 
         return Err(TicketParseError::InputTooLarge);
     }
 
-    // ES SignatureBlock stores its identifier in big-endian order.
-    let raw_signature_type = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    // NSP ticket (.tik) files store the ES SignatureBlock identifier as LE u32.
+    // Do not reuse the separate big-endian certificate-record convention here.
+    let raw_signature_type = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     let signature_type = TicketSignatureType::from_raw(raw_signature_type)
         .ok_or(TicketParseError::UnsupportedSignatureType(raw_signature_type))?;
     let signature_body_offset = signature_type.envelope_size();
@@ -388,7 +390,7 @@ mod tests {
     fn make_ticket(signature_type: TicketSignatureType, title_key_type: u8) -> Vec<u8> {
         let body_offset = signature_type.envelope_size();
         let mut bytes = vec![0u8; body_offset + TICKET_BODY_SIZE];
-        bytes[..4].copy_from_slice(&signature_type.raw_value().to_be_bytes());
+        bytes[..4].copy_from_slice(&signature_type.raw_value().to_le_bytes());
         let signature_start = SIGNATURE_TYPE_SIZE;
         let signature_end = signature_start + signature_type.signature_size();
         bytes[signature_start..signature_end].fill(0x5a);
@@ -447,9 +449,9 @@ mod tests {
     }
 
     #[test]
-    fn uses_big_endian_signature_id_and_exact_ticket_body_layout() {
+    fn uses_little_endian_signature_id_and_exact_ticket_body_layout() {
         let bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
-        assert_eq!(&bytes[..4], &[0x00, 0x01, 0x00, 0x04]);
+        assert_eq!(&bytes[..4], &[0x04, 0x00, 0x01, 0x00]);
         assert_eq!(TICKET_BODY_SIZE, 0x180);
         assert_eq!(TICKET_SIGNED_DATA_SIZE, 0x180);
 
@@ -463,12 +465,12 @@ mod tests {
             &[0x02, 0x00],
         );
 
-        let mut little_endian_type = bytes.clone();
-        little_endian_type[..4].copy_from_slice(
-            &TicketSignatureType::Rsa2048Sha256.raw_value().to_le_bytes(),
+        let mut big_endian_type = bytes.clone();
+        big_endian_type[..4].copy_from_slice(
+            &TicketSignatureType::Rsa2048Sha256.raw_value().to_be_bytes(),
         );
         assert!(matches!(
-            parse_ticket(&little_endian_type),
+            parse_ticket(&big_endian_type),
             Err(TicketParseError::UnsupportedSignatureType(_))
         ));
     }
