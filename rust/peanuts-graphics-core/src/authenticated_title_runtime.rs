@@ -1787,6 +1787,7 @@ pub(crate) mod tests {
             additional_modules: Vec::new(),
 
             npdm: authenticated_test_metadata(),
+            ticket_key_candidate_used: false,
         };
         let config = AuthenticatedTitleRuntimeConfig {
             guest_memory_budget_bytes: pool_plan.application_gameplay_bytes,
@@ -1830,6 +1831,7 @@ pub(crate) mod tests {
             additional_modules: Vec::new(),
 
             npdm: authenticated_test_metadata(),
+            ticket_key_candidate_used: false,
         };
         let config = AuthenticatedTitleRuntimeConfig {
             guest_memory_budget_bytes: 8 * 1024 * 1024,
@@ -2182,6 +2184,7 @@ pub(crate) mod tests {
             additional_modules: Vec::new(),
 
             npdm: authenticated_test_metadata(),
+            ticket_key_candidate_used: false,
         };
         let config = AuthenticatedTitleRuntimeConfig {
             guest_memory_budget_bytes: 8 * 1024 * 1024,
@@ -2430,6 +2433,7 @@ pub(crate) mod tests {
             additional_modules: Vec::new(),
 
             npdm: authenticated_test_metadata(),
+            ticket_key_candidate_used: false,
         };
         let config = AuthenticatedTitleRuntimeConfig {
             guest_memory_budget_bytes: 8 * 1024 * 1024,
