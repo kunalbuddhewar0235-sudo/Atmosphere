@@ -588,7 +588,7 @@ mod tests {
         assert!(summary.contains("MASTER_HASH_MISMATCH"));
         assert!(summary.contains("code=19"));
         assert!(summary.contains("enc=AesCtr"));
-        assert!(summary.contains("s6-46@c00"));
+        assert!(summary.contains("section=6-46@3072"));
         assert!(summary.contains("offset=none"));
     }
 
