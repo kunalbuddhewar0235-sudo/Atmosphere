@@ -778,14 +778,14 @@ pub fn with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header<R>
 /// Opens a production-Sign1-authenticated NCA filesystem using an
 /// authenticated common-mode ES ticket as its Rights-ID content key.
 ///
-/// The caller-owned key file supplies the PKI root modulus and ticket
-/// common-key/titlekek material. The ticket is validated through the supplied
+/// The caller-owned key file supplies the PKI root modulus, common-key or
+/// titlekek material, and (for personalized tickets) the console-specific
+/// `eticket_rsa_keypair`. The ticket is validated through the supplied
 /// concatenated certificate chain before the NCA header is decrypted. Its
 /// Rights ID is then compared byte-for-byte with the NCA header Rights ID
-/// before any title-key decryption is used for section AES-CTR.
-///
-/// Personalized RSA2048 tickets remain unsupported by the current ticket-key
-/// resolver. The existing explicit `title.keys` API remains available.
+/// before common AES-CBC or personalized RSA-OAEP title-key recovery is used
+/// for section AES-CTR. The explicit user-supplied `title.keys` path remains
+/// available and takes precedence in the title loader.
 pub fn with_authenticated_nca_filesystem_with_ticket<R>(
     entry: &CnmtHashMatchedNcaEntry<'_>,
     prod_keys_contents: &[u8],
