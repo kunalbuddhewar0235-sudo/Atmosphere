@@ -117,25 +117,11 @@ impl<'a> Pfs0Archive<'a> {
             .ok_or(Pfs0Error::MetadataOutOfBounds)?;
         let data_region_size = source_len - data_region_offset;
 
-        let entry_table_len = usize::try_from(entry_table_size)
-            .map_err(|_| Pfs0Error::MetadataOutOfBounds)?;
-        let mut raw_entries = bounded_vec(entry_table_len)
-            .map_err(|_| Pfs0Error::AllocationFailure)?;
-        let mut strings = bounded_vec(string_table_size as usize)
-            .map_err(|_| Pfs0Error::AllocationFailure)?;
-
-        if !raw_entries.is_empty() {
-            source
-                .read_exact_at(HEADER_SIZE, &mut raw_entries, source_len)
-                .map_err(|error| map_read_error(error, Pfs0Error::EntryTableReadFailed))?;
-        }
-        if !strings.is_empty() {
-            source
-                .read_exact_at(string_table_offset, &mut strings, source_len)
-                .map_err(|error| map_read_error(error, Pfs0Error::StringTableReadFailed))?;
-        }
-
         let count = entry_count as usize;
+
+        // Admit the complete parser workspace before allocating any raw tables,
+        // retained entry metadata, duplicate-name keys or range-validation data.
+        // The reservation follows the archive for its full lifetime.
         let memory_reservation = match memory_pools {
             Some(pools) => {
                 let count_bytes = u64::from(entry_count);
@@ -172,6 +158,24 @@ impl<'a> Pfs0Archive<'a> {
             }
             None => None,
         };
+
+        let entry_table_len = usize::try_from(entry_table_size)
+            .map_err(|_| Pfs0Error::MetadataOutOfBounds)?;
+        let mut raw_entries = bounded_vec(entry_table_len)
+            .map_err(|_| Pfs0Error::AllocationFailure)?;
+        let mut strings = bounded_vec(string_table_size as usize)
+            .map_err(|_| Pfs0Error::AllocationFailure)?;
+
+        if !raw_entries.is_empty() {
+            source
+                .read_exact_at(HEADER_SIZE, &mut raw_entries, source_len)
+                .map_err(|error| map_read_error(error, Pfs0Error::EntryTableReadFailed))?;
+        }
+        if !strings.is_empty() {
+            source
+                .read_exact_at(string_table_offset, &mut strings, source_len)
+                .map_err(|error| map_read_error(error, Pfs0Error::StringTableReadFailed))?;
+        }
         let mut entries = Vec::new();
         entries.try_reserve_exact(count).map_err(|_| Pfs0Error::AllocationFailure)?;
         let mut names = HashSet::new();
