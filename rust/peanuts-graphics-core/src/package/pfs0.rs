@@ -569,7 +569,7 @@ mod tests {
             archive.extend_from_slice(&name_offset.to_le_bytes());
             archive.extend_from_slice(&0u32.to_le_bytes());
         }
-        archive.extend_from_slice(b"abc\\0");
+        archive.extend_from_slice(&[b'a', b'b', b'c', 0]);
         assert_eq!(
             Pfs0Archive::parse(&SliceSource::new(&archive)).err(),
             Some(Pfs0Error::NameStorageLimitExceeded),
