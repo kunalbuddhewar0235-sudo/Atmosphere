@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn rejects_patch_title_id_that_does_not_match_application_patch_id() {
         let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 5, 0, 0x0100_1234_0000_0800, &[]);
-        let wrong_patch = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_1800, 7, 0x0100_1234_0000_0000, 0, 0, &[]);
+        let wrong_patch = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_1800, 7, 0x0100_1234_0000_0000, 0, &[]);
         assert_eq!(
             resolve_verified_title_content(&base, &[wrong_patch]).err(),
             Some(TitleContentResolveError::PatchTitleIdMismatch {
@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn rejects_duplicate_patch_versions_instead_of_choosing_arbitrarily() {
         let base = verified_cnmt(APPLICATION_CONTENT_META_TYPE, 0x0100_1234_0000_0000, 5, 0, 0x0100_1234_0000_0800, &[]);
-        let first = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 7, 0x0100_1234_0000_0000, 0, 4, &[]);
+        let first = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 7, 0x0100_1234_0000_0000, 0, &[]);
         let second = verified_cnmt(PATCH_CONTENT_META_TYPE, 0x0100_1234_0000_0800, 7, 0x0100_1234_0000_0000, 0, 4, &[]);
         assert_eq!(
             resolve_verified_title_content(&base, &[first, second]).err(),
