@@ -2064,7 +2064,9 @@ mod tests {
 
     #[test]
     fn creation_reservation_prevents_parallel_large_address_space_allocations() {
-        let _guard = SESSION_REGISTRY_TEST_LOCK.lock().unwrap();
+        let _guard = SESSION_REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let first = SessionCreationReservation::try_acquire().unwrap();
         assert_eq!(
             SessionCreationReservation::try_acquire().err(),
@@ -2076,7 +2078,9 @@ mod tests {
 
     #[test]
     fn active_title_registry_snapshot_reads_real_pooled_runtime_and_clears_on_release() {
-        let _guard = SESSION_REGISTRY_TEST_LOCK.lock().unwrap();
+        let _guard = SESSION_REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(registry().lock().unwrap().is_empty());
 
         let runtime = crate::authenticated_title_runtime::tests::
@@ -2307,6 +2311,9 @@ mod tests {
 
     #[test]
     fn rejects_guest_memory_budget_above_device_limit() {
+        let _guard = SESSION_REGISTRY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let (path, fd) = create_temporary_file(b"not a package");
         let keys = [b'k'];
         let mut report = PeanutsTitleSessionCreateReport::default();
