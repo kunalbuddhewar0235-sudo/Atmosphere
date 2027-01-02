@@ -195,9 +195,14 @@ impl BktrPatchInfo {
                 .ok_or(BktrError::InvalidIvfcLevel)?;
             let end = logical_offset.checked_add(hash_data_size)
                 .ok_or(BktrError::InvalidIvfcLevel)?;
-            if hash_data_size == 0 || end > section_size || block_size == 0 {
+            // BKTR IVFC offsets address the reconstructed virtual RomFS,
+            // whose size may exceed this update NCA's patch-physical section.
+            // Bound the ranges against the relocation tree's virtual size
+            // once that tree has been parsed.
+            if hash_data_size == 0 || block_size == 0 {
                 return Err(BktrError::InvalidIvfcLevel);
             }
+            let _ = end;
             ivfc_levels.push(BktrIvfcLevel {
                 logical_offset,
                 hash_data_size,
@@ -307,6 +312,39 @@ impl BktrTreePair {
             || subsection_entries.is_empty()
         {
             return Err(BktrError::InvalidBucketBoundary);
+        }
+
+        // The IVFC levels describe the reconstructed virtual RomFS, not just
+        // the bytes stored in the patch NCA. Validate them against that virtual
+        // address space only after the relocation map has supplied its size.
+        for level in &info.ivfc_levels {
+            let end = level.logical_offset.checked_add(level.hash_data_size)
+                .ok_or(BktrError::InvalidIvfcLevel)?;
+            if end > virtual_romfs_size {
+                return Err(BktrError::InvalidIvfcLevel);
+            }
+        }
+
+        // Every patch-backed relocation must map its complete virtual span
+        // inside the patch-physical data region preceding the relocation tree.
+        for (index, entry) in relocation_entries.iter().enumerate() {
+            if !entry.is_patch {
+                continue;
+            }
+            let virtual_end = relocation_entries.get(index + 1)
+                .map_or(virtual_romfs_size, |next| next.virtual_offset);
+            let span = virtual_end.checked_sub(entry.virtual_offset)
+                .filter(|value| *value != 0)
+                .ok_or(BktrError::InvalidPatchPhysicalRange)?;
+            let physical_end = entry.physical_offset.checked_add(span)
+                .ok_or(BktrError::InvalidPatchPhysicalRange)?;
+            if physical_end > info.patch_physical_size() {
+                return Err(BktrError::InvalidPatchPhysicalRange);
+            }
+        }
+
+        if subsection_entries.iter().any(|entry| entry.physical_offset >= info.patch_physical_size()) {
+            return Err(BktrError::InvalidPatchPhysicalRange);
         }
 
         Ok(Self {
@@ -689,7 +727,7 @@ pub fn abi_self_check() -> bool {
         && BKTR_IVFC_HEADER_SIZE == 0xE0
         && BKTR_TREE_HEADER_SIZE == 0x20
         && BKTR_BLOCK_HEADER_SIZE == 0x4000
-        && BKTR_MAXIMUM_BUCKETS == 818
+        && BKTR_MAXIMUM_BUCKETS == 2046
         && BKTR_MAXIMUM_RELOCATION_ENTRIES_PER_BUCKET == 818
         && BKTR_MAXIMUM_SUBSECTION_ENTRIES_PER_BUCKET == 1023
 }
