@@ -469,22 +469,24 @@ mod device_memory_policy_tests {
         let diagnostic = guest_gpu_budget_diagnostic_from_sample(sample);
         assert_eq!(diagnostic.total_memory_bytes, 8 * 1024 * 1024 * 1024);
         assert_eq!(diagnostic.available_memory_bytes, 7_000_000 * 1024);
-        assert_eq!(diagnostic.host_reserve_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(diagnostic.host_reserve_bytes, MINIMUM_HOST_HEADROOM_BYTES);
         assert_eq!(diagnostic.requested_budget_bytes, 1024 * 1024 * 1024);
         assert!(diagnostic.detail.contains("requested GPU=1024 MiB"));
         assert!(!diagnostic.manager_ready, "budget calculation does not itself initialize Vulkan");
     }
 
     #[test]
-    fn insufficient_headroom_diagnostic_explains_why_gpu_backing_was_disabled() {
+    fn insufficient_headroom_diagnostic_reports_the_actual_minimum_shortfall() {
         let sample = guest_memory_sample_from_meminfo(
-            "MemTotal: 8388608 kB\nMemAvailable: 1500000 kB\n",
+            "MemTotal: 8388608 kB\nMemAvailable: 900000 kB\n",
         ).unwrap();
         let diagnostic = guest_gpu_budget_diagnostic_from_sample(sample);
         assert_eq!(diagnostic.requested_budget_bytes, 0);
-        assert!(diagnostic.detail.contains("available host memory is below"));
-        assert!(diagnostic.detail.contains("available=1464 MiB"));
-        assert!(diagnostic.detail.contains("reserve=2048 MiB"));
+        assert!(diagnostic.detail.contains("remaining host headroom cannot satisfy"));
+        assert!(diagnostic.detail.contains("available=878 MiB"));
+        assert!(diagnostic.detail.contains("reserve=768 MiB"));
+        assert!(diagnostic.detail.contains("remaining_after_reserve=110 MiB"));
+        assert!(diagnostic.detail.contains("minimum_guest=256 MiB"));
     }
 
     #[test]
@@ -492,7 +494,7 @@ mod device_memory_policy_tests {
         let mib = 1024 * 1024;
         let sample = GuestMemoryBudgetSample {
             total_memory_bytes: 7428 * mib,
-            available_memory_bytes: 2066 * mib,
+            available_memory_bytes: 900 * mib,
             memory_threshold_bytes: 0,
             low_memory: false,
             low_ram_device: false,
@@ -502,12 +504,28 @@ mod device_memory_policy_tests {
         assert!(diagnostic.detail.contains(
             "remaining host headroom cannot satisfy the minimum aggregate guest budget"
         ));
-        assert!(diagnostic.detail.contains("available=2066 MiB"));
-        assert!(diagnostic.detail.contains("reserve=1857 MiB"));
-        assert!(diagnostic.detail.contains("remaining_after_reserve=209 MiB"));
+        assert!(diagnostic.detail.contains("available=900 MiB"));
+        assert!(diagnostic.detail.contains("reserve=768 MiB"));
+        assert!(diagnostic.detail.contains("remaining_after_reserve=132 MiB"));
         assert!(diagnostic.detail.contains("minimum_guest=256 MiB"));
-        assert!(diagnostic.detail.contains("shortfall=47 MiB"));
+        assert!(diagnostic.detail.contains("shortfall=124 MiB"));
         assert!(!diagnostic.detail.contains("below the guest-runtime reserve"));
+    }
+
+    #[test]
+    fn phone_3a_report_headroom_initializes_a_bounded_native_gpu_budget() {
+        let mib = 1024 * 1024;
+        let sample = GuestMemoryBudgetSample {
+            total_memory_bytes: 7428 * mib,
+            available_memory_bytes: 1924 * mib,
+            memory_threshold_bytes: 0,
+            low_memory: false,
+            low_ram_device: false,
+        };
+        let diagnostic = guest_gpu_budget_diagnostic_from_sample(sample);
+        assert_eq!(diagnostic.host_reserve_bytes, 768 * mib);
+        assert_eq!(diagnostic.requested_budget_bytes, 289 * mib);
+        assert!(diagnostic.detail.contains("GPU MEMORY BUDGET READY"));
     }
 
     #[test]
@@ -544,7 +562,7 @@ mod device_memory_policy_tests {
     fn malformed_or_critical_meminfo_disables_new_gpu_backing() {
         assert!(guest_gpu_budget_from_meminfo("MemTotal: invalid kB\n").is_none());
         assert!(guest_gpu_budget_from_meminfo(
-            "MemTotal: 8388608 kB\nMemAvailable: 1800000 kB\n",
+            "MemTotal: 8388608 kB\nMemAvailable: 900000 kB\n",
         ).is_none());
     }
 }
