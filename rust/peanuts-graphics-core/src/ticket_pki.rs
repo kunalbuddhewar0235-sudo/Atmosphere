@@ -304,8 +304,16 @@ impl<'a> ParsedCertificateChain<'a> {
         self.certificates.is_empty()
     }
 
-    fn find_subject(&self, subject: &str) -> Option<usize> {
-        self.certificates.iter().position(|certificate| certificate.subject == subject)
+    /// Resolve the full ES certificate identifier, which is the certificate's
+    /// issuer name, a hyphen, and its local subject name. Ticket issuers and
+    /// child-certificate issuers refer to this joined identity, not to the
+    /// subject field by itself.
+    fn find_identity(&self, identity: &str) -> Option<usize> {
+        self.certificates.iter().position(|certificate| {
+            identity.strip_prefix(certificate.issuer)
+                .and_then(|suffix| suffix.strip_prefix('-'))
+                == Some(certificate.subject)
+        })
     }
 }
 
@@ -403,7 +411,9 @@ pub fn parse_certificate_chain(bytes: &[u8]) -> Result<ParsedCertificateChain<'_
             return Err(TicketPkiError::InvalidRsaModulus);
         }
 
-        if certificates.iter().any(|existing: &ParsedEsCertificate<'_>| existing.subject == subject) {
+        if certificates.iter().any(|existing: &ParsedEsCertificate<'_>| {
+            existing.issuer == issuer && existing.subject == subject
+        }) {
             return Err(TicketPkiError::DuplicateCertificateSubject);
         }
 
@@ -509,7 +519,7 @@ fn verify_certificate_path(
             return Ok(());
         }
 
-        let issuer_index = chain.find_subject(certificate.issuer)
+        let issuer_index = chain.find_identity(certificate.issuer)
             .ok_or(TicketPkiError::CertificateIssuerNotFound)?;
         if visited[issuer_index] {
             return Err(TicketPkiError::CertificateChainCycle);
@@ -527,12 +537,9 @@ fn ticket_signer_subject_matches_title_key_type(
     title_key_type: crate::ticket::TicketTitleKeyType,
 ) -> bool {
     match title_key_type {
-        crate::ticket::TicketTitleKeyType::Aes128Cbc => {
-            subject.ends_with("-XS00000020")
-        }
+        crate::ticket::TicketTitleKeyType::Aes128Cbc => subject == "XS00000020",
         crate::ticket::TicketTitleKeyType::Rsa2048 => {
-            subject.ends_with("-XS00000021")
-                || subject.ends_with("-XS00000024")
+            subject == "XS00000021" || subject == "XS00000024"
         }
     }
 }
@@ -596,7 +603,7 @@ pub fn authenticate_ticket<'a>(
         return Err(TicketPkiError::TicketSignerTypeMismatch);
     }
 
-    let leaf_index = chain.find_subject(issuer)
+    let leaf_index = chain.find_identity(issuer)
         .ok_or(TicketPkiError::TicketIssuerNotFound)?;
     let leaf = &chain.certificates[leaf_index];
     if !ticket_signer_subject_matches_title_key_type(
@@ -644,13 +651,16 @@ mod tests {
             .collect()
     }
 
+    const RETAIL_CA_CERTIFICATE_HEX: &str = "00010003704138efbbbda16a987dd901326d1c9459484c88a2861b91a312587ae70ef6237ec50e1032dc39dde89a96a8e859d76a98a6e7e36a0cfe352ca893058234ff833fcb3b03811e9f0dc0d9a52f8045b4b2f9411b67a51c44b5ef8ce77bd6d56ba75734a1856de6d4bed6d3a242c7c8791b3422375e5c779abf072f7695efa0f75bcb83789fc30e3fe4cc8392207840638949c7f688565f649b74d63d8d58ffadda571e9554426b1318fc468983d4c8a5628b06b6fc5d507c13e7a18ac1511eb6d62ea5448f83501447a9afb3ecc2903c9dd52f922ac9acdbef58c6021848d96e208732d3d1d9d9ea440d91621c7a99db8843c59c1f2e2c7d9b577d512c166d6f7e1aad4a774a37447e78fe2021e14a95d112a068ada019f463c7a55685aabb6888b9246483d18b9c806f474918331782344a4b8531334b26303263d9d2eb4f4bb99602b352f6ae4046c69a5e7e8e4a18ef9bc0a2ded61310417012fd824cc116cfb7c4c1f7ec7177a17446cbde96f3edd88fcd052f0b888a45fdaf2b631354f40d16e5fa9c2c4eda98e798d15e6046dc5363f3096b2c607a9d8dd55b1502a6ac7d3cc8d8c575998e7d796910c804c495235057e91ecd2637c9c1845151ac6b9a0490ae3ec6f47740a0db0ba36d075956cee7354ea3e9a4f2720b26550c7d394324bc0cb7e9317d8a8661f42191ff10b08256ce3fd25b745e5194906b4d61cb4c2e000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000526f6f7400000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001434130303030303030330000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007be8ef6cb279c9e2eee121c6eaf44ff639f88f078b4b77ed9f9560b0358281b50e55ab721115a177703c7a30fe3ae9ef1c60bc1d974676b23a68cc04b198525bc968f11de2db50e4d9e7f071e562dae2092233e9d363f61dd7c19ff3a4a91e8f6553d471dd7b84b9f1b8ce7335f0f5540563a1eab83963e09be901011f99546361287020e9cc0dab487f140d6626a1836d27111f2068de4772149151cf69c61ba60ef9d949a0f71f5499f2d39ad28c7005348293c431ffbd33f6bca60dc7195ea2bcc56d200baf6d06d09c41db8de9c720154ca4832b69c08c69cd3b073a0063602f462d338061a5ea6c915cd5623579c3eb64ce44ef586d14baaa8834019b3eebeed3790001000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+    const RETAIL_XS_CERTIFICATE_HEX: &str = "00010004969fe8288da6b9dd52c7bd63642a4a9ae5f053eccb93613fda37992087bd9199da5e6797618d77098133fd5b05cd8288139e2e975cd2608003878cdaf020f51a0e5b7692780845561b31c61808e8a47c3462224d94f736e9a14e56acbf71b7f11bbdee38ddb846d6bd8f0ab4e4948c5434eaf9bf26529b7eb83671d3ce60a6d7a850dbe6801ec52a7b7a3e5a27bc675ba3c53377cfc372ebce02062f59f37003aa23ae35d4880e0e4b69f982fb1bac806c2f75ba29587f2815fd7783998c354d52b19e3fad9fbef444c48579288db0978116afc82ce54dacb9ed7e1bfd50938f22f85eecf3a4f426ae5feb15b72f022fb36ecce9314dad131429bfc9675f58ee000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000526f6f742d4341303030303030303300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000015853303030303030323000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000d21d3ce67c1069da049d5e5310e76b907e18eec80b337c4723e339573f4c664907db2f0832d03df5ea5f160a4af24100d71afac2e3ae75afa1228012a9a21616597df71eafcb65941470d1b40f5ef83a597e179fcb5b57c2ee17da3bc3769864cb47856767229d67328141fc9ab1df149e0c5c15aeb80bc58fc71be18966642d68308b506934b8ef779f78e4ddf30a0dcf93fcafbfa131a8839fd641949f47ee25ceecf814d55b0be6e5677c1effec6f29871ef29aa3ed9197b0d83852e050908031ef1abbb5afc8b3dd937a076ff6761ab362405c3f7d86a3b17a6170a659c16008950f7f5e06a5de3e5998895efa7deea060be9575668f78ab1907b3ba1b7d0001000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
+
     fn root_key_file() -> Vec<u8> {
         format!("; user-provided public root only\npki_root_sign_key_modulus = {}\n", ROOT_MODULUS_HEX).into_bytes()
     }
 
     fn ticket_body() -> [u8; crate::ticket::TICKET_SIGNED_DATA_SIZE] {
         let mut body = [0u8; crate::ticket::TICKET_SIGNED_DATA_SIZE];
-        body[..26].copy_from_slice(b"Root-CA00000003-XS00000020");
+        body[..15].copy_from_slice(b"Root-XS00000020");
         body[0x40..0x140].fill(0xa5);
         body[0x140] = 2;
         body[0x141] = 0;
@@ -677,8 +687,8 @@ mod tests {
         let mut body = vec![0u8; CERTIFICATE_RSA2048_BODY_SIZE];
         body[CERTIFICATE_ISSUER_OFFSET..CERTIFICATE_ISSUER_OFFSET + 4].copy_from_slice(b"Root");
         body[CERTIFICATE_KEY_TYPE_OFFSET..CERTIFICATE_KEY_TYPE_OFFSET + 4].copy_from_slice(&RSA2048_KEY_TYPE.to_be_bytes());
-        body[CERTIFICATE_SUBJECT_OFFSET..CERTIFICATE_SUBJECT_OFFSET + 26]
-            .copy_from_slice(b"Root-CA00000003-XS00000020");
+        body[CERTIFICATE_SUBJECT_OFFSET..CERTIFICATE_SUBJECT_OFFSET + 11]
+            .copy_from_slice(b"XS00000020");
         body[CERTIFICATE_ID_OFFSET..CERTIFICATE_ID_OFFSET + 4].copy_from_slice(&1u32.to_be_bytes());
         let modulus = decode_hex(LEAF_MODULUS_HEX);
         assert_eq!(modulus.len(), CERTIFICATE_RSA2048_MODULUS_SIZE);
@@ -702,7 +712,7 @@ mod tests {
         let chain = parse_certificate_chain(&bytes).unwrap();
         assert_eq!(chain.len(), 1);
         assert_eq!(chain.certificates()[0].issuer(), "Root");
-        assert_eq!(chain.certificates()[0].subject(), "Root-CA00000003-XS00000020");
+        assert_eq!(chain.certificates()[0].subject(), "XS00000020");
         assert_eq!(chain.certificates()[0].certificate_id(), 1);
         assert_eq!(chain.certificates()[0].public_key_type(), CertificatePublicKeyType::Rsa2048);
         assert_eq!(chain.certificates()[0].exponent(), &RSA_PUBLIC_EXPONENT);
@@ -713,6 +723,35 @@ mod tests {
             parse_certificate_chain(&duplicate).err(),
             Some(TicketPkiError::DuplicateCertificateSubject)
         );
+    }
+
+    #[test]
+    fn resolves_and_verifies_the_real_retail_ca_to_ticket_signer_chain() {
+        let mut bytes = decode_hex(RETAIL_CA_CERTIFICATE_HEX);
+        bytes.extend_from_slice(&decode_hex(RETAIL_XS_CERTIFICATE_HEX));
+
+        let chain = parse_certificate_chain(&bytes).unwrap();
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain.certificates()[0].issuer(), "Root");
+        assert_eq!(chain.certificates()[0].subject(), "CA00000003");
+        assert_eq!(chain.certificates()[1].issuer(), "Root-CA00000003");
+        assert_eq!(chain.certificates()[1].subject(), "XS00000020");
+
+        // Nintendo's issuer string is the joined certificate identity.
+        let ca = chain.find_identity("Root-CA00000003").unwrap();
+        let signer = chain.find_identity("Root-CA00000003-XS00000020").unwrap();
+        assert_eq!(ca, 0);
+        assert_eq!(signer, 1);
+        assert!(ticket_signer_subject_matches_title_key_type(
+            chain.certificates()[signer].subject(),
+            crate::ticket::TicketTitleKeyType::Aes128Cbc,
+        ));
+
+        // Validate both real production certificate signatures up to the
+        // pinned retail ES Root public key. No caller-provided private material
+        // or synthetic test root participates in this test.
+        let root = resolve_pki_root_modulus(b"").unwrap();
+        verify_certificate_path(signer, &chain, &root).unwrap();
     }
 
     #[test]
