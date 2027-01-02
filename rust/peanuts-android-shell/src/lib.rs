@@ -2150,6 +2150,9 @@ pub fn android_main(app: AndroidApp) {
     let memory_policy_interval = Duration::from_secs(5);
     let mut last_diagnostic_environment_update: Option<Instant> = None;
     let diagnostic_environment_interval = Duration::from_secs(1);
+    // The GPU manager watermark advances only after the associated Vulkan
+    // fence is confirmed and the guest submission is retired.
+    let mut last_reported_completed_gpu_submission_serial: Option<u64> = None;
 
     while !destroy_requested {
         let event_wait = frame_pacer.wait_duration(
@@ -2160,6 +2163,7 @@ pub fn android_main(app: AndroidApp) {
             match event {
                 PollEvent::Main(MainEvent::InitWindow { .. }) => {
                     shutdown_active_window(&mut active_vulkan_window);
+                    last_reported_completed_gpu_submission_serial = None;
                     diagnostic_ui.reset_gpu_memory_probe();
                     native_window_available = app.native_window().is_some();
                     if let Some(window) = app.native_window() {
@@ -2574,10 +2578,30 @@ pub fn android_main(app: AndroidApp) {
             environment_now.saturating_duration_since(last) >= diagnostic_environment_interval
         }) {
             if let Some(active) = active_vulkan_window.as_ref() {
-                diagnostic_ui.update_environment(collect_diagnostic_environment(
+                let environment = collect_diagnostic_environment(
                     &active._gpu,
                     &active.gpu_memory_diagnostic,
-                ));
+                );
+                if let Some(manager) = active._gpu.tegra_gpu_memory_manager() {
+                    let stats = manager.stats();
+                    let previous = last_reported_completed_gpu_submission_serial
+                        .replace(stats.completed_submission_serial)
+                        .unwrap_or(0);
+                    if stats.completed_submission_serial > previous {
+                        let message = format!(
+                            "GUEST VULKAN DRAW FENCE COMPLETED: serial={}; prepared_submissions={}; tracked_resource_refs={}",
+                            stats.completed_submission_serial,
+                            stats.prepared_submission_count,
+                            stats.submitted_resource_references,
+                        );
+                        diagnostic_ui.push_log(DiagnosticLogLevel::Info, &message);
+                    }
+                } else {
+                    last_reported_completed_gpu_submission_serial = None;
+                }
+                diagnostic_ui.update_environment(environment);
+            } else {
+                last_reported_completed_gpu_submission_serial = None;
             }
             last_diagnostic_environment_update = Some(environment_now);
         }
