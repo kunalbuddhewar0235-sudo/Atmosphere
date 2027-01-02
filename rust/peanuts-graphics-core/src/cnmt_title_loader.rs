@@ -600,14 +600,11 @@ mod tests {
             CNMT_ENTRY_NAME,
             &pools,
         );
-        // The first pool-aware allocation is the inner PFS0 parser workspace.
-        // Its exhaustion is wrapped as Pfs0(MemoryPool(...)); if that stage
-        // fits, the CNMT input/retained-record reservations report directly.
+        // PFS0 parser and CNMT allocation failures share the dedicated
+        // memory-pool error class at this loader boundary.
         assert!(matches!(
             load_result,
-            Err(VerifiedCnmtLoadError::Pfs0(Pfs0Error::MemoryPool(
-                GuestMemoryPoolError::PoolExhausted,
-            ))) | Err(VerifiedCnmtLoadError::MemoryPool(
+            Err(VerifiedCnmtLoadError::MemoryPool(
                 GuestMemoryPoolError::PoolExhausted,
             )),
         ));
