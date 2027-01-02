@@ -124,7 +124,8 @@ impl<'a> NcaCtrSectionSource<'a> {
         let fs_info = main_header.file_systems
             .get(file_system_index)
             .ok_or(NcaCtrReaderError::InvalidSectionRange)?;
-        if fs_info.start_sector == 0 || fs_info.end_sector <= fs_info.start_sector {
+        if u64::from(fs_info.start_sector) * 0x200 < crate::nca_crypto::NCA_HEADER_REGION_SIZE as u64
+            || fs_info.end_sector <= fs_info.start_sector {
             return Err(NcaCtrReaderError::InvalidSectionRange);
         }
 
