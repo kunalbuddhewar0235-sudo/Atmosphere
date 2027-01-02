@@ -390,7 +390,9 @@ fn verify_nca_section_and_open_pfs0_inner<'a>(
 
     let start_sector = u64::from(fs_info.start_sector);
     let end_sector = u64::from(fs_info.end_sector);
-    if start_sector == 0 || end_sector <= start_sector {
+    if start_sector.checked_mul(NCA_SECTOR_SIZE)
+        .is_none_or(|offset| offset < crate::nca_crypto::NCA_HEADER_REGION_SIZE as u64)
+        || end_sector <= start_sector {
         return Err(NcaFsHeaderError::SectionRangeInvalid);
     }
     let expected_section_size = (end_sector - start_sector)
