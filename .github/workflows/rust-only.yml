@@ -2,18 +2,15 @@ name: Rust 1.101.0 — Rust-only validation
 
 on:
   pull_request:
-  push:
-    branches:
-      - android/title-session-launcher-ci
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# Push and PR events for one source branch share a group, so a new commit
-# supersedes both event variants instead of leaving duplicate test matrices running.
+# Pull-request synchronization is the canonical automatic check. Manual
+# workflow dispatches use a separate group so they cannot cancel PR validation.
 concurrency:
-  group: rust-only-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  group: rust-only-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
