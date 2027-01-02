@@ -1637,6 +1637,12 @@ impl AuthenticatedTitleRuntime {
         self.loaded_program.npdm.program_id()
     }
 
+    /// True only when an out-of-range ticket signature led to an untrusted key
+    /// candidate whose NCA Sign1, Rights ID, and section HTree checks passed.
+    pub fn ticket_key_candidate_used(&self) -> bool {
+        self.loaded_program.ticket_key_candidate_used
+    }
+
     pub fn entry_point(&self) -> u64 {
         self.loaded_program.module.text_address
     }
