@@ -25,6 +25,13 @@ pub enum GuestPoolCpuAccess {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GuestPoolCompressionSupport {
+    Ordinary,
+    Compressible,
+    Virtual,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GuestSurfaceFormat {
     /// Ordinary color surface; bytes per pixel are 4, 8, or 16 for the
     /// Tegra hardware color compression kinds modelled here.
@@ -67,6 +74,11 @@ pub struct GuestSurfaceRequest {
     pub format: GuestSurfaceFormat,
     pub tiling: GuestTextureTiling,
     pub pool_cpu_access: GuestPoolCpuAccess,
+    /// NVN rejects COMPRESSIBLE textures on pools that are neither
+    /// COMPRESSIBLE nor VIRTUAL, independently of CPU mapping visibility.
+    pub pool_compression_support: GuestPoolCompressionSupport,
+    /// Guest NVN device state; a request flag alone does not enable Tegra kinds.
+    pub device_compression_enabled: bool,
     pub texture_flags: u32,
     /// Uncompressed guest payload size before Tegra big-page tail padding.
     pub uncompressed_storage_bytes: u64,
@@ -94,6 +106,7 @@ pub enum SurfaceLayoutError {
     InvalidFormat,
     ArithmeticOverflow,
     InvalidStorageSize,
+    CompressibleTextureRequiresEligiblePool,
 }
 
 fn align_up(value: u64, alignment: u64) -> Result<u64, SurfaceLayoutError> {
@@ -177,11 +190,25 @@ pub fn plan_guest_surface(
 
     let compression_requested =
         request.texture_flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE != 0;
-    let kind = compression_kind(request.format)?;
+    if compression_requested
+        && request.pool_compression_support == GuestPoolCompressionSupport::Ordinary
+    {
+        return Err(SurfaceLayoutError::CompressibleTextureRequiresEligiblePool);
+    }
+    let candidate_kind = compression_kind(request.format)?;
     let hardware_compression_eligible = compression_requested
+        && request.device_compression_enabled
         && request.tiling == GuestTextureTiling::BlockLinear
         && request.pool_cpu_access == GuestPoolCpuAccess::CpuNoAccess
-        && kind != TegraCompressionKind::Generic16Bx2;
+        && request.pool_compression_support != GuestPoolCompressionSupport::Ordinary
+        && candidate_kind != TegraCompressionKind::Generic16Bx2;
+    // GetStorageClass reports the generic kind whenever the NVN compression
+    // conditions are not met (including a CPU-writable pool or disabled device).
+    let selected_kind = if hardware_compression_eligible {
+        candidate_kind
+    } else {
+        TegraCompressionKind::Generic16Bx2
+    };
 
     let storage_alignment_bytes = if hardware_compression_eligible {
         TEGRA_BIG_PAGE_BYTES
@@ -204,7 +231,7 @@ pub fn plan_guest_surface(
     Ok(GuestSurfaceLayout {
         compression_requested,
         hardware_compression_eligible,
-        compression_kind: kind,
+        compression_kind: selected_kind,
         storage_alignment_bytes,
         uncompressed_storage_bytes: request.uncompressed_storage_bytes,
         allocated_storage_bytes,
@@ -320,6 +347,8 @@ mod tests {
             format: GuestSurfaceFormat::Color { bytes_per_pixel: 4 },
             tiling: GuestTextureTiling::BlockLinear,
             pool_cpu_access: cpu_access,
+            pool_compression_support: GuestPoolCompressionSupport::Compressible,
+            device_compression_enabled: true,
             texture_flags: NVN_TEXTURE_FLAGS_COMPRESSIBLE,
             uncompressed_storage_bytes: 0x258000,
             layer_stride_bytes: 0x258000,
@@ -341,7 +370,33 @@ mod tests {
         let plan = plan_guest_surface(color_request(GuestPoolCpuAccess::CpuAccessible)).expect("test setup must succeed");
         assert!(plan.compression_requested);
         assert!(!plan.hardware_compression_eligible);
+        assert_eq!(plan.compression_kind, TegraCompressionKind::Generic16Bx2);
         assert_eq!(plan.allocated_storage_bytes, 0x258000);
+        assert_eq!(plan.storage_alignment_bytes, HORIZON_TEXTURE_DEFAULT_ALIGNMENT_BYTES);
+    }
+
+    #[test]
+    fn compressible_texture_requires_compressible_or_virtual_memory_pool() {
+        let mut request = color_request(GuestPoolCpuAccess::CpuNoAccess);
+        request.pool_compression_support = GuestPoolCompressionSupport::Ordinary;
+        assert_eq!(
+            plan_guest_surface(request),
+            Err(SurfaceLayoutError::CompressibleTextureRequiresEligiblePool),
+        );
+
+        request.pool_compression_support = GuestPoolCompressionSupport::Virtual;
+        let virtual_pool_plan = plan_guest_surface(request).expect("virtual pool supports compression");
+        assert!(virtual_pool_plan.hardware_compression_eligible);
+    }
+
+    #[test]
+    fn disabled_device_compression_selects_the_generic_pte_kind() {
+        let mut request = color_request(GuestPoolCpuAccess::CpuNoAccess);
+        request.device_compression_enabled = false;
+        let plan = plan_guest_surface(request).expect("generic fallback should remain valid");
+        assert!(plan.compression_requested);
+        assert!(!plan.hardware_compression_eligible);
+        assert_eq!(plan.compression_kind, TegraCompressionKind::Generic16Bx2);
         assert_eq!(plan.storage_alignment_bytes, HORIZON_TEXTURE_DEFAULT_ALIGNMENT_BYTES);
     }
 
