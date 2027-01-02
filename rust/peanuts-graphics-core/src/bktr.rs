@@ -193,16 +193,15 @@ impl BktrPatchInfo {
             let block_size_log2 = read_u32(ivfc, offset + 0x10);
             let block_size = 1u64.checked_shl(block_size_log2)
                 .ok_or(BktrError::InvalidIvfcLevel)?;
-            let end = logical_offset.checked_add(hash_data_size)
-                .ok_or(BktrError::InvalidIvfcLevel)?;
             // BKTR IVFC offsets address the reconstructed virtual RomFS,
             // whose size may exceed this update NCA's patch-physical section.
             // Bound the ranges against the relocation tree's virtual size
             // once that tree has been parsed.
+            logical_offset.checked_add(hash_data_size)
+                .ok_or(BktrError::InvalidIvfcLevel)?;
             if hash_data_size == 0 || block_size == 0 {
                 return Err(BktrError::InvalidIvfcLevel);
             }
-            let _ = end;
             ivfc_levels.push(BktrIvfcLevel {
                 logical_offset,
                 hash_data_size,
@@ -280,9 +279,14 @@ impl BktrTreePair {
             .checked_mul((core::mem::size_of::<BktrRelocationBucket>()
                 + core::mem::size_of::<BktrSubsectionBucket>()) as u64)
             .ok_or(BktrError::AllocationFailure)?;
+        // Each parser builds one temporary u64 bucket-offset vector before
+        // flattening bucket entries. Include both vectors in the System lease.
+        let offset_vectors_size = (BKTR_MAXIMUM_BUCKETS as u64)
+            .checked_mul(2 * core::mem::size_of::<u64>() as u64)
+            .ok_or(BktrError::AllocationFailure)?;
         let reserve_bytes = relocation_size.checked_add(subsection_size)
             .and_then(|value| value.checked_add(bucket_size))
-            .and_then(|value| value.checked_add(512))
+            .and_then(|value| value.checked_add(offset_vectors_size))
             .ok_or(BktrError::AllocationFailure)?;
         let reservation = memory_pools.reserve_system_temporary(reserve_bytes)
             .map_err(BktrError::MemoryPool)?;
@@ -480,6 +484,9 @@ fn parse_relocation_tree(
             if entry_index == 0 && virtual_offset != start {
                 return Err(BktrError::FirstEntryNotAtBucketStart);
             }
+            if entries.len() >= expected_entries {
+                return Err(BktrError::InvalidEntryCount);
+            }
             entries.push(BktrRelocationEntry {
                 virtual_offset,
                 physical_offset,
@@ -558,6 +565,9 @@ fn parse_subsection_tree(
             }
             if entry_index == 0 && physical_offset != start {
                 return Err(BktrError::FirstEntryNotAtBucketStart);
+            }
+            if entries.len() >= expected_entries {
+                return Err(BktrError::InvalidEntryCount);
             }
             entries.push(BktrSubsectionEntry {
                 physical_offset,
@@ -717,7 +727,13 @@ impl ReadAt for BktrVirtualRomFsSource<'_> {
     }
     fn is_stable(&self) -> bool { self.sources_are_stable() }
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<(), SourceReadError> {
-        self.read_virtual_range(offset, output)
+        let result = self.read_virtual_range(offset, output);
+        if result.is_err() {
+            // Do not leave a partially composed plaintext range in a caller's
+            // buffer when a later relocation/subsection read fails.
+            output.fill(0);
+        }
+        result
     }
 }
 
@@ -758,7 +774,7 @@ mod tests {
         put_u32(&mut header, BKTR_IVFC_HEADER_OFFSET + 8, 32);
         put_u32(&mut header, BKTR_IVFC_HEADER_OFFSET + 0x0c, 1);
         put_u64(&mut header, BKTR_IVFC_HEADER_OFFSET + 0x10, 0);
-        put_u64(&mut header, BKTR_IVFC_HEADER_OFFSET + 0x18, 0x100);
+        put_u64(&mut header, BKTR_IVFC_HEADER_OFFSET + 0x18, 8);
         put_u32(&mut header, BKTR_IVFC_HEADER_OFFSET + 0x20, 8);
         tree_header(&mut header, BKTR_PATCH_INFO_OFFSET, relocation_offset, tree_size);
         tree_header(&mut header, BKTR_PATCH_INFO_OFFSET + BKTR_TREE_HEADER_SIZE, subsection_offset, tree_size);
