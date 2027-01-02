@@ -37,7 +37,10 @@ pub enum VerifiedCnmtLoadError {
 
 /// CNMT data exposed only after both the containing NCA section and the
 /// CNMT trailing SHA-256 digest have passed their respective integrity gates.
-#[derive(Clone, Debug)]
+/// It is intentionally not `Clone`: cloning the owned record vectors would
+/// duplicate heap use while sharing only one pool reservation. Share it with
+/// `Arc<VerifiedCnmt>` when multiple owners need the same verified metadata.
+#[derive(Debug)]
 pub struct VerifiedCnmt {
     summary: CnmtSummaryFfi,
     content_records: Vec<CnmtContentRecordFfi>,
@@ -564,10 +567,11 @@ mod tests {
         let retained = pools.snapshot().system_core_used_bytes;
         assert!(retained > 0);
 
-        let clone = parsed.clone();
+        let parsed = Arc::new(parsed);
+        let shared_owner = Arc::clone(&parsed);
         drop(parsed);
         assert_eq!(pools.snapshot().system_core_used_bytes, retained);
-        drop(clone);
+        drop(shared_owner);
         assert_eq!(pools.snapshot().system_core_used_bytes, 0);
     }
 
