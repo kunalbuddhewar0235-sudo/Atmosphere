@@ -310,9 +310,14 @@ impl<'a> ParsedCertificateChain<'a> {
     /// subject field by itself.
     fn find_identity(&self, identity: &str) -> Option<usize> {
         self.certificates.iter().position(|certificate| {
-            identity.strip_prefix(certificate.issuer)
-                .and_then(|suffix| suffix.strip_prefix('-'))
-                == Some(certificate.subject)
+            // Standard Switch ES chains keep the local subject and issuer in
+            // separate fields. Also retain compatibility with already-issued
+            // signed records whose subject field contains the fully qualified
+            // identifier; those records still have to pass signature checks.
+            certificate.subject == identity
+                || identity.strip_prefix(certificate.issuer)
+                    .and_then(|suffix| suffix.strip_prefix('-'))
+                    == Some(certificate.subject)
         })
     }
 }
@@ -537,9 +542,14 @@ fn ticket_signer_subject_matches_title_key_type(
     title_key_type: crate::ticket::TicketTitleKeyType,
 ) -> bool {
     match title_key_type {
-        crate::ticket::TicketTitleKeyType::Aes128Cbc => subject == "XS00000020",
+        crate::ticket::TicketTitleKeyType::Aes128Cbc => {
+            subject == "XS00000020" || subject.ends_with("-XS00000020")
+        }
         crate::ticket::TicketTitleKeyType::Rsa2048 => {
-            subject == "XS00000021" || subject == "XS00000024"
+            subject == "XS00000021"
+                || subject == "XS00000024"
+                || subject.ends_with("-XS00000021")
+                || subject.ends_with("-XS00000024")
         }
     }
 }
@@ -660,7 +670,7 @@ mod tests {
 
     fn ticket_body() -> [u8; crate::ticket::TICKET_SIGNED_DATA_SIZE] {
         let mut body = [0u8; crate::ticket::TICKET_SIGNED_DATA_SIZE];
-        body[..15].copy_from_slice(b"Root-XS00000020");
+        body[..26].copy_from_slice(b"Root-CA00000003-XS00000020");
         body[0x40..0x140].fill(0xa5);
         body[0x140] = 2;
         body[0x141] = 0;
@@ -687,8 +697,8 @@ mod tests {
         let mut body = vec![0u8; CERTIFICATE_RSA2048_BODY_SIZE];
         body[CERTIFICATE_ISSUER_OFFSET..CERTIFICATE_ISSUER_OFFSET + 4].copy_from_slice(b"Root");
         body[CERTIFICATE_KEY_TYPE_OFFSET..CERTIFICATE_KEY_TYPE_OFFSET + 4].copy_from_slice(&RSA2048_KEY_TYPE.to_be_bytes());
-        body[CERTIFICATE_SUBJECT_OFFSET..CERTIFICATE_SUBJECT_OFFSET + 10]
-            .copy_from_slice(b"XS00000020");
+        body[CERTIFICATE_SUBJECT_OFFSET..CERTIFICATE_SUBJECT_OFFSET + 26]
+            .copy_from_slice(b"Root-CA00000003-XS00000020");
         body[CERTIFICATE_ID_OFFSET..CERTIFICATE_ID_OFFSET + 4].copy_from_slice(&1u32.to_be_bytes());
         let modulus = decode_hex(LEAF_MODULUS_HEX);
         assert_eq!(modulus.len(), CERTIFICATE_RSA2048_MODULUS_SIZE);
@@ -712,7 +722,7 @@ mod tests {
         let chain = parse_certificate_chain(&bytes).unwrap();
         assert_eq!(chain.len(), 1);
         assert_eq!(chain.certificates()[0].issuer(), "Root");
-        assert_eq!(chain.certificates()[0].subject(), "XS00000020");
+        assert_eq!(chain.certificates()[0].subject(), "Root-CA00000003-XS00000020");
         assert_eq!(chain.certificates()[0].certificate_id(), 1);
         assert_eq!(chain.certificates()[0].public_key_type(), CertificatePublicKeyType::Rsa2048);
         assert_eq!(chain.certificates()[0].exponent(), &RSA_PUBLIC_EXPONENT);
