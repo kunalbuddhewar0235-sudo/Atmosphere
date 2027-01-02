@@ -138,7 +138,9 @@ pub fn load_verified_cnmt_from_nca_pfs0(
     verified_data: &NcaVerifiedDataSource<'_>,
     entry_name: &str,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
-    load_verified_cnmt_from_nca_pfs0_inner(verified_data, entry_name, None)
+    load_verified_cnmt_from_nca_pfs0_inner(
+        verified_data, entry_name, None, CnmtDigestPolicy::RequireMatch,
+    )
 }
 
 pub fn load_verified_cnmt_from_nca_pfs0_with_memory_pools(
@@ -146,19 +148,22 @@ pub fn load_verified_cnmt_from_nca_pfs0_with_memory_pools(
     entry_name: &str,
     memory_pools: &GuestMemoryPools,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
-    load_verified_cnmt_from_nca_pfs0_inner(verified_data, entry_name, Some(memory_pools))
+    load_verified_cnmt_from_nca_pfs0_inner(
+        verified_data, entry_name, Some(memory_pools), CnmtDigestPolicy::RequireMatch,
+    )
 }
 
 fn load_verified_cnmt_from_nca_pfs0_inner(
     verified_data: &NcaVerifiedDataSource<'_>,
     entry_name: &str,
     memory_pools: Option<&GuestMemoryPools>,
+    digest_policy: CnmtDigestPolicy,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     let pfs0 = match memory_pools {
         Some(pools) => Pfs0Archive::parse_with_memory_pools(verified_data, pools),
         None => Pfs0Archive::parse(verified_data),
     }?;
-    load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name, memory_pools)
+    load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name, memory_pools, digest_policy)
 }
 
 /// Discover the unique CNMT file in a section-integrity-verified metadata-NCA
@@ -167,19 +172,47 @@ fn load_verified_cnmt_from_nca_pfs0_inner(
 pub fn load_verified_cnmt_from_nca_pfs0_auto(
     verified_data: &NcaVerifiedDataSource<'_>,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
-    load_verified_cnmt_from_nca_pfs0_auto_inner(verified_data, None)
+    load_verified_cnmt_from_nca_pfs0_auto_inner(
+        verified_data, None, CnmtDigestPolicy::RequireMatch,
+    )
 }
 
 pub fn load_verified_cnmt_from_nca_pfs0_auto_with_memory_pools(
     verified_data: &NcaVerifiedDataSource<'_>,
     memory_pools: &GuestMemoryPools,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
-    load_verified_cnmt_from_nca_pfs0_auto_inner(verified_data, Some(memory_pools))
+    load_verified_cnmt_from_nca_pfs0_auto_inner(
+        verified_data, Some(memory_pools), CnmtDigestPolicy::RequireMatch,
+    )
+}
+
+/// Production metadata-NCA discovery may accept the development digest
+/// inherited by its production CNMT counterpart. These crate-private entry
+/// points are only used inside the production Meta-NCA opener's closure, after
+/// NCA Sign1 and the selected section's Hierarchical-SHA256 tree have passed.
+pub(crate) fn load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca(
+    verified_data: &NcaVerifiedDataSource<'_>,
+) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
+    load_verified_cnmt_from_nca_pfs0_auto_inner(
+        verified_data, None, CnmtDigestPolicy::AllowInheritedDevelopmentDigest,
+    )
+}
+
+pub(crate) fn load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca_with_memory_pools(
+    verified_data: &NcaVerifiedDataSource<'_>,
+    memory_pools: &GuestMemoryPools,
+) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
+    load_verified_cnmt_from_nca_pfs0_auto_inner(
+        verified_data,
+        Some(memory_pools),
+        CnmtDigestPolicy::AllowInheritedDevelopmentDigest,
+    )
 }
 
 fn load_verified_cnmt_from_nca_pfs0_auto_inner(
     verified_data: &NcaVerifiedDataSource<'_>,
     memory_pools: Option<&GuestMemoryPools>,
+    digest_policy: CnmtDigestPolicy,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     let pfs0 = match memory_pools {
         Some(pools) => Pfs0Archive::parse_with_memory_pools(verified_data, pools),
@@ -197,13 +230,14 @@ fn load_verified_cnmt_from_nca_pfs0_auto_inner(
     }
 
     let entry_name = selected.ok_or(VerifiedCnmtLoadError::NoCnmtEntry)?;
-    load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name, memory_pools)
+    load_verified_cnmt_from_pfs0_archive(&pfs0, entry_name, memory_pools, digest_policy)
 }
 
 fn load_verified_cnmt_from_pfs0_archive(
     pfs0: &Pfs0Archive<'_>,
     entry_name: &str,
     memory_pools: Option<&GuestMemoryPools>,
+    digest_policy: CnmtDigestPolicy,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     let entry = pfs0.entry_source(entry_name)?;
 
