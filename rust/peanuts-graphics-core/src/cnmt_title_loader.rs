@@ -17,6 +17,7 @@ use crate::{
         parse_cnmt_extended_header, CnmtExtendedHeaderInputFfi,
         CnmtExtendedMetadataSummaryFfi,
     },
+    nca_filesystem::AuthenticatedProductionMetaNcaData,
     nca_fs_header::NcaVerifiedDataSource,
     package::{
         pfs0::{Pfs0Archive, Pfs0Error},
@@ -232,22 +233,22 @@ pub fn load_verified_cnmt_from_nca_pfs0_auto_with_memory_pools(
 /// points are only used inside the production Meta-NCA opener's closure, after
 /// NCA Sign1 and the selected section's Hierarchical-SHA256 tree have passed.
 pub(crate) fn load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca(
-    verified_data: &NcaVerifiedDataSource<'_>,
+    authenticated_meta: &AuthenticatedProductionMetaNcaData<'_, '_>,
     metadata_nca_entry_name: &str,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     load_verified_cnmt_from_nca_pfs0_auto_inner(
-        verified_data, None, CnmtDigestPolicy::AllowInheritedDevelopmentDigest,
+        authenticated_meta.verified_data(), None, CnmtDigestPolicy::AllowInheritedDevelopmentDigest,
         Some(metadata_nca_entry_name),
     )
 }
 
 pub(crate) fn load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca_with_memory_pools(
-    verified_data: &NcaVerifiedDataSource<'_>,
+    authenticated_meta: &AuthenticatedProductionMetaNcaData<'_, '_>,
     memory_pools: &GuestMemoryPools,
     metadata_nca_entry_name: &str,
 ) -> Result<VerifiedCnmt, VerifiedCnmtLoadError> {
     load_verified_cnmt_from_nca_pfs0_auto_inner(
-        verified_data,
+        authenticated_meta.verified_data(),
         Some(memory_pools),
         CnmtDigestPolicy::AllowInheritedDevelopmentDigest,
         Some(metadata_nca_entry_name),

@@ -430,8 +430,8 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
                 title_keys_contents,
                 filesystem_index,
                 pools,
-                |verified_data, _metadata, _filesystem| {
-                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca_with_memory_pools(verified_data, pools, &entry.name)
+                |authenticated_meta, _metadata, _filesystem| {
+                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca_with_memory_pools(authenticated_meta, pools, &entry.name)
                 },
             ),
             None => with_authenticated_metadata_nca_filesystem_from_package_entry(
@@ -439,8 +439,8 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
                 prod_keys_contents,
                 title_keys_contents,
                 filesystem_index,
-                |verified_data, _metadata, _filesystem| {
-                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca(verified_data, &entry.name)
+                |authenticated_meta, _metadata, _filesystem| {
+                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca(authenticated_meta, &entry.name)
                 },
             ),
         };
@@ -602,8 +602,8 @@ fn discover_verified_cnmt_from_xci_package_inner(
                 title_keys_contents,
                 filesystem_index,
                 pools,
-                |verified_data, _metadata, _filesystem| {
-                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca_with_memory_pools(verified_data, pools, &entry.name)
+                |authenticated_meta, _metadata, _filesystem| {
+                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca_with_memory_pools(authenticated_meta, pools, &entry.name)
                 },
             ),
             None => with_authenticated_metadata_nca_filesystem_from_package_entry(
@@ -611,8 +611,8 @@ fn discover_verified_cnmt_from_xci_package_inner(
                 prod_keys_contents,
                 title_keys_contents,
                 filesystem_index,
-                |verified_data, _metadata, _filesystem| {
-                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca(verified_data, &entry.name)
+                |authenticated_meta, _metadata, _filesystem| {
+                    load_verified_cnmt_from_nca_pfs0_auto_from_authenticated_production_meta_nca(authenticated_meta, &entry.name)
                 },
             ),
         };

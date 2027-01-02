@@ -225,6 +225,20 @@ pub(crate) fn inspect_nca_content_type(
 
 pub const NCA_CONTENT_TYPE_META: u8 = 1;
 
+/// A proof-carrying view that can only be constructed after the production
+/// Meta-NCA opener has verified both header Sign1 and the selected section's
+/// Hierarchical-SHA256 tree. Private fields prevent sibling modules from
+/// manufacturing the capability around an arbitrary verified-data view.
+pub(crate) struct AuthenticatedProductionMetaNcaData<'view, 'source> {
+    verified_data: &'view NcaVerifiedDataSource<'source>,
+}
+
+impl<'view, 'source> AuthenticatedProductionMetaNcaData<'view, 'source> {
+    pub(crate) fn verified_data(&self) -> &'view NcaVerifiedDataSource<'source> {
+        self.verified_data
+    }
+}
+
 /// Opens a package-sourced NCA only when its decrypted header marks it as a
 /// Meta NCA, then verifies production Sign1 and the selected filesystem's
 /// hierarchical integrity tree. This path deliberately does not require a
@@ -235,7 +249,7 @@ pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry<R>(
     title_keys_contents: Option<&[u8]>,
     filesystem_index: usize,
     consume: impl FnOnce(
-        &NcaVerifiedDataSource<'_>,
+        &AuthenticatedProductionMetaNcaData<'_, '_>,
         NcaMainHeaderMetadataFfi,
         NcaFsHeaderMetadata,
     ) -> R,
@@ -251,7 +265,10 @@ pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry<R>(
         filesystem_index,
         None,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
-            consume(verified, metadata, fs_metadata)
+            let authenticated_data = AuthenticatedProductionMetaNcaData {
+                verified_data: verified,
+            };
+            consume(&authenticated_data, metadata, fs_metadata)
         },
     )
 }
@@ -265,7 +282,7 @@ pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry_with
     filesystem_index: usize,
     memory_pools: &GuestMemoryPools,
     consume: impl FnOnce(
-        &NcaVerifiedDataSource<'_>,
+        &AuthenticatedProductionMetaNcaData<'_, '_>,
         NcaMainHeaderMetadataFfi,
         NcaFsHeaderMetadata,
     ) -> R,
@@ -281,7 +298,10 @@ pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry_with
         filesystem_index,
         Some(memory_pools),
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
-            consume(verified, metadata, fs_metadata)
+            let authenticated_data = AuthenticatedProductionMetaNcaData {
+                verified_data: verified,
+            };
+            consume(&authenticated_data, metadata, fs_metadata)
         },
     )
 }
