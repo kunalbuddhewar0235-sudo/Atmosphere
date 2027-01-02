@@ -792,7 +792,9 @@ mod tests {
         let trees = BktrTreePair::parse(&info, &relocation, &subsection).unwrap();
 
         let base = SliceSource::new(b"BASE");
-        let patch = SliceSource::new(b"PATCH");
+        let mut patch_bytes = vec![0u8; trees.patch_physical_size() as usize];
+        patch_bytes[..5].copy_from_slice(b"PATCH");
+        let patch = SliceSource::new(&patch_bytes);
         let patch_source = PlainPatchSource(&patch);
         let composed = BktrVirtualRomFsSource::new(&trees, &base, &patch_source).unwrap();
         let mut output = [0u8; 8];
