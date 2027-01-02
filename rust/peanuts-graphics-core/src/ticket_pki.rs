@@ -8,8 +8,7 @@
 
 use crate::{
     es_rsa::{
-        verify_rsa_pkcs1_sha1, verify_rsa_pkcs1_sha1_detailed,
-        verify_rsa_pkcs1_sha256, verify_rsa_pkcs1_sha256_detailed,
+        verify_rsa_pkcs1_sha1_detailed, verify_rsa_pkcs1_sha256_detailed,
         RsaVerificationError,
     },
     ticket::{ParsedTicket, TicketSignatureType},
