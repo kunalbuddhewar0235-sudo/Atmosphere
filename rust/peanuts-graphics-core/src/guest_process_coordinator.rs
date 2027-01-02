@@ -56,8 +56,6 @@ use crate::cnmt_catalog::VerifiedPackageCatalog;
 use crate::cnmt_title_loader::VerifiedCnmt;
 use crate::package::pfs0::Pfs0Archive;
 use crate::title_program_loader::{
-    load_program_nso_with_authenticated_npdm_from_verified_title,
-    load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools,
     load_program_nso_with_authenticated_npdm_from_authenticated_title_with_memory_pools_and_ticket_packages,
     load_program_nso_with_authenticated_npdm_from_authenticated_title_with_ticket_packages,
     AuthenticatedProgramNsoLoadError, LoadedAuthenticatedProgramNso,
