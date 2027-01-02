@@ -242,7 +242,7 @@ mod tests {
         ));
         assert_eq!(plan.status, GuestMemoryBudgetStatus::Ready.code());
         assert_eq!(plan.host_reserve_bytes, threshold);
-        assert_eq!(plan.guest_memory_budget_bytes, 5 * 1024 * 1024 * 1024);
+        assert_eq!(plan.guest_memory_budget_bytes, MAXIMUM_GUEST_MEMORY_BUDGET_BYTES);
     }
 
     #[test]
