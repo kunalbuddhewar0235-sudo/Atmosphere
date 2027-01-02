@@ -542,6 +542,14 @@ impl DiagnosticUiModel {
         self.touch_revision();
     }
 
+    /// Update the visible message without changing whether a worker is pending.
+    /// Use this for blocked UI actions while authentication or a title is active.
+    pub fn title_launch_notice(&mut self, detail: &str) {
+        self.title_launch_status = detail.to_owned();
+        self.push_log(DiagnosticLogLevel::Warning, detail);
+        self.touch_revision();
+    }
+
     pub fn title_session_stopped(&mut self, detail: &str) {
         self.title_launch_pending = false;
         self.title_launch_status = detail.to_owned();
@@ -592,7 +600,11 @@ impl DiagnosticUiModel {
             Ok(entries) => entries,
             Err(error) => {
                 self.title_picker_entries.clear();
-                self.title_picker_error = Some(format!("CANNOT READ FOLDER: {error}"));
+                self.title_picker_error = Some(if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    "STORAGE ACCESS DENIED. ENABLE ALL FILES ACCESS FOR PEANUTS ATMOSPHERE IN SETTINGS > APPS > SPECIAL APP ACCESS, THEN REOPEN THE PICKER.".to_owned()
+                } else {
+                    format!("CANNOT READ FOLDER: {error}")
+                });
                 self.title_picker_scroll = 0;
                 self.touch_revision();
                 return;
@@ -2322,6 +2334,21 @@ mod tests {
         ui.title_launch_finished(false, "AUTHENTICATION FAILED");
         assert!(ui.title_can_start());
         assert!(ui.title_launch_status.contains("FAILED"));
+    }
+
+    #[test]
+    fn title_launch_notice_does_not_clear_pending_worker_state() {
+        let mut ui = DiagnosticUiModel::default();
+        ui.selected_title_package = Some(PathBuf::from("/tmp/game.nsp"));
+        ui.selected_prod_keys = Some(PathBuf::from("/tmp/prod.keys"));
+        ui.title_launch_started();
+
+        ui.title_launch_notice("WAIT FOR AUTHENTICATION TO FINISH");
+
+        assert!(ui.title_launch_pending());
+        assert!(!ui.title_can_start());
+        assert_eq!(ui.title_launch_status, "WAIT FOR AUTHENTICATION TO FINISH");
+        assert!(ui.logs().iter().any(|entry| entry.message == "WAIT FOR AUTHENTICATION TO FINISH"));
     }
 
     #[test]
