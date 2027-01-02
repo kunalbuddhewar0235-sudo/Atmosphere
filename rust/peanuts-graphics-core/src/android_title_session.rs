@@ -1157,8 +1157,13 @@ pub unsafe fn peanuts_title_session_create_from_pfs0_owned_fd(
     let _creation_reservation = match SessionCreationReservation::try_acquire() {
         Ok(reservation) => reservation,
         Err(status) => {
+            let detail_kind = if status == TITLE_SESSION_ALREADY_ACTIVE {
+                "TITLE_SESSION_ALREADY_ACTIVE_OR_CREATION_IN_PROGRESS"
+            } else {
+                "SESSION_CREATION_RESERVATION_FAILED"
+            };
             set_last_title_session_load_error(Some(format!(
-                "SESSION_CREATION_RESERVATION_FAILED: status={status}"
+                "{detail_kind}: status={status}"
             )));
             output_ref.status = status;
             return status;
