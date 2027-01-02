@@ -471,10 +471,16 @@ fn with_verified_nca_filesystem_inner<R>(
     };
     let metadata = decrypted.metadata;
 
-    if ticket_key_candidate.is_some()
-        && (!require_production_sign1 || memory_pools.is_none() || authenticated_ticket.is_some())
-    {
-        return Err(NcaFilesystemOpenError::TicketKeyCandidateRequiresAuthenticatedNca);
+    if let Some((candidate_ticket, _)) = ticket_key_candidate {
+        if !require_production_sign1 || memory_pools.is_none() || authenticated_ticket.is_some() {
+            return Err(NcaFilesystemOpenError::TicketKeyCandidateRequiresAuthenticatedNca);
+        }
+        if metadata.has_rights_id == 0 {
+            return Err(NcaFilesystemOpenError::TicketRequiresRightsId);
+        }
+        if candidate_ticket.rights_id() != &metadata.rights_id {
+            return Err(NcaFilesystemOpenError::TicketRightsIdMismatch);
+        }
     }
 
     let fs_info = *metadata
@@ -518,7 +524,7 @@ fn with_verified_nca_filesystem_inner<R>(
         reserved: fs_info.reserved,
     };
 
-    if authenticated_ticket.is_some() {
+    if authenticated_ticket.is_some() || ticket_key_candidate.is_some() {
         if metadata.has_rights_id == 0 {
             return Err(NcaFilesystemOpenError::TicketRequiresRightsId);
         }
