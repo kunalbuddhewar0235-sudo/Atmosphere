@@ -132,6 +132,9 @@ impl<'a> Pfs0Archive<'a> {
                 let range_workspace_bytes = count_bytes
                     .checked_mul(core::mem::size_of::<(u64, u64)>() as u64)
                     .ok_or(Pfs0Error::MetadataOutOfBounds)?;
+                let name_offset_workspace_bytes = count_bytes
+                    .checked_mul(core::mem::size_of::<usize>() as u64)
+                    .ok_or(Pfs0Error::MetadataOutOfBounds)?;
                 // One cloned String lives in the duplicate-name HashSet. The
                 // extra 64 bytes per entry conservatively cover its hash-table
                 // bucket/control metadata and spare capacity.
@@ -147,6 +150,7 @@ impl<'a> Pfs0Archive<'a> {
                 let reserve_bytes = entry_table_size
                     .checked_add(retained_entry_bytes)
                     .and_then(|value| value.checked_add(range_workspace_bytes))
+                    .and_then(|value| value.checked_add(name_offset_workspace_bytes))
                     .and_then(|value| value.checked_add(duplicate_name_bytes))
                     .and_then(|value| value.checked_add(string_storage_bytes))
                     .ok_or(Pfs0Error::MetadataOutOfBounds)?;
@@ -179,11 +183,13 @@ impl<'a> Pfs0Archive<'a> {
         }
 
         // PFS0 offsets are attacker-controlled and may point into the middle
-        // of another string. Without an aggregate bound, many distinct
-        // overlapping suffixes can make retained names consume entry_count
-        // times the bounded string-table size. Charge at most one table's
-        // worth of referenced name bytes before cloning any names.
-        let mut total_entry_name_bytes = 0usize;
+        // of another string. Bound the aggregate cloned name bytes before
+        // allocation, but sort offsets so terminator discovery is linear in the
+        // string-table size rather than rescanning every suffix independently.
+        let mut name_offsets = Vec::new();
+        name_offsets
+            .try_reserve_exact(count)
+            .map_err(|_| Pfs0Error::AllocationFailure)?;
         for index in 0..count {
             let raw_offset = index * ENTRY_SIZE as usize;
             let raw = &raw_entries[raw_offset..raw_offset + ENTRY_SIZE as usize];
@@ -191,10 +197,23 @@ impl<'a> Pfs0Archive<'a> {
             if name_offset >= strings.len() {
                 return Err(Pfs0Error::InvalidNameOffset);
             }
-            let name_length = strings[name_offset..]
-                .iter()
-                .position(|byte| *byte == 0)
-                .ok_or(Pfs0Error::UnterminatedName)?;
+            name_offsets.push(name_offset);
+        }
+        name_offsets.sort_unstable();
+
+        let mut total_entry_name_bytes = 0usize;
+        let mut terminator = 0usize;
+        for name_offset in name_offsets.iter().copied() {
+            if name_offset >= terminator {
+                terminator = name_offset;
+                while terminator < strings.len() && strings[terminator] != 0 {
+                    terminator += 1;
+                }
+            }
+            if terminator == strings.len() {
+                return Err(Pfs0Error::UnterminatedName);
+            }
+            let name_length = terminator - name_offset;
             if name_length == 0 {
                 return Err(Pfs0Error::EmptyName);
             }
@@ -205,6 +224,7 @@ impl<'a> Pfs0Archive<'a> {
                 return Err(Pfs0Error::NameStorageLimitExceeded);
             }
         }
+        drop(name_offsets);
 
         let mut entries = Vec::new();
         entries.try_reserve_exact(count).map_err(|_| Pfs0Error::AllocationFailure)?;
