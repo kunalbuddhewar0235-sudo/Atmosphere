@@ -166,6 +166,54 @@ struct GuestGpuMemoryInitDiagnostic {
     detail: String,
 }
 
+/// Report the live Vulkan manager state, not only the result of the earlier
+/// initialization attempt. A manager can become available after a retry, or
+/// disappear after an earlier successful initialization.
+fn current_gpu_manager_diagnostic(
+    live_manager_available: bool,
+    initialization: &GuestGpuMemoryInitDiagnostic,
+) -> (bool, String) {
+    match (live_manager_available, initialization.manager_ready) {
+        (true, true) => (
+            true,
+            if initialization.detail.is_empty() {
+                "NATIVE VULKAN-BACKED GPU MEMORY MANAGER IS CURRENTLY AVAILABLE".to_owned()
+            } else {
+                format!(
+                    "NATIVE VULKAN-BACKED GPU MEMORY MANAGER IS CURRENTLY AVAILABLE; INITIALIZATION DETAIL: {}",
+                    initialization.detail,
+                )
+            },
+        ),
+        (true, false) => (
+            true,
+            if initialization.detail.is_empty() {
+                "NATIVE VULKAN-BACKED GPU MEMORY MANAGER IS CURRENTLY AVAILABLE; INITIALIZATION SNAPSHOT WAS STALE".to_owned()
+            } else {
+                format!(
+                    "NATIVE VULKAN-BACKED GPU MEMORY MANAGER IS CURRENTLY AVAILABLE; PRIOR INITIALIZATION SNAPSHOT WAS STALE: {}",
+                    initialization.detail,
+                )
+            },
+        ),
+        (false, true) => (
+            false,
+            format!(
+                "NO LIVE VULKAN-BACKED GPU MEMORY MANAGER IS CURRENTLY AVAILABLE; PREVIOUS INITIALIZATION REPORTED READY: {}",
+                initialization.detail,
+            ),
+        ),
+        (false, false) => (
+            false,
+            if initialization.detail.is_empty() {
+                "NATIVE VULKAN-BACKED GPU MEMORY MANAGER IS NOT AVAILABLE".to_owned()
+            } else {
+                initialization.detail.clone()
+            },
+        ),
+    }
+}
+
 fn guest_gpu_budget_diagnostic_from_sample(
     sample: GuestMemoryBudgetSample,
 ) -> GuestGpuMemoryInitDiagnostic {
@@ -1359,6 +1407,8 @@ fn collect_diagnostic_environment(
 ) -> DiagnosticEnvironment {
     let swapchain = gpu.swapchain_info();
     let stats = gpu.tegra_gpu_memory_manager().map(|manager| manager.stats());
+    let (gpu_manager_ready, gpu_manager_detail) =
+        current_gpu_manager_diagnostic(stats.is_some(), memory_diagnostic);
     let (title_active, guest_memory_pools) = collect_active_title_pool_usage();
     DiagnosticEnvironment {
         vulkan_ready: true,
@@ -1367,14 +1417,14 @@ fn collect_diagnostic_environment(
         swapchain_height: swapchain.map_or(0, |info| info.extent.height),
         swapchain_images: swapchain.map_or(0, |info| info.image_count),
         device_name: gpu.physical_device_name().to_owned(),
-        gpu_manager_ready: stats.is_some() && memory_diagnostic.manager_ready,
+        gpu_manager_ready,
         gpu_budget_bytes: stats.map_or(0, |value| value.total_budget_bytes),
         gpu_used_bytes: stats.map_or(0, |value| value.used_bytes),
         gpu_memory_total_bytes: memory_diagnostic.total_memory_bytes,
         gpu_memory_available_bytes: memory_diagnostic.available_memory_bytes,
         gpu_memory_host_reserve_bytes: memory_diagnostic.host_reserve_bytes,
         gpu_requested_budget_bytes: memory_diagnostic.requested_budget_bytes,
-        gpu_manager_detail: memory_diagnostic.detail.clone(),
+        gpu_manager_detail,
         gpu_probe_complete: false,
         gpu_probe_passed: false,
         gpu_probe_detail: String::new(),
@@ -2469,3 +2519,34 @@ pub fn android_main(app: AndroidApp) {
     );
 }
 
+
+#[cfg(test)]
+mod gpu_manager_diagnostic_tests {
+    use super::*;
+
+    #[test]
+    fn live_manager_overrides_stale_failed_initialization_snapshot() {
+        let previous = GuestGpuMemoryInitDiagnostic {
+            manager_ready: false,
+            detail: "GPU MEMORY MANAGER INITIALIZATION FAILED IN EARLIER SNAPSHOT".to_owned(),
+            ..GuestGpuMemoryInitDiagnostic::default()
+        };
+        let (ready, detail) = current_gpu_manager_diagnostic(true, &previous);
+        assert!(ready);
+        assert!(detail.contains("CURRENTLY AVAILABLE"));
+        assert!(detail.contains("STALE"));
+    }
+
+    #[test]
+    fn missing_live_manager_overrides_stale_successful_initialization_snapshot() {
+        let previous = GuestGpuMemoryInitDiagnostic {
+            manager_ready: true,
+            detail: "NATIVE VULKAN-BACKED MANAGER INITIALIZED".to_owned(),
+            ..GuestGpuMemoryInitDiagnostic::default()
+        };
+        let (ready, detail) = current_gpu_manager_diagnostic(false, &previous);
+        assert!(!ready);
+        assert!(detail.contains("NO LIVE"));
+        assert!(detail.contains("PREVIOUS INITIALIZATION"));
+    }
+}
