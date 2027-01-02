@@ -2134,7 +2134,7 @@ mod tests {
         assert_eq!(first_step.slices_completed, 1);
         assert_eq!(
             first_step.process_state,
-            u32::from(GuestProcessState::Running as u8),
+            u32::from(GuestProcessState::Ready as u8),
         );
 
         let mut exit_step = PeanutsTitleSessionStepReport::default();
