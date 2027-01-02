@@ -26,6 +26,7 @@ const APPLICATION:u8=0x80;
 const PATCH:u8=0x81;
 const ADD_ON:u8=0x82;
 const DELTA:u8=0x83;
+const DATA_PATCH:u8=0x84;
 const SYSTEM_UPDATE:u8=0x03;
 const UPDATE_DATA_HEADER:usize=8;
 const VARIATION_ID:usize=4;
@@ -55,6 +56,8 @@ pub struct CnmtExtendedMetadataSummaryFfi {
     pub extended_data_opaque:u8,
     pub reserved:[u8;2],
     pub application_id:u64,
+    /// DataId from DataPatchMetaExtendedHeader (type 0x84).
+    pub data_id:u64,
     pub patch_id:u64,
     pub data_patch_id:u64,
     pub required_system_version:u32,
@@ -217,15 +220,34 @@ fn parse_inner(bytes:&[u8],i:&CnmtExtendedHeaderInputFfi,out:&mut CnmtExtendedMe
         }
         ADD_ON=>{
             out.recognized_type=1;
-            if eh.len()!=0x18{return HEADER_SIZE_MISMATCH;}
+            // Switch 1 used the 0x10-byte legacy header through 14.1.2.
+            // Firmware 15.0.0 added ContentAccessibilities and DataPatchId.
+            if eh.len()!=0x10 && eh.len()!=0x18{return HEADER_SIZE_MISMATCH;}
             if data_size!=0{return UNEXPECTED_DATA;}
             out.application_id=u64le(eh,0);
             out.required_application_version=u32le(eh,8);
-            out.content_accessibilities=eh[0x0c];
-            out.data_patch_id=u64le(eh,0x10);
+            if eh.len()==0x18 {
+                out.content_accessibilities=eh[0x0c];
+                out.data_patch_id=u64le(eh,0x10);
+            }
             out.extended_header_validated=1;
             out.extended_data_size_validated=1;
             out.nested_extended_data_validated=1;
+            OK
+        }
+        DATA_PATCH=>{
+            out.recognized_type=1;
+            if eh.len()!=0x20{return HEADER_SIZE_MISMATCH;}
+            out.data_id=u64le(eh,0);
+            out.application_id=u64le(eh,8);
+            out.required_application_version=u32le(eh,0x10);
+            out.extended_header_validated=1;
+            let status=declared_size(u32le(eh,0x14),data_size,out);
+            if status!=OK{return status;}
+            // The DataPatch header is understood, but its optional payload
+            // has no decoded schema in this module and stays explicitly opaque.
+            out.extended_data_opaque=u8::from(data_size!=0);
+            out.nested_extended_data_validated=u8::from(data_size==0);
             OK
         }
         DELTA=>{
@@ -305,9 +327,9 @@ pub unsafe fn peanuts_cnmt_extended_header_parse(
 
 pub fn abi_self_check()->bool {
     mem::size_of::<CnmtExtendedHeaderInputFfi>()==32
-        && mem::size_of::<CnmtExtendedMetadataSummaryFfi>()==88
+        && mem::size_of::<CnmtExtendedMetadataSummaryFfi>()==96
 }
-const _:()={assert!(mem::size_of::<CnmtExtendedHeaderInputFfi>()==32);assert!(mem::size_of::<CnmtExtendedMetadataSummaryFfi>()==88);};
+const _:()={assert!(mem::size_of::<CnmtExtendedHeaderInputFfi>()==32);assert!(mem::size_of::<CnmtExtendedMetadataSummaryFfi>()==96);};
 
 #[cfg(test)]
 mod tests {
@@ -338,11 +360,42 @@ mod tests {
     #[test] fn parses_fixed_known_headers(){
         let (mut b,i)=fixture(APPLICATION,0x10,&[]);put64(&mut b,0x20,0x1234);put32(&mut b,0x28,7);put32(&mut b,0x2c,9);
         let(s,o)=run(&b,&i);assert_eq!(s,OK);assert_eq!(o.patch_id,0x1234);assert_eq!(o.required_system_version,7);assert_eq!(o.required_application_version,9);
+
+        // Pre-15.0.0 AddOnContent CNMT uses the legacy 0x10-byte header.
+        let (mut b,i)=fixture(ADD_ON,0x10,&[]);put64(&mut b,0x20,0x1234);put32(&mut b,0x28,8);
+        let(s,o)=run(&b,&i);assert_eq!(s,OK);assert_eq!(o.application_id,0x1234);assert_eq!(o.required_application_version,8);
+        assert_eq!(o.content_accessibilities,0);assert_eq!(o.data_patch_id,0);
+
+        // 15.0.0+ AddOnContent CNMT carries accessibility and DataPatchId.
         let (mut b,i)=fixture(ADD_ON,0x18,&[]);put64(&mut b,0x20,0x1234);put32(&mut b,0x28,8);b[0x2c]=5;put64(&mut b,0x30,0x5678);
         let(s,o)=run(&b,&i);assert_eq!(s,OK);assert_eq!(o.application_id,0x1234);assert_eq!(o.content_accessibilities,5);assert_eq!(o.data_patch_id,0x5678);
+
         let (mut b,i)=fixture(DELTA,0x10,&[1,2,3]);put64(&mut b,0x20,0x999);put32(&mut b,0x28,3);
         let(s,o)=run(&b,&i);assert_eq!(s,OK);assert_eq!(o.extended_data_opaque,1);
     }
+
+    #[test] fn validates_data_patch_header_and_declared_payload_size(){
+        let payload=[0xa1,0xb2,0xc3];
+        let (mut b,i)=fixture(DATA_PATCH,0x20,&payload);
+        put64(&mut b,0x20,0x0102_0304_0506_0708);
+        put64(&mut b,0x28,0x1112_1314_1516_1718);
+        put32(&mut b,0x30,42);
+        put32(&mut b,0x34,payload.len() as u32);
+        let(s,o)=run(&b,&i);
+        assert_eq!(s,OK);
+        assert_eq!(o.data_id,0x0102_0304_0506_0708);
+        assert_eq!(o.application_id,0x1112_1314_1516_1718);
+        assert_eq!(o.required_application_version,42);
+        assert_eq!(o.declared_extended_data_size,payload.len() as u32);
+        assert_eq!(o.extended_data_opaque,1);
+        assert_eq!(o.nested_extended_data_validated,0);
+
+        put32(&mut b,0x34,(payload.len()+1) as u32);
+        assert_eq!(run(&b,&i).0,DECLARED_SIZE_MISMATCH);
+        let (b,i)=fixture(DATA_PATCH,0x18,&[]);
+        assert_eq!(run(&b,&i).0,HEADER_SIZE_MISMATCH);
+    }
+
     #[test] fn validates_system_update_v1_v2(){
         let d=update_v1(2);assert_eq!(d.len(),8+2*VARIATION_INFO);
         let(mut b,i)=fixture(SYSTEM_UPDATE,4,&d);put32(&mut b,0x20,d.len() as u32);
