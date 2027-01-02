@@ -687,7 +687,7 @@ mod tests {
         let mut body = vec![0u8; CERTIFICATE_RSA2048_BODY_SIZE];
         body[CERTIFICATE_ISSUER_OFFSET..CERTIFICATE_ISSUER_OFFSET + 4].copy_from_slice(b"Root");
         body[CERTIFICATE_KEY_TYPE_OFFSET..CERTIFICATE_KEY_TYPE_OFFSET + 4].copy_from_slice(&RSA2048_KEY_TYPE.to_be_bytes());
-        body[CERTIFICATE_SUBJECT_OFFSET..CERTIFICATE_SUBJECT_OFFSET + 11]
+        body[CERTIFICATE_SUBJECT_OFFSET..CERTIFICATE_SUBJECT_OFFSET + 10]
             .copy_from_slice(b"XS00000020");
         body[CERTIFICATE_ID_OFFSET..CERTIFICATE_ID_OFFSET + 4].copy_from_slice(&1u32.to_be_bytes());
         let modulus = decode_hex(LEAF_MODULUS_HEX);
