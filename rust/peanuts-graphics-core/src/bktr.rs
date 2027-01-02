@@ -759,14 +759,25 @@ mod tests {
     fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
         bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
-    fn tree_header(bytes: &mut [u8], offset: usize, tree_offset: u64, tree_size: u64) {
+    fn tree_header(
+        bytes: &mut [u8],
+        offset: usize,
+        tree_offset: u64,
+        tree_size: u64,
+        entry_count: u32,
+    ) {
         put_u64(bytes, offset, tree_offset);
         put_u64(bytes, offset + 8, tree_size);
         bytes[offset + 0x10..offset + 0x14].copy_from_slice(b"BKTR");
         put_u32(bytes, offset + 0x14, 1);
-        put_u32(bytes, offset + 0x18, 1);
+        put_u32(bytes, offset + 0x18, entry_count);
     }
-    fn make_patch_info(section_size: u64, tree_size: u64) -> Vec<u8> {
+    fn make_patch_info(
+        section_size: u64,
+        tree_size: u64,
+        relocation_entry_count: u32,
+        subsection_entry_count: u32,
+    ) -> Vec<u8> {
         let relocation_offset = section_size - tree_size * 2;
         let subsection_offset = relocation_offset + tree_size;
         let mut header = vec![0u8; BKTR_FS_HEADER_SIZE];
@@ -776,8 +787,20 @@ mod tests {
         put_u64(&mut header, BKTR_IVFC_HEADER_OFFSET + 0x10, 0);
         put_u64(&mut header, BKTR_IVFC_HEADER_OFFSET + 0x18, 8);
         put_u32(&mut header, BKTR_IVFC_HEADER_OFFSET + 0x20, 8);
-        tree_header(&mut header, BKTR_PATCH_INFO_OFFSET, relocation_offset, tree_size);
-        tree_header(&mut header, BKTR_PATCH_INFO_OFFSET + BKTR_TREE_HEADER_SIZE, subsection_offset, tree_size);
+        tree_header(
+            &mut header,
+            BKTR_PATCH_INFO_OFFSET,
+            relocation_offset,
+            tree_size,
+            relocation_entry_count,
+        );
+        tree_header(
+            &mut header,
+            BKTR_PATCH_INFO_OFFSET + BKTR_TREE_HEADER_SIZE,
+            subsection_offset,
+            tree_size,
+            subsection_entry_count,
+        );
         header
     }
     fn make_relocation_tree(total: u64, entries: &[(u64, u64, u32)]) -> Vec<u8> {
@@ -826,7 +849,7 @@ mod tests {
     fn parses_bktr_patch_info_and_single_bucket_trees() {
         let tree_size = (BKTR_BLOCK_HEADER_SIZE + BKTR_BUCKET_SIZE) as u64;
         let section_size = tree_size * 2 + 0x8000;
-        let info_bytes = make_patch_info(section_size, tree_size);
+        let info_bytes = make_patch_info(section_size, tree_size, 1, 1);
         let info = BktrPatchInfo::parse(&info_bytes, section_size).unwrap();
         let relocation = make_relocation_tree(8, &[(0, 0, 1)]);
         let subsection = make_subsection_tree(info.subsection_tree.offset, &[(0, 0x1234)]);
@@ -840,7 +863,7 @@ mod tests {
     fn composes_reads_across_base_patch_and_subsection_boundaries() {
         let tree_size = (BKTR_BLOCK_HEADER_SIZE + BKTR_BUCKET_SIZE) as u64;
         let section_size = tree_size * 2 + 0x8000;
-        let info = BktrPatchInfo::parse(&make_patch_info(section_size, tree_size), section_size).unwrap();
+        let info = BktrPatchInfo::parse(&make_patch_info(section_size, tree_size, 2, 2), section_size).unwrap();
         let relocation = make_relocation_tree(8, &[(0, 0, 0), (4, 1, 1)]);
         let subsection = make_subsection_tree(info.subsection_tree.offset, &[(0, 7), (3, 9)]);
         let trees = BktrTreePair::parse(&info, &relocation, &subsection).unwrap();
@@ -860,11 +883,11 @@ mod tests {
     fn rejects_invalid_bktr_magic_and_unsorted_entries() {
         let tree_size = (BKTR_BLOCK_HEADER_SIZE + BKTR_BUCKET_SIZE) as u64;
         let section_size = tree_size * 2 + 0x8000;
-        let mut info = make_patch_info(section_size, tree_size);
+        let mut info = make_patch_info(section_size, tree_size, 1, 1);
         info[BKTR_PATCH_INFO_OFFSET + 0x10] = 0;
         assert_eq!(BktrPatchInfo::parse(&info, section_size).err(), Some(BktrError::InvalidBktrMagic));
 
-        let info = BktrPatchInfo::parse(&make_patch_info(section_size, tree_size), section_size).unwrap();
+        let info = BktrPatchInfo::parse(&make_patch_info(section_size, tree_size, 1, 1), section_size).unwrap();
         let relocation = make_relocation_tree(8, &[(1, 0, 0)]);
         let subsection = make_subsection_tree(info.subsection_tree.offset, &[(0, 1)]);
         assert_eq!(
