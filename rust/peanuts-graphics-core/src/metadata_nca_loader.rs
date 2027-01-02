@@ -35,7 +35,27 @@ use crate::{
 /// candidate can trigger RSA verification and a complete section hash-tree
 /// walk, so pathological archives must not cause unbounded cryptographic work.
 pub const MAXIMUM_METADATA_NCA_CANDIDATES: usize = 4096;
+pub const CNMT_CONTENT_META_TYPE_APPLICATION: u8 = 0x80;
 const MAXIMUM_METADATA_DIAGNOSTIC_BYTES: usize = 384;
+
+fn is_application_cnmt(cnmt: &VerifiedCnmt) -> bool {
+    cnmt.summary().content_meta_type == CNMT_CONTENT_META_TYPE_APPLICATION
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MetadataCandidateFailure {
+    NcaFilesystem(NcaFilesystemOpenError),
+    Cnmt(VerifiedCnmtLoadError),
+}
+
+impl From<MetadataCandidateFailure> for MetadataNcaDiscoveryError {
+    fn from(value: MetadataCandidateFailure) -> Self {
+        match value {
+            MetadataCandidateFailure::NcaFilesystem(error) => Self::NcaFilesystem(error),
+            MetadataCandidateFailure::Cnmt(error) => Self::Cnmt(error),
+        }
+    }
+}
 
 fn bound_metadata_diagnostic(mut summary: String) -> String {
     if summary.len() <= MAXIMUM_METADATA_DIAGNOSTIC_BYTES {
@@ -72,7 +92,14 @@ pub enum MetadataNcaDiscoveryError {
         candidate_headers: Vec<NcaCandidateHeaderSummary>,
     },
     CandidateDiagnosticsAllocationFailed,
-    MultipleAuthenticatedMetadataNcas,
+    NoApplicationContentMeta {
+        package_entry_count: usize,
+        nca_named_entry_count: usize,
+        noncanonical_nca_name_count: usize,
+        candidates_scanned: usize,
+        authenticated_metadata_nca_count: usize,
+    },
+    MultipleApplicationContentMetas,
     NcaFilesystem(NcaFilesystemOpenError),
     Cnmt(VerifiedCnmtLoadError),
 }
@@ -178,6 +205,15 @@ impl MetadataNcaDiscoveryError {
                 }
                 summary
             }
+            Self::NoApplicationContentMeta {
+                package_entry_count,
+                nca_named_entry_count,
+                noncanonical_nca_name_count,
+                candidates_scanned,
+                authenticated_metadata_nca_count,
+            } => format!(
+                "APPLICATION_CNMT_NOT_FOUND:e={package_entry_count}:nca={nca_named_entry_count}:noncanonical={noncanonical_nca_name_count}:scanned={candidates_scanned}:authenticated_meta={authenticated_metadata_nca_count}"
+            ),
             Self::NcaFilesystem(NcaFilesystemOpenError::SectionIntegrityFailure {
                 cause: NcaFsHeaderError::IntegrityVerificationFailed {
                     error_code,
@@ -246,7 +282,10 @@ impl MetadataNcaDiscoveryError {
     }
 }
 
-/// Discover and authenticate the unique metadata NCA in an NSP/PFS0 package.
+/// Discover and authenticate the base Application CNMT in an NSP/PFS0 package.
+////
+//// Merged NSPs may also contain Patch and AddOnContent Meta NCAs. They are
+//// authenticated when readable but are not selected by this base-game loader.
 ///
 /// Only canonical lower-case content-ID `.nca` and `.cnmt.nca` names are
 /// examined. The filename selects discovery candidates; the decrypted content
@@ -308,6 +347,8 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
     let mut candidates_scanned = 0usize;
     let mut first_header_error = None;
     let mut candidate_headers = Vec::new();
+    let mut authenticated_metadata_nca_count = 0usize;
+    let mut first_candidate_failure: Option<MetadataCandidateFailure> = None;
     let mut selected: Option<VerifiedCnmt> = None;
 
     for entry in package.entries() {
@@ -350,7 +391,7 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
             continue;
         }
 
-        let cnmt = match memory_pools {
+        let candidate_result = match memory_pools {
             Some(pools) => with_authenticated_metadata_nca_filesystem_from_package_entry_with_memory_pools(
                 &entry_source,
                 prod_keys_contents,
@@ -370,12 +411,32 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
                     load_verified_cnmt_from_nca_pfs0_auto(verified_data)
                 },
             ),
-        }
-        .map_err(MetadataNcaDiscoveryError::NcaFilesystem)?
-        .map_err(MetadataNcaDiscoveryError::Cnmt)?;
+        };
+        let cnmt = match candidate_result {
+            Ok(Ok(cnmt)) => cnmt,
+            Ok(Err(error)) => {
+                if first_candidate_failure.is_none() {
+                    first_candidate_failure = Some(MetadataCandidateFailure::Cnmt(error));
+                }
+                continue;
+            }
+            Err(error) => {
+                if first_candidate_failure.is_none() {
+                    first_candidate_failure = Some(MetadataCandidateFailure::NcaFilesystem(error));
+                }
+                continue;
+            }
+        };
+        authenticated_metadata_nca_count += 1;
 
+        // An NSP may package several independently valid Meta NCAs: Application,
+        // Patch and AddOnContent. This launcher selects the base Application
+        // CNMT; updates and DLC remain separate integration work.
+        if !is_application_cnmt(&cnmt) {
+            continue;
+        }
         if selected.is_some() {
-            return Err(MetadataNcaDiscoveryError::MultipleAuthenticatedMetadataNcas);
+            return Err(MetadataNcaDiscoveryError::MultipleApplicationContentMetas);
         }
         selected = Some(cnmt);
     }
@@ -383,7 +444,22 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
     if candidates_scanned == 0 && nca_named_entry_count == 0 {
         return Err(MetadataNcaDiscoveryError::NoNcaCandidates);
     }
-    selected.ok_or(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
+    if let Some(selected) = selected {
+        return Ok(selected);
+    }
+    if let Some(error) = first_candidate_failure {
+        return Err(error.into());
+    }
+    if authenticated_metadata_nca_count != 0 {
+        return Err(MetadataNcaDiscoveryError::NoApplicationContentMeta {
+            package_entry_count,
+            nca_named_entry_count,
+            noncanonical_nca_name_count,
+            candidates_scanned,
+            authenticated_metadata_nca_count,
+        });
+    }
+    Err(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
         package_entry_count,
         nca_named_entry_count,
         noncanonical_nca_name_count,
@@ -393,8 +469,8 @@ fn discover_verified_cnmt_from_pfs0_package_inner(
     })
 }
 
-/// Discover and authenticate the unique metadata NCA in an XCI secure
-/// partition. XciReader first verifies the card structure, root HFS0 header
+/// Discover and authenticate the base Application CNMT in an XCI secure
+/// partition. Patch and AddOnContent CNMTs are not applied by this launcher. XciReader first verifies the card structure, root HFS0 header
 /// digest, root partition hashes, and secure-entry hashed prefixes; the
 /// metadata NCA is then independently authenticated as above.
 pub fn discover_verified_cnmt_from_xci_package(
@@ -443,6 +519,8 @@ fn discover_verified_cnmt_from_xci_package_inner(
     let mut candidates_scanned = 0usize;
     let mut first_header_error = None;
     let mut candidate_headers = Vec::new();
+    let mut authenticated_metadata_nca_count = 0usize;
+    let mut first_candidate_failure: Option<MetadataCandidateFailure> = None;
     let mut selected: Option<VerifiedCnmt> = None;
 
     for entry in &inspection.secure_entries {
@@ -485,7 +563,7 @@ fn discover_verified_cnmt_from_xci_package_inner(
             continue;
         }
 
-        let cnmt = match memory_pools {
+        let candidate_result = match memory_pools {
             Some(pools) => with_authenticated_metadata_nca_filesystem_from_package_entry_with_memory_pools(
                 &entry_source,
                 prod_keys_contents,
@@ -505,12 +583,32 @@ fn discover_verified_cnmt_from_xci_package_inner(
                     load_verified_cnmt_from_nca_pfs0_auto(verified_data)
                 },
             ),
-        }
-        .map_err(MetadataNcaDiscoveryError::NcaFilesystem)?
-        .map_err(MetadataNcaDiscoveryError::Cnmt)?;
+        };
+        let cnmt = match candidate_result {
+            Ok(Ok(cnmt)) => cnmt,
+            Ok(Err(error)) => {
+                if first_candidate_failure.is_none() {
+                    first_candidate_failure = Some(MetadataCandidateFailure::Cnmt(error));
+                }
+                continue;
+            }
+            Err(error) => {
+                if first_candidate_failure.is_none() {
+                    first_candidate_failure = Some(MetadataCandidateFailure::NcaFilesystem(error));
+                }
+                continue;
+            }
+        };
+        authenticated_metadata_nca_count += 1;
 
+        // An NSP may package several independently valid Meta NCAs: Application,
+        // Patch and AddOnContent. This launcher selects the base Application
+        // CNMT; updates and DLC remain separate integration work.
+        if !is_application_cnmt(&cnmt) {
+            continue;
+        }
         if selected.is_some() {
-            return Err(MetadataNcaDiscoveryError::MultipleAuthenticatedMetadataNcas);
+            return Err(MetadataNcaDiscoveryError::MultipleApplicationContentMetas);
         }
         selected = Some(cnmt);
     }
@@ -518,7 +616,22 @@ fn discover_verified_cnmt_from_xci_package_inner(
     if candidates_scanned == 0 && nca_named_entry_count == 0 {
         return Err(MetadataNcaDiscoveryError::NoNcaCandidates);
     }
-    selected.ok_or(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
+    if let Some(selected) = selected {
+        return Ok(selected);
+    }
+    if let Some(error) = first_candidate_failure {
+        return Err(error.into());
+    }
+    if authenticated_metadata_nca_count != 0 {
+        return Err(MetadataNcaDiscoveryError::NoApplicationContentMeta {
+            package_entry_count,
+            nca_named_entry_count,
+            noncanonical_nca_name_count,
+            candidates_scanned,
+            authenticated_metadata_nca_count,
+        });
+    }
+    Err(MetadataNcaDiscoveryError::NoAuthenticatedMetadataNca {
         package_entry_count,
         nca_named_entry_count,
         noncanonical_nca_name_count,
@@ -576,6 +689,38 @@ mod tests {
         archive.extend_from_slice(&strings);
         archive.extend_from_slice(&payload);
         archive
+    }
+
+    #[test]
+    fn application_cnmt_type_is_selected_over_patch_and_dlc_types() {
+        use crate::cnmt::CnmtSummaryFfi;
+        for (content_meta_type, expected) in [
+            (0x80, true),  // Application
+            (0x81, false), // Patch
+            (0x82, false), // AddOnContent
+            (0x83, false), // Delta
+        ] {
+            let cnmt = VerifiedCnmt::from_parts_for_tests(
+                CnmtSummaryFfi { content_meta_type, ..CnmtSummaryFfi::default() },
+                Vec::new(),
+                Vec::new(),
+            );
+            assert_eq!(is_application_cnmt(&cnmt), expected);
+        }
+    }
+
+    #[test]
+    fn reports_authenticated_non_application_meta_without_selecting_it() {
+        let error = MetadataNcaDiscoveryError::NoApplicationContentMeta {
+            package_entry_count: 3,
+            nca_named_entry_count: 3,
+            noncanonical_nca_name_count: 0,
+            candidates_scanned: 3,
+            authenticated_metadata_nca_count: 2,
+        };
+        let summary = error.diagnostic_summary();
+        assert!(summary.contains("APPLICATION_CNMT_NOT_FOUND"));
+        assert!(summary.contains("authenticated_meta=2"));
     }
 
     #[test]
