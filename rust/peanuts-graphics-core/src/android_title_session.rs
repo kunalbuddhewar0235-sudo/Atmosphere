@@ -1178,7 +1178,6 @@ pub unsafe fn peanuts_title_session_create_from_base_and_update_pfs0_owned_fds(
     owned_fd: i32,
     update_owned_fd: i32,
     prod_keys: *const u8,
-    prod_keys: *const u8,
     prod_keys_size: usize,
     title_keys: *const u8,
     title_keys_size: usize,
