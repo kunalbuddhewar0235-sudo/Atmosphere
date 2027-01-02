@@ -34,11 +34,13 @@ use crate::{
     nca_title_keys::{resolve_title_key, TitleKeyLookupError},
     ticket_pki::{
         authenticate_ticket, parse_certificate_chain, resolve_pki_root_modulus,
-        AuthenticatedTicket, PkiRootKeyError, TicketPkiError,
+        verify_ticket_signature_with_chain, AuthenticatedTicket, PkiRootKeyError,
+        TicketPkiError,
     },
-    ticket::{parse_ticket, TicketParseError},
+    ticket::{parse_ticket, ParsedTicket, TicketParseError},
     ticket_keys::{
-        decrypt_common_ticket_title_key, decrypt_personalized_ticket_title_key, TicketKeyError,
+        decrypt_common_ticket_title_key, decrypt_personalized_ticket_title_key,
+        decrypt_ticket_title_key_candidate, TicketKeyError,
     },
     package::{ReadAt, SourceReadError},
 };
@@ -73,6 +75,12 @@ pub enum NcaFilesystemOpenError {
     TicketCertificateChain(TicketPkiError),
     TicketParse(TicketParseError),
     TicketAuthentication(TicketPkiError),
+    /// Only the exact RSA signature-out-of-range anomaly may use the separate
+    /// untrusted key-candidate path; all other ticket failures remain fatal.
+    TicketCandidateFallbackNotApplicable,
+    /// Unauthenticated key candidates are accepted only by an NCA Sign1 +
+    /// exact Rights-ID + section-HTree-gated path sharing the active System pool.
+    TicketKeyCandidateRequiresAuthenticatedNca,
     /// Ticket-authentication failure enriched with package association metadata.
     /// These fields are identifiers and parser metadata only; never key material.
     TicketAuthenticationContext {
@@ -276,6 +284,7 @@ pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry<R>(
         Some(NCA_CONTENT_TYPE_META),
         filesystem_index,
         None,
+        None,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             let authenticated_data = AuthenticatedProductionMetaNcaData {
                 verified_data: verified,
@@ -309,6 +318,7 @@ pub(crate) fn with_authenticated_metadata_nca_filesystem_from_package_entry_with
         Some(NCA_CONTENT_TYPE_META),
         filesystem_index,
         Some(memory_pools),
+        None,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             let authenticated_data = AuthenticatedProductionMetaNcaData {
                 verified_data: verified,
@@ -426,6 +436,7 @@ fn with_verified_nca_filesystem_inner<R>(
     title_keys_contents: Option<&[u8]>,
     authenticated_ticket: Option<&AuthenticatedTicket<'_>>,
     ticket_key_file_contents: Option<&[u8]>,
+    ticket_key_candidate: Option<(&ParsedTicket<'_>, &[u8])>,
     require_production_sign1: bool,
     expected_content_type: Option<u8>,
     filesystem_index: usize,
@@ -459,6 +470,12 @@ fn with_verified_nca_filesystem_inner<R>(
         None
     };
     let metadata = decrypted.metadata;
+
+    if ticket_key_candidate.is_some()
+        && (!require_production_sign1 || memory_pools.is_none() || authenticated_ticket.is_some())
+    {
+        return Err(NcaFilesystemOpenError::TicketKeyCandidateRequiresAuthenticatedNca);
+    }
 
     let fs_info = *metadata
         .file_systems
@@ -537,6 +554,12 @@ fn with_verified_nca_filesystem_inner<R>(
                     let key_file = ticket_key_file_contents
                         .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
                     resolve_authenticated_ticket_key(ticket, &metadata.rights_id, key_file)?
+                } else if let Some((ticket, key_file)) = ticket_key_candidate {
+                    if ticket.rights_id() != &metadata.rights_id {
+                        return Err(NcaFilesystemOpenError::TicketRightsIdMismatch);
+                    }
+                    decrypt_ticket_title_key_candidate(ticket, key_file)
+                        .map_err(NcaFilesystemOpenError::TicketKey)?
                 } else {
                     let title_keys = title_keys_contents
                         .ok_or(NcaFilesystemOpenError::RightsIdRequiresTitleKey)?;
@@ -631,6 +654,7 @@ pub fn with_verified_nca_filesystem<R>(
         None,
         filesystem_index,
         None,
+        None,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
         },
@@ -662,6 +686,7 @@ pub fn with_verified_nca_filesystem_with_title_keys<R>(
         None,
         filesystem_index,
         None,
+        None,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
         },
@@ -691,6 +716,7 @@ pub fn with_authenticated_nca_filesystem<R>(
         true,
         None,
         filesystem_index,
+        None,
         None,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
@@ -722,6 +748,7 @@ pub fn with_authenticated_nca_filesystem_with_title_keys<R>(
         None,
         filesystem_index,
         None,
+        None,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
         },
@@ -752,6 +779,7 @@ pub fn with_authenticated_nca_filesystem_with_decrypted_header<R>(
         None,
         filesystem_index,
         None,
+        None,
         consume,
     )
 }
@@ -779,6 +807,7 @@ pub fn with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header<R>
         true,
         None,
         filesystem_index,
+        None,
         None,
         consume,
     )
@@ -826,6 +855,7 @@ pub fn with_authenticated_nca_filesystem_with_ticket<R>(
         None,
         filesystem_index,
         None,
+        None,
         move |verified, metadata, fs_metadata, _decrypted_main_header| {
             consume(verified, metadata, fs_metadata)
         },
@@ -869,6 +899,62 @@ pub fn with_authenticated_nca_filesystem_with_ticket_and_decrypted_header_and_me
         None,
         filesystem_index,
         Some(memory_pools),
+        None,
+        consume,
+    )
+}
+
+/// NCA-integrity-gated recovery path for tickets whose RSA signature integer
+/// is outside the correctly authenticated signer modulus. It never produces
+/// an AuthenticatedTicket. It first authenticates the complete signer
+/// certificate chain to the pinned retail root and accepts only the precise
+/// SignatureOutOfRange failure. The untrusted ticket key is then usable only
+/// after this opener verifies production NCA Sign1, exact Rights ID equality,
+/// and the NCA section HTree. Callers must already have matched the complete
+/// NCA bytes against an authenticated CNMT record.
+pub(crate) fn with_authenticated_nca_filesystem_with_ticket_key_candidate_and_decrypted_header_and_memory_pools<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    certificate_chain_contents: &[u8],
+    ticket_contents: &[u8],
+    filesystem_index: usize,
+    memory_pools: &GuestMemoryPools,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+        &[u8],
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    let root = resolve_pki_root_modulus(prod_keys_contents)
+        .map_err(NcaFilesystemOpenError::TicketRootKey)?;
+    let certificate_chain = parse_certificate_chain(certificate_chain_contents)
+        .map_err(NcaFilesystemOpenError::TicketCertificateChain)?;
+    let parsed_ticket = parse_ticket(ticket_contents)
+        .map_err(NcaFilesystemOpenError::TicketParse)?;
+
+    match verify_ticket_signature_with_chain(&parsed_ticket, &certificate_chain, &root) {
+        Err(TicketPkiError::TicketSignatureVerificationFailedDetailed {
+            stage: crate::es_rsa::RsaVerificationError::PublicOperationFailed(
+                crate::es_rsa::RsaPublicOperationError::SignatureOutOfRange,
+            ),
+            ..
+        }) => {}
+        Err(error) => return Err(NcaFilesystemOpenError::TicketAuthentication(error)),
+        Ok(()) => return Err(NcaFilesystemOpenError::TicketCandidateFallbackNotApplicable),
+    }
+
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        None,
+        None,
+        None,
+        Some((&parsed_ticket, prod_keys_contents)),
+        true,
+        None,
+        filesystem_index,
+        Some(memory_pools),
         consume,
     )
 }
@@ -897,6 +983,7 @@ pub fn with_authenticated_nca_filesystem_with_decrypted_header_and_memory_pools<
         None,
         filesystem_index,
         Some(memory_pools),
+        None,
         consume,
     )
 }
@@ -926,6 +1013,7 @@ pub fn with_authenticated_nca_filesystem_with_title_keys_and_decrypted_header_an
         None,
         filesystem_index,
         Some(memory_pools),
+        None,
         consume,
     )
 }
