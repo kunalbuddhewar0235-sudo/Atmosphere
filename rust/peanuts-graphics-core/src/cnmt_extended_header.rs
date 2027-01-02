@@ -435,7 +435,7 @@ mod tests {
     }
 
     #[test] fn keeps_unknown_types_opaque_and_partial_output_on_error(){
-        let(b,i)=fixture(0x84,0,&[0x66;9]);let(s,o)=run(&b,&i);assert_eq!(s,OK);assert_eq!(o.recognized_type,0);assert_eq!(o.extended_data_opaque,1);
+        let(b,i)=fixture(0x85,0,&[0x66;9]);let(s,o)=run(&b,&i);assert_eq!(s,OK);assert_eq!(o.recognized_type,0);assert_eq!(o.extended_data_opaque,1);
         let(mut b,i)=fixture(PATCH,0x18,&[0]);put64(&mut b,0x20,0x1234);put32(&mut b,0x2c,0);
         let(s,o)=run(&b,&i);assert_eq!(s,DECLARED_SIZE_MISMATCH);assert_eq!(o.application_id,0x1234);assert_eq!(o.extended_header_validated,1);
     }
