@@ -35,6 +35,22 @@ use crate::{
 /// candidate can trigger RSA verification and a complete section hash-tree
 /// walk, so pathological archives must not cause unbounded cryptographic work.
 pub const MAXIMUM_METADATA_NCA_CANDIDATES: usize = 4096;
+const MAXIMUM_METADATA_DIAGNOSTIC_BYTES: usize = 384;
+
+fn bound_metadata_diagnostic(mut summary: String) -> String {
+    if summary.len() <= MAXIMUM_METADATA_DIAGNOSTIC_BYTES {
+        return summary;
+    }
+
+    // Keep the suffix inside the byte limit and never split a UTF-8 code point.
+    let mut end = MAXIMUM_METADATA_DIAGNOSTIC_BYTES - 3;
+    while !summary.is_char_boundary(end) {
+        end -= 1;
+    }
+    summary.truncate(end);
+    summary.push_str("...");
+    summary
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MetadataNcaDiscoveryError {
@@ -126,7 +142,7 @@ impl MetadataNcaDiscoveryError {
     /// per-entry limit. Candidate IDs are abbreviated; the complete names
     /// remain available in the structured error for host-side debugging.
     pub fn diagnostic_summary(&self) -> String {
-        match self {
+        let summary = match self {
             Self::NoAuthenticatedMetadataNca {
                 package_entry_count,
                 nca_named_entry_count,
@@ -225,7 +241,8 @@ impl MetadataNcaDiscoveryError {
                 failing_block_offset_bytes.map_or_else(|| "none".to_owned(), |value| value.to_string()),
             ),
             other => format!("{other:?}"),
-        }
+        };
+        bound_metadata_diagnostic(summary)
     }
 }
 
@@ -520,6 +537,15 @@ pub fn abi_self_check() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metadata_diagnostic_summary_is_bounded_and_utf8_safe() {
+        let long = "é".repeat(MAXIMUM_METADATA_DIAGNOSTIC_BYTES);
+        let bounded = bound_metadata_diagnostic(long);
+        assert!(bounded.len() <= MAXIMUM_METADATA_DIAGNOSTIC_BYTES);
+        assert!(bounded.is_char_boundary(bounded.len()));
+        assert!(bounded.ends_with("..."));
+    }
     use crate::nca_fs_header::NcaEncryptionType;
     use crate::package::SliceSource;
 
