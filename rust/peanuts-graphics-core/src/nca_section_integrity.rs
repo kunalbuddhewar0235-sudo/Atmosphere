@@ -191,7 +191,13 @@ fn parse_layout(
 
     let hash_region = parse_region(header, 0)?;
     let data_region = parse_region(header, 1)?;
-    if hash_region.end > section_size || data_region.end > section_size {
+    // The section-relative regions begin after the 0x200-byte filesystem
+    // header. Never interpret header bytes as hierarchical hashes or PFS0 data.
+    if hash_region.offset < FS_HEADER_SIZE as u64
+        || data_region.offset < FS_HEADER_SIZE as u64
+        || hash_region.end > section_size
+        || data_region.end > section_size
+    {
         return Err(ERROR_INVALID_REGION);
     }
     if hash_region.offset < data_region.end && data_region.offset < hash_region.end {
@@ -656,6 +662,30 @@ mod tests {
         malformed[4] = ENCRYPTION_AES_CTR;
         assert_eq!(parse_layout(&malformed, info, 0x10000, false), Err(ERROR_UNSUPPORTED_ENCRYPTION_TYPE));
         assert_eq!(parse_layout(&malformed, info, 0x10000, true).unwrap().block_count, 3);
+    }
+
+    #[test]
+    fn rejects_hash_and_data_regions_that_overlap_the_filesystem_header() {
+        let info = NcaFileSystemInfoFfi {
+            start_sector: 6,
+            end_sector: 46,
+            hash_sectors: 0,
+            reserved: 0,
+        };
+
+        let mut hash_region_header = valid_header();
+        hash_region_header[0x30..0x38].copy_from_slice(&0x1ffu64.to_le_bytes());
+        assert_eq!(
+            parse_layout(&hash_region_header, info, 0x10000, false),
+            Err(ERROR_INVALID_REGION),
+        );
+
+        let mut data_region_header = valid_header();
+        data_region_header[0x40..0x48].copy_from_slice(&0x1ffu64.to_le_bytes());
+        assert_eq!(
+            parse_layout(&data_region_header, info, 0x10000, false),
+            Err(ERROR_INVALID_REGION),
+        );
     }
 
     #[test]
