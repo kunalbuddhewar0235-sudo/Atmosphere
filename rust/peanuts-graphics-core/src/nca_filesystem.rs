@@ -823,6 +823,47 @@ pub fn with_authenticated_nca_filesystem_with_ticket<R>(
     )
 }
 
+
+/// Authenticated ticket-backed NCA opener which also accounts filesystem
+/// integrity work to the active title's System pool and lends the exact
+/// decrypted header for the ACID-bound NCA Sign2 check.
+pub fn with_authenticated_nca_filesystem_with_ticket_and_decrypted_header_and_memory_pools<R>(
+    entry: &CnmtHashMatchedNcaEntry<'_>,
+    prod_keys_contents: &[u8],
+    certificate_chain_contents: &[u8],
+    ticket_contents: &[u8],
+    filesystem_index: usize,
+    memory_pools: &GuestMemoryPools,
+    consume: impl FnOnce(
+        &NcaVerifiedDataSource<'_>,
+        NcaMainHeaderMetadataFfi,
+        NcaFsHeaderMetadata,
+        &[u8],
+    ) -> R,
+) -> Result<R, NcaFilesystemOpenError> {
+    let root = parse_pki_root_modulus(prod_keys_contents)
+        .map_err(NcaFilesystemOpenError::TicketRootKey)?;
+    let certificate_chain = parse_certificate_chain(certificate_chain_contents)
+        .map_err(NcaFilesystemOpenError::TicketCertificateChain)?;
+    let parsed_ticket = parse_ticket(ticket_contents)
+        .map_err(NcaFilesystemOpenError::TicketParse)?;
+    let authenticated_ticket = authenticate_ticket(parsed_ticket, &certificate_chain, &root)
+        .map_err(NcaFilesystemOpenError::TicketAuthentication)?;
+
+    with_verified_nca_filesystem_inner(
+        entry,
+        prod_keys_contents,
+        None,
+        Some(&authenticated_ticket),
+        Some(prod_keys_contents),
+        true,
+        None,
+        filesystem_index,
+        Some(memory_pools),
+        consume,
+    )
+}
+
 /// Production-Sign1 NCA opener which lends the decrypted main header and
 /// charges hierarchical-integrity scratch to the selected title's System pool.
 pub fn with_authenticated_nca_filesystem_with_decrypted_header_and_memory_pools<R>(
