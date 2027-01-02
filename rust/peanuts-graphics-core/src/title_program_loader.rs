@@ -162,6 +162,23 @@ fn has_package_extension(name: &str, extension: &str) -> bool {
         .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(extension))
 }
 
+/// NSP ticket and certificate files are paired by their Rights-ID filename
+/// stem. This is association metadata only: the ticket Rights ID and complete
+/// certificate signature chain are still verified cryptographically.
+fn ticket_certificate_stems_match(ticket_name: &str, certificate_name: &str) -> bool {
+    let Some((ticket_stem, ticket_extension)) = ticket_name.rsplit_once('.') else {
+        return false;
+    };
+    let Some((certificate_stem, certificate_extension)) =
+        certificate_name.rsplit_once('.')
+    else {
+        return false;
+    };
+    ticket_extension.eq_ignore_ascii_case("tik")
+        && certificate_extension.eq_ignore_ascii_case("cert")
+        && ticket_stem.eq_ignore_ascii_case(certificate_stem)
+}
+
 /// Find only a ticket whose embedded Rights ID matches the decrypted Program
 /// NCA header. File names are not treated as key identity. All ticket and
 /// certificate bytes are bounded and charged to the title's System pool.
@@ -177,19 +194,11 @@ fn read_matching_embedded_ticket(
         return Ok(None);
     }
 
-    let mut certificate_entry = None;
-    let mut multiple_certificates = false;
-    for entry in package.entries() {
-        if has_package_extension(&entry.name, "cert") {
-            if certificate_entry.is_some() {
-                multiple_certificates = true;
-                break;
-            }
-            certificate_entry = Some(entry);
-        }
-    }
-
-    let mut selected_ticket: Option<(Vec<u8>, PoolReservation)> = None;
+    let mut selected_ticket: Option<(
+        &crate::package::pfs0::Pfs0Entry,
+        Vec<u8>,
+        PoolReservation,
+    )> = None;
     for entry in package.entries() {
         if !has_package_extension(&entry.name, "tik") {
             continue;
@@ -209,15 +218,25 @@ fn read_matching_embedded_ticket(
             if selected_ticket.is_some() {
                 return Err(EmbeddedTicketLoadError::MultipleMatchingTickets);
             }
-            selected_ticket = Some((bytes, reservation));
+            selected_ticket = Some((entry, bytes, reservation));
         }
     }
 
-    let Some((ticket, ticket_reservation)) = selected_ticket else {
+    let Some((ticket_entry, ticket, ticket_reservation)) = selected_ticket else {
         return Ok(None);
     };
-    if multiple_certificates {
-        return Err(EmbeddedTicketLoadError::MultipleCertificates);
+
+    // A multi-title NSP can contain several independent ticket/certificate
+    // pairs. Select only the .cert paired with the Rights-ID-matched .tik;
+    // do not reject the entire package merely because other titles have certs.
+    let mut certificate_entry = None;
+    for entry in package.entries() {
+        if ticket_certificate_stems_match(&ticket_entry.name, &entry.name) {
+            if certificate_entry.is_some() {
+                return Err(EmbeddedTicketLoadError::MultipleCertificates);
+            }
+            certificate_entry = Some(entry);
+        }
     }
     let certificate_entry = certificate_entry.ok_or(EmbeddedTicketLoadError::CertificateMissing)?;
     if certificate_entry.size == 0
@@ -754,6 +773,30 @@ pub fn abi_self_check() -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ticket_and_certificate_pairs_match_rights_id_stems_without_cross_pairing() {
+        assert!(super::ticket_certificate_stems_match(
+            "0100ABCD000000000000000000000011.tik",
+            "0100ABCD000000000000000000000011.cert",
+        ));
+        assert!(super::ticket_certificate_stems_match(
+            "0100abcd000000000000000000000011.TIK",
+            "0100ABCD000000000000000000000011.CERT",
+        ));
+        assert!(!super::ticket_certificate_stems_match(
+            "0100ABCD000000000000000000000011.tik",
+            "0100ABCD000000000000000000000012.cert",
+        ));
+        assert!(!super::ticket_certificate_stems_match(
+            "0100ABCD000000000000000000000011.tik",
+            "0100ABCD000000000000000000000011.tik",
+        ));
+        assert!(!super::ticket_certificate_stems_match(
+            "ticket",
+            "ticket.cert",
+        ));
+    }
+
     use super::*;
     use crate::{
         cnmt::{CnmtSummaryFfi, CnmtContentRecordFfi},
