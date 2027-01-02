@@ -80,6 +80,7 @@ use std::time::{Duration, Instant};
 use peanuts_graphics_core::guest_memory_budget::{
     calculate_guest_memory_budget, split_guest_memory_backing_budget,
     GuestMemoryBudgetSample, GuestMemoryBudgetStatus,
+    MINIMUM_GUEST_MEMORY_BUDGET_BYTES,
 };
 #[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -176,6 +177,9 @@ fn guest_gpu_budget_diagnostic_from_sample(
         ..GuestGpuMemoryInitDiagnostic::default()
     };
     if plan.status != GuestMemoryBudgetStatus::Ready.code() {
+        let remaining_after_reserve = sample
+            .available_memory_bytes
+            .saturating_sub(plan.host_reserve_bytes);
         let reason = if sample.low_memory {
             "Android reported low memory"
         } else if sample.total_memory_bytes == 0
@@ -183,14 +187,21 @@ fn guest_gpu_budget_diagnostic_from_sample(
             || sample.memory_threshold_bytes > sample.total_memory_bytes
         {
             "meminfo sample is invalid or inconsistent"
-        } else {
+        } else if sample.available_memory_bytes < plan.host_reserve_bytes {
             "available host memory is below the guest-runtime reserve"
+        } else {
+            "remaining host headroom cannot satisfy the minimum aggregate guest budget"
         };
+        let shortfall = MINIMUM_GUEST_MEMORY_BUDGET_BYTES
+            .saturating_sub(remaining_after_reserve);
         diagnostic.detail = format!(
-            "GPU BACKING DISABLED: {reason}; status={}; available={} MiB; reserve={} MiB; total={} MiB",
+            "GPU BACKING DISABLED: {reason}; status={}; available={} MiB; reserve={} MiB; remaining_after_reserve={} MiB; minimum_guest={} MiB; shortfall={} MiB; total={} MiB",
             plan.status,
             sample.available_memory_bytes / (1024 * 1024),
             plan.host_reserve_bytes / (1024 * 1024),
+            remaining_after_reserve / (1024 * 1024),
+            MINIMUM_GUEST_MEMORY_BUDGET_BYTES / (1024 * 1024),
+            shortfall / (1024 * 1024),
             sample.total_memory_bytes / (1024 * 1024),
         );
         return diagnostic;
@@ -422,6 +433,29 @@ mod device_memory_policy_tests {
         assert!(diagnostic.detail.contains("available host memory is below"));
         assert!(diagnostic.detail.contains("available=1464 MiB"));
         assert!(diagnostic.detail.contains("reserve=2048 MiB"));
+    }
+
+    #[test]
+    fn reports_minimum_guest_budget_shortfall_when_available_memory_exceeds_reserve() {
+        let mib = 1024 * 1024;
+        let sample = GuestMemoryBudgetSample {
+            total_memory_bytes: 7428 * mib,
+            available_memory_bytes: 2066 * mib,
+            memory_threshold_bytes: 0,
+            low_memory: false,
+            low_ram_device: false,
+        };
+        let diagnostic = guest_gpu_budget_diagnostic_from_sample(sample);
+        assert_eq!(diagnostic.requested_budget_bytes, 0);
+        assert!(diagnostic.detail.contains(
+            "remaining host headroom cannot satisfy the minimum aggregate guest budget"
+        ));
+        assert!(diagnostic.detail.contains("available=2066 MiB"));
+        assert!(diagnostic.detail.contains("reserve=1857 MiB"));
+        assert!(diagnostic.detail.contains("remaining_after_reserve=209 MiB"));
+        assert!(diagnostic.detail.contains("minimum_guest=256 MiB"));
+        assert!(diagnostic.detail.contains("shortfall=47 MiB"));
+        assert!(!diagnostic.detail.contains("below the guest-runtime reserve"));
     }
 
     #[test]
