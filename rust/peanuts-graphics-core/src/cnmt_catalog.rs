@@ -7,10 +7,11 @@
 
 use core::{mem, ptr, slice};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::{
     cnmt_title_loader::VerifiedCnmt,
-    guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools},
+    guest_memory_pools::{GuestMemoryPoolError, GuestMemoryPools, PoolReservation},
     package::{
         pfs0::{Pfs0Archive, Pfs0EntrySource, Pfs0Error},
         ReadAt, SourceReadError,
@@ -257,10 +258,21 @@ pub struct VerifiedPackageContentEntry {
 /// Fully reconciled content metadata for one digest-verified CNMT and one
 /// PFS0 package. Entries are emitted in CNMT order, not package order.
 /// Actual NCA payload hashes are checked separately by verify_nca_content_hash.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct VerifiedPackageCatalog {
     entries: Vec<VerifiedPackageContentEntry>,
+    // The catalog's retained CNMT-ordered entries remain charged while this
+    // verified catalog is used to load the Program NCA.
+    _memory_reservation: Option<Arc<PoolReservation>>,
 }
+
+impl PartialEq for VerifiedPackageCatalog {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl Eq for VerifiedPackageCatalog {}
 
 impl VerifiedPackageCatalog {
     pub fn entries(&self) -> &[VerifiedPackageContentEntry] {
@@ -681,6 +693,7 @@ fn reconcile_verified_cnmt_with_pfs0_inner(
 
     Ok(VerifiedPackageCatalog {
         entries: verified_entries,
+        _memory_reservation: _catalog_reservation.map(Arc::new),
     })
 }
 
