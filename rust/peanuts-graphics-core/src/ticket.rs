@@ -532,7 +532,7 @@ mod tests {
     #[test]
     fn rejects_unknown_signature_types_and_malformed_file_sizes() {
         let mut bytes = make_ticket(TicketSignatureType::Rsa2048Sha256, 0);
-        bytes[..4].copy_from_slice(&0xdead_beefu32.to_be_bytes());
+        bytes[..4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
         assert_eq!(
             parse_ticket(&bytes).err(),
             Some(TicketParseError::UnsupportedSignatureType(0xdead_beef))
