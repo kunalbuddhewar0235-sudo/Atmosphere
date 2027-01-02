@@ -33,6 +33,7 @@ pub enum NsoTitleLoadError {
     Mod0(NsoMod0Error),
     GuestLoad(NsoLoadError),
     InvalidModuleSet,
+    UnsupportedZbicCompression,
     AllocationFailure,
     RollbackIncomplete,
 }
@@ -148,10 +149,18 @@ fn validate_horizon_nso_layout(
     allow_zbic_compression: bool,
 ) -> Result<(), NsoTitleLoadError> {
     let header = nso.header();
-    if header.execute_only_memory
-        || (header.uses_zbic_compression && !allow_zbic_compression)
-    {
+    if header.execute_only_memory {
         return Err(NsoTitleLoadError::InvalidModuleSet);
+    }
+    if header.uses_zbic_compression {
+        // The module-layout contract can identify the one allowed ZBIC case,
+        // but this loader currently supports LZ4 only. Fail closed until the
+        // Switch-native ZBIC decoder is integrated.
+        return if allow_zbic_compression {
+            Err(NsoTitleLoadError::UnsupportedZbicCompression)
+        } else {
+            Err(NsoTitleLoadError::InvalidModuleSet)
+        };
     }
     let text = nso.segment(crate::nso::NsoSegmentKind::Text);
     let rodata = nso.segment(crate::nso::NsoSegmentKind::Rodata);
@@ -499,7 +508,8 @@ mod tests {
         let nso = make_nso();
         let pfs0 = make_pfs0_data(&nso);
         let data_start = SECTION_OFFSET + DATA_REGION_OFFSET;
-        storage[data_start..data_start + DATA_REGION_SIZE].copy_from_slice(&pfs0);
+        assert!(pfs0.len() <= DATA_REGION_SIZE);
+        storage[data_start..data_start + pfs0.len()].copy_from_slice(&pfs0);
         update_integrity_hashes(&mut fs_header, &mut storage, data_start);
 
         let info = NcaFileSystemInfoFfi {
@@ -557,7 +567,7 @@ mod tests {
     }
 
     #[test]
-    fn zbic_flag_is_only_accepted_on_main_when_rtld_and_sdk_are_present() {
+    fn rejects_zbic_main_until_the_native_decoder_is_available() {
         let mut zbic_main = make_nso();
         put32(&mut zbic_main, 0x0c, 0x38 | 0x80);
         let ordinary = make_nso();
@@ -568,10 +578,13 @@ mod tests {
         ]);
         let source = SliceSource::new(&archive_bytes);
         let mut memory = GuestMemory::new(2 * 1024 * 1024).unwrap();
-        let loaded = load_nso_module_set_from_pfs0_source(
-            &source, "main", &mut memory, 0x0600_0000, None, false,
-        ).unwrap();
-        assert_eq!(loaded.modules.len(), 3);
+        assert_eq!(
+            load_nso_module_set_from_pfs0_source(
+                &source, "main", &mut memory, 0x0600_0000, None, false,
+            ),
+            Err(NsoTitleLoadError::UnsupportedZbicCompression),
+        );
+        assert!(memory.is_empty());
 
         let invalid_archive = make_pfs0_entries(&[
             ("main", &ordinary),

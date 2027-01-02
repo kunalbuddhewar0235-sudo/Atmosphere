@@ -2895,7 +2895,8 @@ mod tests {
                 assert_eq!(thread.ideal_core_id, i32::from(expected_core));
                 assert_eq!(thread.context.pc, 0x1000);
                 assert_eq!(thread.context.sp, 0x3000);
-                assert_eq!(thread.context.x[0], 0x1234_5678);
+                assert_eq!(thread.context.x[0], 0); // Main thread receives null argument.
+                assert_eq!(thread.context.x[1], u64::from(created.handle));
                 assert_eq!(thread.context.x[18], 0xAABB_CCDD);
                 assert_eq!(thread.context.tpidrro_el0, created.thread_local_region);
                 assert_eq!(thread.processor_slot, Some(created.processor_slot));

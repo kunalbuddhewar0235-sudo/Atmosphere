@@ -454,6 +454,23 @@ impl GuestProcessSession {
     /// Set the two entry arguments of a newly-created Ready thread before it
     /// becomes scheduler-visible. Switch NSO startup requires X0=null and
     /// X1=the guest handle of the main thread.
+    pub(crate) fn set_ready_thread_entry_arguments(
+        &mut self,
+        id: u64,
+        argument0: u64,
+        argument1: u64,
+    ) -> Result<(), GuestProcessError> {
+        if self.state != GuestProcessState::Ready || self.current_thread_id.is_some() {
+            return Err(GuestProcessError::InvalidState);
+        }
+        let record = self.threads.get_mut(&id).ok_or(GuestProcessError::ThreadNotFound)?;
+        if record.state != GuestThreadState::Ready {
+            return Err(GuestProcessError::InvalidThreadState);
+        }
+        record.context.x[0] = argument0;
+        record.context.x[1] = argument1;
+        Ok(())
+    }
 
     /// Roll back a just-created thread before it becomes scheduler-visible.
     pub fn remove_ready_thread(&mut self, id: u64) -> Result<(), GuestProcessError> {

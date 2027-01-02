@@ -1831,6 +1831,14 @@ mod tests {
             &mut process, 1, &dispatcher,
         );
         assert_eq!(
+            step.cpu_exit,
+            Some(CpuExit::SupervisorCall {
+                immediate: HorizonSvcId::QueryMemory as u16,
+            }),
+            "QueryMemory test must execute the SVC instruction before checking dispatch",
+        );
+        assert_eq!(step.disposition, GuestSchedulerDisposition::ServiceHandled);
+        assert_eq!(
             step.svc_result.unwrap().svc_number,
             HorizonSvcId::QueryMemory as u32,
         );
