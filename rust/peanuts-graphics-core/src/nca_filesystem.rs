@@ -73,6 +73,15 @@ pub enum NcaFilesystemOpenError {
     TicketCertificateChain(TicketPkiError),
     TicketParse(TicketParseError),
     TicketAuthentication(TicketPkiError),
+    /// Ticket-authentication failure enriched with package association metadata.
+    /// These fields are identifiers and parser metadata only; never key material.
+    TicketAuthenticationContext {
+        cause: TicketPkiError,
+        ticket_file: String,
+        certificate_file: String,
+        rights_id_hex: String,
+        ticket_issuer: String,
+    },
     TicketRightsIdMismatch,
     TicketRequiresRightsId,
     TicketRequiresAesCtr,
