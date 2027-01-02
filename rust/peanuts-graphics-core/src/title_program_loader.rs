@@ -592,7 +592,9 @@ pub fn load_program_nso_with_authenticated_npdm_from_verified_title(
 }
 
 pub fn abi_self_check() -> bool {
-    CNMT_CONTENT_TYPE_PROGRAM == 1 && NCA_CONTENT_TYPE_PROGRAM == 0 && DEFAULT_PROGRAM_NSO_ENTRY == "main"
+    CNMT_CONTENT_TYPE_PROGRAM == 1
+        && NCA_CONTENT_TYPE_PROGRAM == 0
+        && DEFAULT_PROGRAM_NSO_ENTRY == "main"
 }
 
 #[cfg(test)]
