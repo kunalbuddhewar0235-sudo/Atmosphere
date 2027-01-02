@@ -99,7 +99,7 @@ pub fn resolve_title_key(
     // Strip it only at the start; the configured input-size limit above still
     // applies to the complete file as read from storage.
     let title_keys_contents = title_keys_contents
-        .strip_prefix(b"\\xEF\\xBB\\xBF")
+        .strip_prefix(b"\xEF\xBB\xBF")
         .unwrap_or(title_keys_contents);
 
     let expected_rights_id = rights_id_hex(rights_id);
@@ -188,7 +188,7 @@ mod tests {
             0x01, 0x00, 0xdc, 0xa0, 0x06, 0x4a, 0x60, 0x00,
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08,
         ];
-        let input = b"\\xEF\\xBB\\xBF0100dca0064a60000000000000000008 = 000102030405060708090a0b0c0d0e0f\\r\\n";
+        let input = b"\xEF\xBB\xBF0100dca0064a60000000000000000008 = 000102030405060708090a0b0c0d0e0f\\r\\n";
         let key = resolve_title_key(input, &REPORTED_RIGHTS_ID).unwrap();
         assert_eq!(key.as_bytes(), &core::array::from_fn(|index| index as u8));
     }
