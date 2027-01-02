@@ -6,10 +6,8 @@ use std::{
 
 use libhac::ticket::Ticket as LibHacTicket;
 use peanuts_graphics_core::{
-    ticket::{parse_ticket, TicketSignatureType},
-    ticket_pki::{
-        authenticate_ticket, parse_certificate_chain, resolve_pki_root_modulus,
-    },
+    ticket::{TicketSignatureType, parse_ticket},
+    ticket_pki::{authenticate_ticket, parse_certificate_chain, resolve_pki_root_modulus},
 };
 
 const MAX_TICKET_BYTES: usize = 1024 * 1024;
@@ -101,8 +99,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Peanuts is authoritative here: it authenticates the ticket signer
     // certificate and every issuer certificate up to the pinned retail root.
-    let peanuts_result =
-        authenticate_ticket(parsed_ticket, &certificate_chain, &retail_root);
+    let peanuts_result = authenticate_ticket(parsed_ticket, &certificate_chain, &retail_root);
     let peanuts_status = match &peanuts_result {
         Ok(_) => "AUTHENTICATED".to_owned(),
         Err(error) => format!("REJECTED({error:?})"),
@@ -112,9 +109,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // signed body begins at 0x140, and reads the signer key at fixed offsets.
     // Run it only when those assumptions are proven to match this ticket and
     // the signer certificate resolved by Peanuts.
-    let libhac_status = if raw_signature_type
-        != TicketSignatureType::Rsa2048Sha256.raw_value()
-    {
+    let libhac_status = if raw_signature_type != TicketSignatureType::Rsa2048Sha256.raw_value() {
         "SKIPPED(unsupported-by-libhac-signature-type)".to_owned()
     } else if signed_body_offset != 0x140 || signed_body_len != 0x180 {
         "SKIPPED(unexpected-signed-body-layout)".to_owned()
@@ -157,7 +152,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!();
     println!("Interpretation:");
     println!("- Peanuts AUTHENTICATED means the signer chain and ticket signature both passed.");
-    println!("- libhac VALID is only a ticket-signature cross-check against the resolved signer key.");
+    println!(
+        "- libhac VALID is only a ticket-signature cross-check against the resolved signer key."
+    );
     println!("- libhac does not authenticate the certificate chain and never overrides Peanuts.");
 
     Ok(())
