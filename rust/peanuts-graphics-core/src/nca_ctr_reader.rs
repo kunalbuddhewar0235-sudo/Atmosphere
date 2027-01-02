@@ -379,6 +379,114 @@ mod tests {
     }
 
     #[test]
+    fn decrypts_hash_layer_against_independent_openssl_ctr_vectors() {
+        // Fixed known-answer fixtures produced independently with OpenSSL
+        // AES-128-ECB over the big-endian NCA CTR blocks, followed by XOR with
+        // the plaintext. Do not generate these fixtures with this module.
+        const KEY: [u8; 16] = [
+            0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
+            0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c,
+        ];
+        const UPPER_IV: u64 = 0x0102_0304_0506_0708;
+        const SECTION_OFFSET: u64 = 0x0c00;
+        const HASH_LAYER_PLAINTEXT: [u8; 32] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+            0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+            0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+            0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f,
+        ];
+        const HASH_LAYER_CIPHERTEXT: [u8; 32] = [
+            0x16, 0x22, 0x6a, 0x7e, 0x9b, 0x17, 0x0e, 0xb3,
+            0xce, 0x74, 0x5e, 0x28, 0x56, 0xcd, 0x17, 0x6f,
+            0x25, 0xc3, 0x95, 0xc7, 0xa0, 0x01, 0xb9, 0x4c,
+            0x56, 0xa5, 0x85, 0x52, 0xd8, 0x45, 0xbc, 0x7f,
+        ];
+
+        let key = SecretKey16::from_bytes(&KEY).unwrap();
+
+        // Test the byte-range decryptor directly against the external vector.
+        let mut direct = HASH_LAYER_CIPHERTEXT;
+        decrypt_aes_ctr_at_offset(
+            &mut direct,
+            key.as_bytes(),
+            UPPER_IV,
+            SECTION_OFFSET,
+        ).unwrap();
+        assert_eq!(direct, HASH_LAYER_PLAINTEXT);
+
+        // Then test the real section-backed reader at the exact absolute NCA
+        // offset used for the 32-byte hierarchical-hash layer.
+        let mut nca = vec![0u8; SECTION_OFFSET as usize + 0x100];
+        nca[SECTION_OFFSET as usize..SECTION_OFFSET as usize + HASH_LAYER_CIPHERTEXT.len()]
+            .copy_from_slice(&HASH_LAYER_CIPHERTEXT);
+        let source = SliceSource::new(&nca);
+        let section = NcaCtrSectionSource::new(
+            &source,
+            &key,
+            UPPER_IV,
+            SECTION_OFFSET,
+            0x100,
+        ).unwrap();
+
+        let mut raw_ciphertext = [0u8; 32];
+        source.read_exact_at(
+            SECTION_OFFSET,
+            &mut raw_ciphertext,
+            nca.len() as u64,
+        ).unwrap();
+        assert_eq!(raw_ciphertext, HASH_LAYER_CIPHERTEXT);
+
+        let mut decrypted_hash_layer = [0u8; 32];
+        section.read_exact_at(
+            0,
+            &mut decrypted_hash_layer,
+            decrypted_hash_layer.len() as u64,
+        ).unwrap();
+        assert_eq!(decrypted_hash_layer, HASH_LAYER_PLAINTEXT);
+
+        // A second independently generated vector begins seven bytes into
+        // the section, exercising partial-block positioning and the next
+        // counter block without using the local encrypt/decrypt routine.
+        const UNALIGNED_CIPHERTEXT: [u8; 53] = [
+            0xb7, 0xcc, 0x6c, 0x4c, 0x3c, 0x7c, 0xed, 0x2d,
+            0x5b, 0x77, 0x9b, 0xd7, 0x83, 0xea, 0x71, 0xc3,
+            0x28, 0x34, 0x3d, 0x17, 0xc6, 0x52, 0xc5, 0x06,
+            0xcb, 0xe3, 0xa4, 0x4a, 0x28, 0x3f, 0x42, 0x15,
+            0xcd, 0xbf, 0x04, 0x24, 0x23, 0xcd, 0xa1, 0xae,
+            0xa6, 0xc9, 0x45, 0xdd, 0x0a, 0x31, 0xa9, 0x94,
+            0xbc, 0x9f, 0x83, 0xaa, 0x4b,
+        ];
+        const UNALIGNED_PLAINTEXT: [u8; 53] = [
+            0x03, 0x0a, 0x11, 0x18, 0x1f, 0x26, 0x2d, 0x34,
+            0x3b, 0x42, 0x49, 0x50, 0x57, 0x5e, 0x65, 0x6c,
+            0x73, 0x7a, 0x81, 0x88, 0x8f, 0x96, 0x9d, 0xa4,
+            0xab, 0xb2, 0xb9, 0xc0, 0xc7, 0xce, 0xd5, 0xdc,
+            0xe3, 0xea, 0xf1, 0xf8, 0xff, 0x06, 0x0d, 0x14,
+            0x1b, 0x22, 0x29, 0x30, 0x37, 0x3e, 0x45, 0x4c,
+            0x53, 0x5a, 0x61, 0x68, 0x6f,
+        ];
+        let unaligned_offset = SECTION_OFFSET + 7;
+        let mut nca_unaligned = vec![0u8; SECTION_OFFSET as usize + 0x100];
+        nca_unaligned[unaligned_offset as usize..unaligned_offset as usize + UNALIGNED_CIPHERTEXT.len()]
+            .copy_from_slice(&UNALIGNED_CIPHERTEXT);
+        let unaligned_source = SliceSource::new(&nca_unaligned);
+        let unaligned_section = NcaCtrSectionSource::new(
+            &unaligned_source,
+            &key,
+            UPPER_IV,
+            SECTION_OFFSET,
+            0x100,
+        ).unwrap();
+        let mut unaligned_plaintext = [0u8; 53];
+        unaligned_section.read_exact_at(
+            7,
+            &mut unaligned_plaintext,
+            unaligned_plaintext.len() as u64,
+        ).unwrap();
+        assert_eq!(unaligned_plaintext, UNALIGNED_PLAINTEXT);
+    }
+
+    #[test]
     fn rejects_out_of_range_reads_without_modifying_destination() {
         const SECTION_OFFSET: u64 = 0x1000;
         const SECTION_SIZE: u64 = 0x100;
