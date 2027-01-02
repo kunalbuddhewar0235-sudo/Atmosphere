@@ -233,6 +233,19 @@ mod tests {
     }
 
     #[test]
+    fn android_memory_threshold_can_raise_the_default_host_reserve() {
+        let threshold = 1024 * 1024 * 1024;
+        let plan = calculate_guest_memory_budget(sample(
+            8 * 1024 * 1024 * 1024,
+            6 * 1024 * 1024 * 1024,
+            threshold,
+        ));
+        assert_eq!(plan.status, GuestMemoryBudgetStatus::Ready.code());
+        assert_eq!(plan.host_reserve_bytes, threshold);
+        assert_eq!(plan.guest_memory_budget_bytes, 5 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
     fn low_ram_device_uses_lower_budget_cap() {
         let mut input = sample(
             4 * 1024 * 1024 * 1024,
