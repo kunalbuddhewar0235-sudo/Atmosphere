@@ -614,8 +614,18 @@ impl DiagnosticUiModel {
                 return;
             }
         };
+        const MAXIMUM_DIRECTORY_SCAN_ENTRIES: usize = 4096;
         let mut entries = Vec::new();
+        let mut scanned_entries = 0usize;
         for entry in read_dir {
+            scanned_entries = scanned_entries.saturating_add(1);
+            if scanned_entries > MAXIMUM_DIRECTORY_SCAN_ENTRIES {
+                self.title_picker_error = Some(
+                    "DIRECTORY SCAN LIMITED TO 4096 ITEMS; OPEN A SUBFOLDER TO NARROW THE SEARCH"
+                        .to_owned(),
+                );
+                break;
+            }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(_) => continue,
