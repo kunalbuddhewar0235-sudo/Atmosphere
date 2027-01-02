@@ -13,7 +13,7 @@ use crate::{
     cnmt_catalog::{
         CnmtHashMatchedNcaEntry, NcaContentHashError, VerifiedPackageCatalog,
     },
-    cnmt_title_loader::VerifiedCnmt,
+    cnmt_title_loader::{VerifiedCnmt, VerifiedCnmtDigestStatus},
     guest_memory::GuestMemory,
     guest_memory_pools::GuestMemoryPools,
     nca_filesystem::{
@@ -65,12 +65,33 @@ pub enum ProgramNsoLoadError {
     Nso(NsoTitleLoadError),
 }
 
+/// Accept only one of the two provenance states emitted by the CNMT loader.
+/// A production-inherited digest is usable only when it came through the
+/// authenticated Meta-NCA capability path; it is never relabeled as a local
+/// digest match. The enclosing Meta-NCA Sign1 and section HTree checks are
+/// prerequisites enforced before VerifiedCnmt can be constructed.
+fn cnmt_digest_evidence_is_authenticated(cnmt: &VerifiedCnmt) -> bool {
+    let summary = cnmt.summary();
+    if summary.trailing_digest_present != 1 {
+        return false;
+    }
+
+    match cnmt.digest_status() {
+        VerifiedCnmtDigestStatus::LocallyVerified => {
+            summary.trailing_digest_verified == 1 && cnmt.digest_evidence().matches
+        }
+        VerifiedCnmtDigestStatus::InheritedDevelopmentDigest => {
+            summary.trailing_digest_verified == 0 && !cnmt.digest_evidence().matches
+        }
+    }
+}
+
 fn select_program_record(
     cnmt: &VerifiedCnmt,
     id_offset: u8,
 ) -> Result<&CnmtContentRecordFfi, ProgramNsoLoadError> {
     let summary = cnmt.summary();
-    if summary.trailing_digest_present != 1 || summary.trailing_digest_verified != 1 {
+    if !cnmt_digest_evidence_is_authenticated(cnmt) {
         return Err(ProgramNsoLoadError::UnverifiedCnmt);
     }
     if cnmt.content_records().len() != summary.content_count {
@@ -1058,6 +1079,72 @@ mod tests {
         );
         assert_eq!(memory.mapped_bytes(), 0);
         assert!(memory.is_empty());
+    }
+
+    fn cnmt_with_digest_status(
+        digest_status: VerifiedCnmtDigestStatus,
+        trailing_digest_verified: u8,
+    ) -> VerifiedCnmt {
+        let record = CnmtContentRecordFfi {
+            content_type: CNMT_CONTENT_TYPE_PROGRAM,
+            id_offset: 0,
+            ..CnmtContentRecordFfi::default()
+        };
+        VerifiedCnmt::from_parts_for_tests_with_digest_status(
+            CnmtSummaryFfi {
+                content_count: 1,
+                trailing_digest_present: 1,
+                trailing_digest_verified,
+                ..CnmtSummaryFfi::default()
+            },
+            vec![record],
+            Vec::new(),
+            digest_status,
+        )
+    }
+
+    #[test]
+    fn accepts_production_inherited_digest_only_with_explicit_authenticated_provenance() {
+        let cnmt = cnmt_with_digest_status(
+            VerifiedCnmtDigestStatus::InheritedDevelopmentDigest,
+            0,
+        );
+        let record = select_program_record(&cnmt, 0)
+            .expect("authenticated production Meta-NCA may carry an inherited CNMT digest");
+        assert_eq!(record.content_type, CNMT_CONTENT_TYPE_PROGRAM);
+        assert_eq!(cnmt.summary().trailing_digest_verified, 0);
+        assert!(!cnmt.digest_evidence().matches);
+    }
+
+    #[test]
+    fn rejects_digest_status_and_legacy_summary_flag_disagreement() {
+        let locally_verified_but_unmatched = cnmt_with_digest_status(
+            VerifiedCnmtDigestStatus::LocallyVerified,
+            0,
+        );
+        assert_eq!(
+            select_program_record(&locally_verified_but_unmatched, 0).err(),
+            Some(ProgramNsoLoadError::UnverifiedCnmt),
+        );
+
+        let inherited_but_marked_locally_verified = cnmt_with_digest_status(
+            VerifiedCnmtDigestStatus::InheritedDevelopmentDigest,
+            1,
+        );
+        assert_eq!(
+            select_program_record(&inherited_but_marked_locally_verified, 0).err(),
+            Some(ProgramNsoLoadError::UnverifiedCnmt),
+        );
+    }
+
+    #[test]
+    fn accepts_locally_verified_cnmt_with_matching_digest_evidence() {
+        let cnmt = cnmt_with_digest_status(
+            VerifiedCnmtDigestStatus::LocallyVerified,
+            1,
+        );
+        assert!(cnmt.digest_evidence().matches);
+        assert!(select_program_record(&cnmt, 0).is_ok());
     }
 
     #[test]
