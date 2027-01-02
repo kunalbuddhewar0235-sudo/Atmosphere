@@ -2,7 +2,8 @@
 //!
 //! This shell owns Activity lifecycle, touch-operated diagnostics, native input,
 //! authenticated NSP title selection/launch, live pool reporting and Vulkan
-//! presentation. Full guest CPU/game execution remains a separate integration stage.
+//! presentation. Authenticated titles advance on a bounded dedicated CPU worker;
+//! full game compatibility still depends on the remaining CPU/GPU/Horizon work.
 
 #[cfg(target_os = "android")]
 use android_activity::{
@@ -18,6 +19,7 @@ use peanuts_graphics_core::android_title_session::{
     peanuts_title_session_stop_and_release, take_last_title_session_load_error,
     title_memory_pool_snapshot, TITLE_SESSION_NOT_FOUND,
     PeanutsGuestMemoryBudgetReport, PeanutsTitleSessionCreateReport,
+    PeanutsTitleSessionStepReport, peanuts_title_session_run_slice,
     reset_title_hid_input, clear_title_hid_touches, update_title_hid_axes,
     update_title_hid_key, update_title_hid_touch, AndroidTitleSessionDrawBackend,
 };
@@ -71,7 +73,11 @@ use std::{
     fs::File,
     io::Read,
     os::fd::IntoRawFd,
-    sync::mpsc::{self, Sender},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Sender},
+        Arc,
+    },
     thread,
 };
 #[cfg(target_os = "android")]
@@ -82,9 +88,7 @@ use peanuts_graphics_core::guest_memory_budget::{
     GuestMemoryBudgetSample, GuestMemoryBudgetStatus,
     MINIMUM_GUEST_MEMORY_BUDGET_BYTES,
 };
-#[cfg(all(target_os = "android", feature = "bringup-diagnostics"))]
-use std::sync::atomic::{AtomicBool, Ordering};
-
+use peanuts_graphics_core::guest_process::GuestProcessState;
 /// Present at the requested native 30/60 FPS cadence instead of rendering
 /// on every short Android event-poll wakeup (which could drive ~120 FPS).
 #[derive(Clone, Copy, Debug)]
@@ -606,6 +610,22 @@ mod frame_pacer_tests {
         pacer.frame_rendered(start + Duration::from_millis(100));
         assert!(!pacer.should_render(start + Duration::from_millis(100)));
         assert!(pacer.should_render(start + Duration::from_millis(117)));
+    }
+}
+
+#[cfg(test)]
+mod title_execution_state_tests {
+    use super::*;
+
+    #[test]
+    fn only_stopped_and_faulted_processes_are_terminal_for_the_cpu_worker() {
+        assert!(!is_terminal_guest_process_state(u32::from(GuestProcessState::Empty as u8)));
+        assert!(!is_terminal_guest_process_state(u32::from(GuestProcessState::Created as u8)));
+        assert!(!is_terminal_guest_process_state(u32::from(GuestProcessState::Loading as u8)));
+        assert!(!is_terminal_guest_process_state(u32::from(GuestProcessState::Ready as u8)));
+        assert!(!is_terminal_guest_process_state(u32::from(GuestProcessState::Running as u8)));
+        assert!(is_terminal_guest_process_state(u32::from(GuestProcessState::Stopped as u8)));
+        assert!(is_terminal_guest_process_state(u32::from(GuestProcessState::Faulted as u8)));
     }
 }
 
@@ -1555,6 +1575,123 @@ impl Drop for TitleLaunchResult {
 }
 
 #[cfg(target_os = "android")]
+const TITLE_EXECUTION_INSTRUCTION_BUDGET: u64 = 1_000_000;
+#[cfg(target_os = "android")]
+const TITLE_EXECUTION_SLICE_INTERVAL: Duration = Duration::from_millis(16);
+
+#[cfg(target_os = "android")]
+#[derive(Debug)]
+enum TitleExecutionEvent {
+    Progress {
+        slices_completed: u64,
+        thread_id: u64,
+        disposition: u32,
+    },
+    Failed {
+        status: i32,
+    },
+    ProcessTerminated {
+        process_state: u32,
+        slices_completed: u64,
+    },
+}
+
+#[cfg(target_os = "android")]
+struct TitleExecutionWorker {
+    stop_requested: Arc<AtomicBool>,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "android")]
+impl TitleExecutionWorker {
+    fn stop_and_join(&mut self) {
+        self.stop_requested.store(true, Ordering::Release);
+        if let Some(join_handle) = self.join_handle.take() {
+            if join_handle.join().is_err() {
+                eprintln!("Peanuts guest CPU worker panicked while shutting down");
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+impl Drop for TitleExecutionWorker {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn is_terminal_guest_process_state(process_state: u32) -> bool {
+    process_state == u32::from(GuestProcessState::Stopped as u8)
+        || process_state == u32::from(GuestProcessState::Faulted as u8)
+}
+
+#[cfg(target_os = "android")]
+fn start_title_execution_worker(
+    session_handle: u64,
+    sender: &Sender<TitleExecutionEvent>,
+) -> Result<TitleExecutionWorker, String> {
+    if session_handle == 0 {
+        return Err("cannot start guest CPU execution without a title session".to_owned());
+    }
+
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let worker_stop_requested = Arc::clone(&stop_requested);
+    let worker_sender = sender.clone();
+    let join_handle = thread::Builder::new()
+        .name("peanuts-title-cpu".to_owned())
+        .spawn(move || {
+            let mut last_progress_report = Instant::now();
+            while !worker_stop_requested.load(Ordering::Acquire) {
+                let mut report = PeanutsTitleSessionStepReport::default();
+                let status = unsafe {
+                    peanuts_title_session_run_slice(
+                        session_handle,
+                        TITLE_EXECUTION_INSTRUCTION_BUDGET,
+                        &mut report,
+                    )
+                };
+
+                if status != 0 {
+                    if !worker_stop_requested.load(Ordering::Acquire) {
+                        let _ = worker_sender.send(TitleExecutionEvent::Failed { status });
+                    }
+                    break;
+                }
+
+                if is_terminal_guest_process_state(report.process_state) {
+                    let _ = worker_sender.send(TitleExecutionEvent::ProcessTerminated {
+                        process_state: report.process_state,
+                        slices_completed: report.slices_completed,
+                    });
+                    break;
+                }
+
+                let now = Instant::now();
+                if now.saturating_duration_since(last_progress_report) >= Duration::from_secs(1) {
+                    let _ = worker_sender.send(TitleExecutionEvent::Progress {
+                        slices_completed: report.slices_completed,
+                        thread_id: report.thread_id,
+                        disposition: report.disposition,
+                    });
+                    last_progress_report = now;
+                }
+
+                // A one-million-instruction maximum keeps every scheduler call
+                // bounded. Yield between slices so input, draw draining, and
+                // Vulkan fence retirement can compete for the session registry.
+                thread::sleep(TITLE_EXECUTION_SLICE_INTERVAL);
+            }
+        })
+        .map_err(|error| format!("could not start guest CPU worker: {error}"))?;
+
+    Ok(TitleExecutionWorker {
+        stop_requested,
+        join_handle: Some(join_handle),
+    })
+}
+
+#[cfg(target_os = "android")]
 fn read_title_key_file(path: &Path, maximum_bytes: usize) -> Result<Zeroizing<Vec<u8>>, String> {
     let file = File::open(path)
         .map_err(|error| format!("OPEN KEY FILE {}: {error}", path.display()))?;
@@ -1689,7 +1826,7 @@ fn execute_authenticated_title_launch(
         success: true,
         session_handle: Some(report.session_handle),
         detail: format!(
-            "AUTHENTICATED TITLE SESSION ACTIVE: program_id=0x{:016X}; entry=0x{:016X}; guest_budget={} MiB",
+            "AUTHENTICATED TITLE SESSION LOADED: program_id=0x{:016X}; entry=0x{:016X}; guest_budget={} MiB",
             report.program_id,
             report.entry_point,
             report.guest_memory_budget_bytes / (1024 * 1024),
@@ -1749,7 +1886,13 @@ fn start_authenticated_title_worker(
 fn stop_authenticated_title(
     ui: &mut DiagnosticUiModel,
     active_window: &mut Option<ActiveVulkanWindow>,
+    execution_worker: &mut Option<TitleExecutionWorker>,
 ) {
+    // Stop guest instruction submission before checking GPU fences. Once this
+    // joins, no later guest slice can enqueue work behind the retirement check.
+    if let Some(mut worker) = execution_worker.take() {
+        worker.stop_and_join();
+    }
     let Some(session_handle) = active_title_session_handle() else {
         ui.title_launch_finished(false, "NO ACTIVE TITLE SESSION TO STOP");
         return;
@@ -1801,6 +1944,7 @@ fn dispatch_diagnostic_ui_action(
     ui: &mut DiagnosticUiModel,
     active_window: &mut Option<ActiveVulkanWindow>,
     title_launch_sender: &Sender<TitleLaunchResult>,
+    execution_worker: &mut Option<TitleExecutionWorker>,
 ) -> InputStatus {
     match action {
         DiagnosticUiAction::None => InputStatus::Unhandled,
@@ -1878,7 +2022,7 @@ fn dispatch_diagnostic_ui_action(
             InputStatus::Handled
         }
         DiagnosticUiAction::StopTitle => {
-            stop_authenticated_title(ui, active_window);
+            stop_authenticated_title(ui, active_window, execution_worker);
             InputStatus::Handled
         }
         DiagnosticUiAction::ClearLogs => {
@@ -1894,6 +2038,7 @@ fn handle_diagnostic_ui_input(
     ui: &mut DiagnosticUiModel,
     active_window: &mut Option<ActiveVulkanWindow>,
     title_launch_sender: &Sender<TitleLaunchResult>,
+    execution_worker: &mut Option<TitleExecutionWorker>,
     surface_width: u32,
     surface_height: u32,
 ) -> InputStatus {
@@ -1913,7 +2058,7 @@ fn handle_diagnostic_ui_input(
     let previous_revision = ui.revision();
     let action = ui.handle_touch(pointer.x(), pointer.y(), surface_width, surface_height);
     let action_status = dispatch_diagnostic_ui_action(
-        action, ui, active_window, title_launch_sender,
+        action, ui, active_window, title_launch_sender, execution_worker,
     );
     if ui.revision() != previous_revision && action_status == InputStatus::Unhandled {
         InputStatus::Handled
@@ -1944,6 +2089,8 @@ pub fn android_main(app: AndroidApp) {
 
     let mut diagnostic_ui = DiagnosticUiModel::default();
     let (title_launch_sender, title_launch_receiver) = mpsc::channel::<TitleLaunchResult>();
+    let (title_execution_sender, title_execution_receiver) = mpsc::channel::<TitleExecutionEvent>();
+    let mut active_title_execution_worker: Option<TitleExecutionWorker> = None;
     diagnostic_ui.push_log(DiagnosticLogLevel::Info, "RUST NATIVE DIAGNOSTIC UI STARTED");
     let mut destroy_requested = false;
     let mut native_window_available = app.native_window().is_some();
@@ -2170,6 +2317,7 @@ pub fn android_main(app: AndroidApp) {
                                 &mut diagnostic_ui,
                                 &mut active_vulkan_window,
                                 &title_launch_sender,
+                                &mut active_title_execution_worker,
                                 touch_width,
                                 touch_height,
                             );
@@ -2198,6 +2346,7 @@ pub fn android_main(app: AndroidApp) {
                         stop_authenticated_title(
                             &mut diagnostic_ui,
                             &mut active_vulkan_window,
+                            &mut active_title_execution_worker,
                         );
                     }
                     shutdown_active_window(&mut active_vulkan_window);
@@ -2216,17 +2365,84 @@ pub fn android_main(app: AndroidApp) {
             // Taking the handle transfers ownership from the queued result to
             // the live Activity. If this loop is skipped during destruction,
             // dropping the queued result instead releases the session.
-            let accepted_session = result.success && result.session_handle.take().is_some();
+            let accepted_handle = if result.success {
+                result.session_handle.take()
+            } else {
+                None
+            };
+            let accepted_session = accepted_handle.is_some();
             let detail = if result.success && !accepted_session {
                 "TITLE WORKER REPORTED SUCCESS WITHOUT A SESSION HANDLE"
             } else {
                 result.detail.as_str()
             };
             diagnostic_ui.title_launch_finished(accepted_session, detail);
-            if accepted_session {
+            if let Some(session_handle) = accepted_handle {
                 let mut environment = diagnostic_ui.environment().clone();
                 environment.guest_title_active = true;
                 diagnostic_ui.update_environment(environment);
+
+                // A previous worker may have exited after a guest fault. Join
+                // it before installing the worker for this newly accepted title.
+                if let Some(mut previous) = active_title_execution_worker.take() {
+                    previous.stop_and_join();
+                }
+                match start_title_execution_worker(session_handle, &title_execution_sender) {
+                    Ok(worker) => {
+                        active_title_execution_worker = Some(worker);
+                        diagnostic_ui.push_log(
+                            DiagnosticLogLevel::Info,
+                            "GUEST CPU SCHEDULER STARTED: bounded 1,000,000-instruction slices on a dedicated Rust worker",
+                        );
+                    }
+                    Err(error) => {
+                        diagnostic_ui.push_log(
+                            DiagnosticLogLevel::Error,
+                            &format!("AUTHENTICATED TITLE SESSION IS LOADED BUT CPU EXECUTION DID NOT START: {error}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        while let Ok(event) = title_execution_receiver.try_recv() {
+            match event {
+                TitleExecutionEvent::Progress {
+                    slices_completed,
+                    thread_id,
+                    disposition,
+                } => {
+                    diagnostic_ui.push_log(
+                        DiagnosticLogLevel::Info,
+                        &format!(
+                            "GUEST CPU SCHEDULER RUNNING: slices={slices_completed}; last_thread={thread_id}; disposition={disposition}",
+                        ),
+                    );
+                }
+                TitleExecutionEvent::Failed { status } => {
+                    diagnostic_ui.push_log(
+                        DiagnosticLogLevel::Error,
+                        &format!(
+                            "GUEST CPU SCHEDULER STOPPED: title-session slice failed with status={status}; session retained for Stop Title",
+                        ),
+                    );
+                }
+                TitleExecutionEvent::ProcessTerminated {
+                    process_state,
+                    slices_completed,
+                } => {
+                    let level = if process_state == u32::from(GuestProcessState::Faulted as u8) {
+                        DiagnosticLogLevel::Error
+                    } else {
+                        DiagnosticLogLevel::Info
+                    };
+                    diagnostic_ui.push_log(
+                        level,
+                        &format!(
+                            "GUEST PROCESS TERMINATED: state={process_state}; slices={slices_completed}; title session retained for explicit cleanup",
+                        ),
+                    );
+                }
             }
         }
 
