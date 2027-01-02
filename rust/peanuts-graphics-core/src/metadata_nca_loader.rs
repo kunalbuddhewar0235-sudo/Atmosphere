@@ -283,9 +283,9 @@ impl MetadataNcaDiscoveryError {
 }
 
 /// Discover and authenticate the base Application CNMT in an NSP/PFS0 package.
-////
-//// Merged NSPs may also contain Patch and AddOnContent Meta NCAs. They are
-//// authenticated when readable but are not selected by this base-game loader.
+///
+/// Merged NSPs may also contain Patch and AddOnContent Meta NCAs. They are
+/// authenticated when readable but are not selected by this base-game loader.
 ///
 /// Only canonical lower-case content-ID `.nca` and `.cnmt.nca` names are
 /// examined. The filename selects discovery candidates; the decrypted content
