@@ -864,7 +864,7 @@ mod tests {
             "PKI_ROOT_SIGN_KEY_MODULUS",
             "Pki_Root_Sign_Key_Modulus",
         ] {
-            let key_file = format!("{key_name} = {ROOT_MODULUS_HEX}\\n");
+            let key_file = format!("{key_name} = {ROOT_MODULUS_HEX}\n");
             let root = parse_pki_root_modulus(key_file.as_bytes()).unwrap();
             assert_eq!(root.as_bytes().as_slice(), expected.as_slice());
         }
@@ -873,7 +873,7 @@ mod tests {
     #[test]
     fn root_modulus_duplicate_detection_is_case_insensitive() {
         let duplicate = format!(
-            "pki_root_sign_key_modulus={}\\nPKI_ROOT_SIGN_KEY_MODULUS={}\\n",
+            "pki_root_sign_key_modulus={}\nPKI_ROOT_SIGN_KEY_MODULUS={}\n",
             ROOT_MODULUS_HEX,
             ROOT_MODULUS_HEX
         );
