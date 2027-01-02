@@ -33,7 +33,7 @@ use crate::{
     nca_section_integrity::NcaFileSystemInfoFfi,
     nca_title_keys::{resolve_title_key, TitleKeyLookupError},
     ticket_pki::{
-        authenticate_ticket, parse_certificate_chain, parse_pki_root_modulus,
+        authenticate_ticket, parse_certificate_chain, resolve_pki_root_modulus,
         AuthenticatedTicket, PkiRootKeyError, TicketPkiError,
     },
     ticket::{parse_ticket, TicketParseError},
@@ -798,7 +798,7 @@ pub fn with_authenticated_nca_filesystem_with_ticket<R>(
         NcaFsHeaderMetadata,
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
-    let root = parse_pki_root_modulus(prod_keys_contents)
+    let root = resolve_pki_root_modulus(prod_keys_contents)
         .map_err(NcaFilesystemOpenError::TicketRootKey)?;
     let certificate_chain = parse_certificate_chain(certificate_chain_contents)
         .map_err(NcaFilesystemOpenError::TicketCertificateChain)?;
@@ -841,7 +841,7 @@ pub fn with_authenticated_nca_filesystem_with_ticket_and_decrypted_header_and_me
         &[u8],
     ) -> R,
 ) -> Result<R, NcaFilesystemOpenError> {
-    let root = parse_pki_root_modulus(prod_keys_contents)
+    let root = resolve_pki_root_modulus(prod_keys_contents)
         .map_err(NcaFilesystemOpenError::TicketRootKey)?;
     let certificate_chain = parse_certificate_chain(certificate_chain_contents)
         .map_err(NcaFilesystemOpenError::TicketCertificateChain)?;
