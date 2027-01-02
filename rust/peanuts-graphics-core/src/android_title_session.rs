@@ -2123,6 +2123,31 @@ mod tests {
         assert!(snapshot.total_used_bytes <= snapshot.backing_budget_limit_bytes);
         assert_eq!(active_title_session_handle(), Some(handle));
 
+        // Exercise the same public stepping API used by the Android CPU worker.
+        // The fixture begins with a NOP and then exits through SVC #EXIT_PROCESS.
+        let mut first_step = PeanutsTitleSessionStepReport::default();
+        assert_eq!(
+            unsafe { peanuts_title_session_run_slice(handle, 1, &mut first_step) },
+            TITLE_SESSION_OK,
+        );
+        assert_eq!(first_step.status, TITLE_SESSION_OK);
+        assert_eq!(first_step.slices_completed, 1);
+        assert_eq!(
+            first_step.process_state,
+            u32::from(GuestProcessState::Running as u8),
+        );
+
+        let mut exit_step = PeanutsTitleSessionStepReport::default();
+        assert_eq!(
+            unsafe { peanuts_title_session_run_slice(handle, 1, &mut exit_step) },
+            TITLE_SESSION_OK,
+        );
+        assert_eq!(exit_step.slices_completed, 2);
+        assert_eq!(
+            exit_step.process_state,
+            u32::from(GuestProcessState::Stopped as u8),
+        );
+
         let (second_path, second_fd) = create_temporary_file(b"not a package");
         let keys = [b'k'];
         let mut second_report = PeanutsTitleSessionCreateReport::default();
