@@ -611,7 +611,13 @@ fn with_verified_nca_filesystem_inner<R>(
             .map_err(NcaFilesystemOpenError::CtrReader)?;
 
             let key_source = if metadata.has_rights_id != 0 {
-                if authenticated_ticket.is_some() { "ticket" } else { "title.keys" }
+                if ticket_key_candidate.is_some() {
+                    "ticket-key-candidate"
+                } else if authenticated_ticket.is_some() {
+                    "ticket"
+                } else {
+                    "title.keys"
+                }
             } else {
                 "prod.keys-key-area"
             };
