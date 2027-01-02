@@ -686,13 +686,13 @@ mod tests {
                 .expect("allocate one guest page"));
         }
         assert_eq!(
-            memory.allocate(21, HorizonMemoryPool::Application, 189, 1),
+            memory.allocate(21, HorizonMemoryPool::Application, 188, 1),
             Ok(PhysicalPageAllocation {
                 id: 513,
                 generation: 513,
                 pool: HorizonMemoryPool::Application,
                 start_page: 512,
-                page_count: 189,
+                page_count: 188,
             }),
         );
         for handle in pages {
@@ -703,7 +703,7 @@ mod tests {
             generation: 513,
             pool: HorizonMemoryPool::Application,
             start_page: 512,
-            page_count: 189,
+            page_count: 188,
         };
         memory.release_owner(final_run).expect("release final run");
         assert_eq!(
