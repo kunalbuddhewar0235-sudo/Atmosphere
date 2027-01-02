@@ -1,0 +1,29 @@
+name: Ticket reference checker
+
+on:
+  pull_request:
+    paths:
+      - "tools/ticket-reference-check/**"
+      - ".github/workflows/ticket-reference-check.yml"
+      - "rust/peanuts-graphics-core/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-reference-checker:
+    name: Rust 1.101.0 reference-checker compile and format
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.101.0
+        with:
+          components: clippy, rustfmt
+      - name: Check formatting
+        run: cargo fmt --manifest-path tools/ticket-reference-check/Cargo.toml -- --check
+      - name: Compile the isolated reference checker
+        run: cargo check --manifest-path tools/ticket-reference-check/Cargo.toml --all-targets
+      - name: Run Clippy on the reference checker
+        run: cargo clippy --manifest-path tools/ticket-reference-check/Cargo.toml --all-targets -- -D warnings
