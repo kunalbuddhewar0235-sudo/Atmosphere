@@ -190,7 +190,7 @@ impl MetadataNcaDiscoveryError {
                 key_source,
                 aes_ctr_upper_iv,
             }) => format!(
-                "NCA_FS_INTEGRITY_FAIL:code={error_code}:{error_name}:verified={blocks_verified}:block={}:offset={}:section={section_start_sector}-{section_end_sector}@{section_offset_bytes}:data={data_offset_bytes}+{data_size_bytes}:block_size={hash_block_size}:hash={hash_region_offset}+{hash_region_size}:data_region={data_region_offset}+{data_region_size}:enc={encryption_type:?}:fs={filesystem_index}:src={key_source}:kg={key_generation}/{key_generation2}/{proper_key_generation}:ki={key_index}:rid={}:iv={aes_ctr_upper_iv:016x}",
+                "NCA_HASH_FAIL:E{error_code}:{error_name}:v{blocks_verified}:b{}:o{}:s{section_start_sector}-{section_end_sector}@{section_offset_bytes:x}:d={data_offset_bytes:x}+{data_size_bytes:x}:h={hash_region_offset:x}+{hash_region_size:x}:r={data_region_offset:x}+{data_region_size:x}:bs={hash_block_size:x}:enc={encryption_type:?}:fs={filesystem_index}:src={key_source}:kg={key_generation}/{key_generation2}/{proper_key_generation}:ki={key_index}:rid={}:iv={aes_ctr_upper_iv:016x}",
                 mismatch_block_index.map_or_else(|| "none".to_owned(), |value| value.to_string()),
                 failing_block_offset_bytes.map_or_else(|| "none".to_owned(), |value| value.to_string()),
                 if *has_rights_id { 1 } else { 0 },
@@ -588,7 +588,7 @@ mod tests {
         assert!(summary.contains("MASTER_HASH_MISMATCH"));
         assert!(summary.contains("code=19"));
         assert!(summary.contains("enc=AesCtr"));
-        assert!(summary.contains("section=6-46@3072"));
+        assert!(summary.contains("s6-46@c00"));
         assert!(summary.contains("offset=none"));
     }
 
